@@ -60,6 +60,7 @@
 //!
 //! [`MultiRoomEnv`]: https://minigrid.farama.org/environments/minigrid/MultiRoomEnv/
 
+use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     Visibility,
     action::GridAction,
@@ -228,47 +229,21 @@ impl FromStr for MultiRoomConfig {
     /// config that construction would refuse.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut cfg = Self::default();
-        for (idx, raw) in s.trim().split(',').map(str::trim).enumerate() {
-            if raw.is_empty() {
-                continue;
-            }
-            if let Some((key, value)) = raw.split_once('=') {
-                match key.trim() {
-                    "num_rooms" => {
-                        cfg.num_rooms = value
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("num_rooms: {e}"))?;
-                    }
-                    "room_width" => {
-                        cfg.room_width = value
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("room_width: {e}"))?;
-                    }
-                    "height" => {
-                        cfg.height = value.trim().parse().map_err(|e| format!("height: {e}"))?;
-                    }
-                    "max_steps" => {
-                        cfg.max_steps = value
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("max_steps: {e}"))?;
-                    }
-                    "seed" => cfg.seed = value.trim().parse().map_err(|e| format!("seed: {e}"))?,
+        parse_fields(
+            s,
+            &["num_rooms", "room_width", "height", "max_steps", "seed"],
+            |key, value| {
+                match key {
+                    "num_rooms" => cfg.num_rooms = parse_value(key, value)?,
+                    "room_width" => cfg.room_width = parse_value(key, value)?,
+                    "height" => cfg.height = parse_value(key, value)?,
+                    "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                    "seed" => cfg.seed = parse_value(key, value)?,
                     other => return Err(format!("unknown key `{other}`")),
                 }
-            } else {
-                match idx {
-                    0 => cfg.num_rooms = raw.parse().map_err(|e| format!("num_rooms: {e}"))?,
-                    1 => cfg.room_width = raw.parse().map_err(|e| format!("room_width: {e}"))?,
-                    2 => cfg.height = raw.parse().map_err(|e| format!("height: {e}"))?,
-                    3 => cfg.max_steps = raw.parse().map_err(|e| format!("max_steps: {e}"))?,
-                    4 => cfg.seed = raw.parse().map_err(|e| format!("seed: {e}"))?,
-                    _ => return Err(format!("unexpected positional value `{raw}`")),
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
         // Unlike the square-grid envs there is no single `size` worth appending:
         // `ConfigError`'s own `Display` already names the config, the field and
         // the offending count.
