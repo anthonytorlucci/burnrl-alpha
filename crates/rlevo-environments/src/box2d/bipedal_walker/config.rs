@@ -35,7 +35,9 @@ pub struct BipedalWalkerConfig {
     pub hull_friction: f32,
     /// Leg friction coefficient.
     pub leg_friction: f32,
-    /// Maximum motor torque applied to each joint.
+    /// The most torque a joint's motor can deliver. It is a cap and nothing
+    /// else: how hard the motor pulls toward its target speed does not
+    /// depend on it.
     pub motors_torque: f32,
     /// Hip motor speed (rad/s).
     pub speed_hip: f32,

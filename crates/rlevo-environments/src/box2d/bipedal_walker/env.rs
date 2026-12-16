@@ -6,15 +6,17 @@
 //!
 //! The walker body is assembled from five rigid bodies (hull + two upper legs +
 //! two lower legs) connected by four revolute joints (two hips, two knees).
-//! Each joint has a velocity motor whose target speed is set by the action and
-//! capped by `motors_torque`. Physics advances one step of `dt` seconds per
-//! `step()` call.
+//! Each joint has a velocity motor whose target speed is set by the action
+//! and whose torque is capped by `motors_torque`. How hard the motor pulls
+//! toward its target is a fixed gain and no part of the config. Physics
+//! advances one step of `dt` seconds per `step()` call.
 //!
 //! ## Reward shaping
 //!
-//! Each step the reward is `$\text{vel\_x} - 0.3 \times \sum_i a_i^2$`, where `vel_x` is the hull's
-//! horizontal velocity and `$a_i$` are the four action components. If the hull contacts the ground an
-//! additional `$-100$` penalty is subtracted from that step's reward and the episode is terminated.
+//! Each step the reward is `$\Delta x / dt - 0.3 \times \sum_i a_i^2$`, where `$\Delta x$` is how
+//! far the hull moved forward over the step and `$a_i$` are the four action components. If the hull
+//! contacts the ground an additional `$-100$` penalty is subtracted from that step's reward and the
+//! episode is terminated.
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -49,6 +51,16 @@ const LOWER_H: f32 = 34.0 / 2.0;
 const SCALE: f32 = 30.0;
 /// Ground y-level (world units).
 const GROUND_Y: f32 = -1.0;
+/// How hard a joint motor pulls toward its target speed: the damping of
+/// rapier's acceleration-based motor, in 1/s. At 80 and a `dt` of 1/50 s the
+/// motor closes about three fifths of the speed error in a step that nothing
+/// resists.
+///
+/// It is a constant and not `motors_torque`. The config value was passed
+/// here as well as to the torque cap, so raising the cap also stiffened the
+/// motor. The value is the default cap's, which keeps the default walker's
+/// motion as it was.
+const MOTOR_GAIN: f32 = 80.0;
 /// Half the thickness of a terrain segment's collider, in world units. A
 /// segment is centred on the terrain line, so the surface the walker stands
 /// on is this far above it.
@@ -97,7 +109,8 @@ pub struct BipedalWalker {
     terrain: Box<dyn TerrainGenerator>,
     rng: StdRng,
     steps: usize,
-    /// Running sum of rewards (for the < `$-100$` termination check).
+    /// The sum of the rewards this episode has returned, the fall penalty
+    /// included. Its one reader is the < `$-100$` termination check.
     total_reward: f32,
     /// Rejects a `step()` taken after the walker fell (or the episode was truncated). Neither
     /// termination condition is a latch the physics enforces: the fallen hull stays in contact with
@@ -341,7 +354,6 @@ impl BipedalWalker {
             Vector::new(-LEG_W / SCALE / 2.0, -HULL_H / SCALE),
             Vector::new(0.0, LEG_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_hip,
         );
         self.state.knee1_joint = self.attach_revolute(
             self.state.leg1_upper_handle,
@@ -349,7 +361,6 @@ impl BipedalWalker {
             Vector::new(0.0, -LEG_H / SCALE),
             Vector::new(0.0, LOWER_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_knee,
         );
         self.state.hip2_joint = self.attach_revolute(
             hull_rb,
@@ -357,7 +368,6 @@ impl BipedalWalker {
             Vector::new(LEG_W / SCALE / 2.0, -HULL_H / SCALE),
             Vector::new(0.0, LEG_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_hip,
         );
         self.state.knee2_joint = self.attach_revolute(
             self.state.leg2_upper_handle,
@@ -365,7 +375,6 @@ impl BipedalWalker {
             Vector::new(0.0, -LEG_H / SCALE),
             Vector::new(0.0, LOWER_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_knee,
         );
     }
 
@@ -386,7 +395,9 @@ impl BipedalWalker {
         rb
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Joins `child` to `parent` with a revolute joint whose motor can
+    /// deliver at most `max_torque`. The motor's target speed is set each
+    /// step, by `apply_motors`.
     fn attach_revolute(
         &mut self,
         parent: RigidBodyHandle,
@@ -394,7 +405,6 @@ impl BipedalWalker {
         anchor1: Vector,
         anchor2: Vector,
         max_torque: f32,
-        _speed: f32,
     ) -> ImpulseJointHandle {
         let mut joint = RevoluteJoint::new();
         joint.set_local_anchor1(anchor1);
@@ -406,7 +416,6 @@ impl BipedalWalker {
 
     fn apply_motors(&mut self, action: &BipedalWalkerAction) {
         let [h1, k1, h2, k2] = action.0;
-        let torque = self.config.motors_torque;
         let speed_hip = self.config.speed_hip;
         let speed_knee = self.config.speed_knee;
 
@@ -419,7 +428,7 @@ impl BipedalWalker {
             if let Some(joint) = self.world.joints_mut().get_mut(handle, true) {
                 joint
                     .data
-                    .set_motor_velocity(JointAxis::AngX, target * speed, torque);
+                    .set_motor_velocity(JointAxis::AngX, target * speed, MOTOR_GAIN);
             }
         }
     }
@@ -524,19 +533,33 @@ impl BipedalWalker {
     /// The formula is:
     ///
     /// ```math
-    /// \text{reward} = \text{vel\_x} - 0.3 \times (a_0^2 + a_1^2 + a_2^2 + a_3^2)
+    /// \text{reward} = \text{progress} - 0.3 \times (a_0^2 + a_1^2 + a_2^2 + a_3^2)
     /// ```
     ///
-    /// where `vel_x` is the hull's horizontal velocity (world units per second)
-    /// and `$a_i$` are the four action components. The quadratic control penalty
-    /// discourages wasteful motor effort; the velocity term rewards forward
-    /// progress.
+    /// where `progress` is `$\Delta x / dt$`, the distance the hull moved
+    /// forward over the step divided by the step's length (world units per
+    /// second), and `$a_i$` are the four action components. The quadratic
+    /// control penalty discourages wasteful motor effort; the progress term
+    /// rewards moving forward.
+    ///
+    /// The progress terms of an episode add up to the distance the hull has
+    /// covered, over `dt`, whatever path it took. The hull's velocity at the
+    /// end of a step is not that: where a contact moves the hull, the two
+    /// differ, and a walker could be paid for speed it did not travel at.
     ///
     /// If the hull contacts the ground the caller in `step()` subtracts an additional `$-100$` from
     /// the value returned here.
-    fn compute_reward(action: &BipedalWalkerAction, vel_x: f32) -> f32 {
+    fn compute_reward(action: &BipedalWalkerAction, progress: f32) -> f32 {
         let ctrl_cost = 0.3 * action.0.iter().map(|a| a * a).sum::<f32>();
-        vel_x - ctrl_cost
+        progress - ctrl_cost
+    }
+
+    /// The hull's forward position, or zero if the hull is not in the world.
+    fn hull_x(&self) -> f32 {
+        self.world
+            .bodies()
+            .get(self.state.hull_handle)
+            .map_or(0.0, |hull| hull.translation().x)
     }
 
     /// Borrow the internal physics state for in-crate invariant tests.
@@ -644,17 +667,14 @@ impl Environment for BipedalWalker {
             )));
         }
 
+        let x_before = self.hull_x();
         self.apply_motors(&action);
         self.world.step();
         self.steps += 1;
         self.update_contact_flags();
 
-        let vel_x = self
-            .world
-            .bodies()
-            .get(self.state.hull_handle)
-            .map_or(0.0, |b| b.linvel().x);
-        let reward = Self::compute_reward(&action, vel_x);
+        let progress = (self.hull_x() - x_before) / self.config.dt;
+        let reward = Self::compute_reward(&action, progress);
 
         let obs = self.observe();
         // Mirror the observation onto the state; see `BipedalWalkerState`.
@@ -671,11 +691,16 @@ impl Environment for BipedalWalker {
             diverged || self.state.is_valid(),
             "BipedalWalkerState invariant violated after step"
         );
-        if !diverged {
-            self.total_reward += reward;
-        }
-
         let hull_down = self.hull_touching_ground();
+        // The reward the step returns, fall penalty included.
+        let final_reward = if diverged {
+            0.0
+        } else if hull_down {
+            reward - 100.0
+        } else {
+            reward
+        };
+        self.total_reward += final_reward;
         let terminated = diverged || hull_down || self.total_reward < -100.0;
         let status = if terminated {
             EpisodeStatus::Terminated
@@ -685,14 +710,6 @@ impl Environment for BipedalWalker {
             EpisodeStatus::Running
         };
 
-        // Apply fall penalty
-        let final_reward = if diverged {
-            0.0
-        } else if hull_down {
-            reward - 100.0
-        } else {
-            reward
-        };
         // Single exit: exactly one snapshot is built, and the guard is fed that
         // snapshot's own status, so no branch can forget to record.
         let snapshot = Snapshot {
@@ -1850,5 +1867,161 @@ mod spawn_and_lidar_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod motor_and_reward_tests {
+    // Exact comparison is intentional where this module uses it: two walkers
+    // that differ only in a value the motion must not depend on are compared
+    // bit for bit, and a running sum is compared with the same additions made
+    // in the same order. A tolerance would let a real dependence pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
+
+    const IDLE: BipedalWalkerAction = BipedalWalkerAction([0.0; 4]);
+    const DRIVE: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, -1.0, 1.0]);
+    /// A bound on every loop below, so that a walker that never falls fails a
+    /// test and does not hang it.
+    const STEP_CAP: usize = 400;
+
+    fn walker(motors_torque: f32) -> BipedalWalker {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
+            motors_torque,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    /// The first hip's speed relative to the hull, in rad/s, over four steps
+    /// of a full command on that joint alone.
+    fn hip_speeds(env: &mut BipedalWalker) -> [f32; 4] {
+        let speed_hip = env.config.speed_hip;
+        std::array::from_fn(|_| {
+            let snap = env.step(BipedalWalkerAction([1.0, 0.0, 0.0, 0.0])).unwrap();
+            snap.observation.values[5] * speed_hip
+        })
+    }
+
+    /// `motors_torque` is the motor's torque cap and nothing else. A leg that
+    /// swings free needs far less than the default cap, so raising the cap
+    /// changes nothing. It used to be the motor's gain as well, and a cap of
+    /// 8000 swung the leg half as fast again on the first step.
+    #[test]
+    fn test_bipedal_walker_motors_torque_does_not_change_an_unloaded_motor() {
+        let default_cap = hip_speeds(&mut walker(80.0));
+        for cap in [800.0, 8000.0, 8e6] {
+            assert_eq!(
+                hip_speeds(&mut walker(cap)),
+                default_cap,
+                "a cap of {cap} moves a free leg as a cap of 80 does"
+            );
+        }
+        assert!(
+            default_cap[0] > 1.0 && default_cap[0] < 2.0,
+            "the motor closes part of the way to 4 rad/s in a step, got {}",
+            default_cap[0]
+        );
+        assert!(
+            default_cap.windows(2).all(|w| w[1] > w[0]),
+            "and keeps closing on it: {default_cap:?}"
+        );
+    }
+
+    /// The cap still caps: a motor allowed almost no torque barely moves the
+    /// leg.
+    #[test]
+    fn test_bipedal_walker_motors_torque_limits_the_motor() {
+        let starved = hip_speeds(&mut walker(0.01));
+        let default_cap = hip_speeds(&mut walker(80.0));
+        assert!(
+            starved[3].abs() < 0.05 * default_cap[3],
+            "a cap of 0.01 reaches {}, the default cap {}",
+            starved[3],
+            default_cap[3]
+        );
+    }
+
+    /// The progress term of the reward is the distance the hull moved over
+    /// the step, divided by `dt`, on every step and on the last.
+    /// It used to be the hull's velocity at the end of the step, which
+    /// differs from it by up to 0.16 in this episode.
+    #[test]
+    fn test_bipedal_walker_reward_pays_for_distance_covered() {
+        let mut env = walker(80.0);
+        let dt = env.config.dt;
+        let control = 0.3 * DRIVE.0.iter().map(|a| a * a).sum::<f32>();
+        let mut widest_gap = 0.0_f32;
+        for step in 1..=STEP_CAP {
+            let before = env.hull_x();
+            let snap = env.step(DRIVE).unwrap();
+            let moved = (env.hull_x() - before) / dt;
+            let hull = env.world.bodies().get(env.state.hull_handle).unwrap();
+            widest_gap = widest_gap.max((hull.linvel().x - moved).abs());
+            if snap.status == EpisodeStatus::Running {
+                assert_eq!(
+                    snap.reward.0,
+                    moved - control,
+                    "step {step}: the distance moved over dt, less the control cost"
+                );
+                continue;
+            }
+            // This episode ends on its running total or by a fall. Either
+            // way its last step is paid as any other, less a fall's penalty.
+            let penalty = if env.hull_touching_ground() {
+                100.0
+            } else {
+                0.0
+            };
+            assert_eq!(
+                snap.reward.0,
+                moved - control - penalty,
+                "step {step}: the last step is paid the same way, less {penalty}"
+            );
+            assert!(
+                widest_gap > 0.05,
+                "velocity and distance moved must differ somewhere, or this tests nothing: {widest_gap}"
+            );
+            return;
+        }
+        panic!("a driven walker's episode ends within {STEP_CAP} steps");
+    }
+
+    /// `total_reward` is the sum of the rewards the episode returned, at
+    /// every step and on the step of the fall. The fall's `-100` used to be
+    /// left out of it.
+    #[test]
+    fn test_bipedal_walker_total_reward_is_the_sum_of_the_rewards_returned() {
+        let mut env = walker(80.0);
+        let mut returned = 0.0_f32;
+        for step in 1..=STEP_CAP {
+            let snap = env.step(IDLE).unwrap();
+            returned += snap.reward.0;
+            assert_eq!(
+                env.total_reward, returned,
+                "step {step}: the running total is the sum of what was returned"
+            );
+            if snap.status != EpisodeStatus::Running {
+                assert_eq!(snap.status, EpisodeStatus::Terminated, "the walker fell");
+                assert!(
+                    snap.reward.0 < -99.0,
+                    "the fall's step carries the penalty, got {}",
+                    snap.reward.0
+                );
+                assert!(
+                    env.total_reward < -100.0,
+                    "and the total holds it too, got {}",
+                    env.total_reward
+                );
+                return;
+            }
+        }
+        panic!("an idle walker falls within {STEP_CAP} steps");
     }
 }
