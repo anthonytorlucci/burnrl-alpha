@@ -337,6 +337,16 @@ impl Environment for Reacher {
     ///   call-sequence bug it is even when the replayed action is malformed.
     /// - [`EnvironmentError::InvalidAction`] if either action element is
     ///   non-finite (`NaN` or `$\pm\infty$`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a body handle the environment holds names no body in its
+    /// world. No public call reaches that state: it takes a programming
+    /// error in this crate (ADR 0109).
+    ///
+    /// Panics too if `shoulder` or `elbow` names no revolute joint: the
+    /// environment builds both, so `apply_joint_torque` refusing one is the
+    /// same kind of error.
     fn step(
         &mut self,
         action: ReacherAction,
@@ -974,13 +984,7 @@ mod tests {
         // link1 (shoulder) carries the actuated torque
         // `$\tau[0] - \tau[1] = 100\ \text{N}\cdot\text{m}$`; its residual accumulator must be
         // zeroed after `step`. `user_torque` returns a glam `Vec3`, so magnitude is `.length()`.
-        let residual: f32 = env
-            .world
-            .bodies()
-            .get(env.state.link1)
-            .expect("link1 rigid body exists")
-            .user_torque()
-            .length();
+        let residual: f32 = env.world.body(env.state.link1).user_torque().length();
 
         assert!(
             residual < RESIDUAL_TOL,
@@ -1106,5 +1110,45 @@ mod tests {
             (outside + 2.0).abs() < 1e-6,
             "1^2 + 1^2 = 2 at weight 1, got {outside}"
         );
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// With any one body handle naming nothing, `step` panics and names the
+    /// invariant. It once read a body at the origin, at rest, and went on.
+    /// The target's handle is left out: a step reads the target's position
+    /// from the state and never looks its body up.
+    #[test]
+    fn test_step_panics_on_a_body_handle_that_names_nothing() {
+        use rapier3d::prelude::RigidBodyHandle;
+        let cases = [
+            ("link1", {
+                let mut env = Reacher::default();
+                env.reset().expect("reset");
+                env.state.link1 = RigidBodyHandle::invalid();
+                env
+            }),
+            ("link2", {
+                let mut env = Reacher::default();
+                env.reset().expect("reset");
+                env.state.link2 = RigidBodyHandle::invalid();
+                env
+            }),
+        ];
+        for (handle, mut env) in cases {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = env.step(ReacherAction::new(0.1, 0.1));
+            }));
+            let payload = outcome.expect_err(&format!("step must panic with `{handle}` stale"));
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("a body handle names a body in the world"),
+                "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
+        }
     }
 }

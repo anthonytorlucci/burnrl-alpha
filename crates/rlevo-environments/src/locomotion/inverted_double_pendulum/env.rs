@@ -377,6 +377,12 @@ impl Environment for InvertedDoublePendulum {
     /// [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if the action value is non-finite
     /// (`NaN` or infinity).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a body handle the environment holds names no body in its
+    /// world. No public call reaches that state: it takes a programming
+    /// error in this crate (ADR 0109).
     fn step(
         &mut self,
         action: InvertedDoublePendulumAction,
@@ -405,9 +411,8 @@ impl Environment for InvertedDoublePendulum {
         let force = self.control_force(action);
         let cart_handle = self.state.cart;
         self.world.step_actuated(|w| {
-            if let Some(cart) = w.bodies_mut().get_mut(cart_handle) {
-                cart.add_force(Vector::new(force, 0.0, 0.0), true);
-            }
+            w.body_mut(cart_handle)
+                .add_force(Vector::new(force, 0.0, 0.0), true);
         });
         self.steps += 1;
 
@@ -1279,6 +1284,8 @@ mod tests {
                 omega1,
                 "step {step}: obs[6] is pole1's rate"
             );
+            // Exact: the expected value is the one `f32` subtraction the
+            // observation is built with, on the two values read back here.
             assert_eq!(
                 snap.observation.theta2_dot(),
                 omega2 - omega1,
@@ -1325,5 +1332,49 @@ mod tests {
             (velocity_at(0.0, 2.0) + 0.020).abs() < 1e-7,
             "the hinge alone: 5e-3 * 4"
         );
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// With any one body handle naming nothing, `step` panics and names the
+    /// invariant. It once read a body at the origin, at rest, and went on.
+    #[test]
+    fn test_step_panics_on_a_body_handle_that_names_nothing() {
+        use rapier3d::prelude::RigidBodyHandle;
+        let cases = [
+            ("cart", {
+                let mut env = InvertedDoublePendulum::default();
+                env.reset().expect("reset");
+                env.state.cart = RigidBodyHandle::invalid();
+                env
+            }),
+            ("pole1", {
+                let mut env = InvertedDoublePendulum::default();
+                env.reset().expect("reset");
+                env.state.pole1 = RigidBodyHandle::invalid();
+                env
+            }),
+            ("pole2", {
+                let mut env = InvertedDoublePendulum::default();
+                env.reset().expect("reset");
+                env.state.pole2 = RigidBodyHandle::invalid();
+                env
+            }),
+        ];
+        for (handle, mut env) in cases {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = env.step(InvertedDoublePendulumAction::new(0.1));
+            }));
+            let payload = outcome.expect_err(&format!("step must panic with `{handle}` stale"));
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("a body handle names a body in the world"),
+                "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
+        }
     }
 }

@@ -28,7 +28,8 @@
 //!   `$\theta_2$` is the **relative** elbow angle (`$\text{link2} - \text{link1}$`), wrapped to `$(-\pi, \pi]$`.
 //! * Reward: `reward_distance + reward_control` with
 //!   `$\text{reward\_distance} = -\|\text{finger} - \text{target}\|$` and
-//!   `$\text{reward\_control} = -0.1 \cdot \|\text{action}\|^2$`; both components `$\leq 0$`.
+//!   `$\text{reward\_control} = -w \cdot \|\text{action}\|^2$`, `$w$` being `ctrl_cost_weight`,
+//!   1 by default; both components `$\leq 0$`.
 //! * Termination: never on health (`TerminationMode::Never`). Only a step
 //!   that diverges terminates: a non-finite observation or reward (ADR 0106).
 //! * Truncation: `max_steps = 50`.

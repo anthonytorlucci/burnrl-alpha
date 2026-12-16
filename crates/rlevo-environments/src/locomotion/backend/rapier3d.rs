@@ -206,21 +206,31 @@ impl Rapier3DWorld {
         self.multibody_joints.insert(b1, b2, joint, true)
     }
 
-    /// Read-only access to the world's rigid-body set.
-    // TODO: called only from `#[cfg(test)]` today; the first production
-    // consumer is a ground-contact 3-D locomotion env reading body state. Drop
-    // the allow when one lands.
-    #[allow(dead_code)]
-    pub(crate) fn bodies(&self) -> &RigidBodySet {
-        &self.bodies
+    /// The body `handle` names.
+    ///
+    /// An environment reads its world only through handles its own build
+    /// function wrote, so a handle that names nothing is a programming error
+    /// (ADR 0109).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` names no body in this world.
+    pub(crate) fn body(&self, handle: RigidBodyHandle) -> &RigidBody {
+        self.bodies.get(handle).expect(MISSING_BODY)
     }
 
-    /// Mutable access to the world's rigid-body set (used by per-env skeleton
-    /// builders to set initial velocities and apply forces directly).
-    pub(crate) fn bodies_mut(&mut self) -> &mut RigidBodySet {
-        &mut self.bodies
+    /// The body `handle` names, to apply a force or set a velocity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` names no body in this world.
+    pub(crate) fn body_mut(&mut self, handle: RigidBodyHandle) -> &mut RigidBody {
+        self.bodies.get_mut(handle).expect(MISSING_BODY)
     }
 }
+
+/// What a body lookup says when its handle names nothing.
+const MISSING_BODY: &str = "a body handle names a body in the world it is read from";
 
 /// Tagged handle covering both rapier joint kinds.
 ///
@@ -276,42 +286,36 @@ impl Rapier3DBackend {
     }
 
     /// Read a body's pose from the world.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `body` names no body in `world` (ADR 0109).
     #[must_use]
     pub fn get_pose(world: &Rapier3DWorld, body: RigidBodyHandle) -> Pose {
-        world.bodies.get(body).map_or(
-            Pose {
-                position: [0.0; 3],
-                orientation: [1.0, 0.0, 0.0, 0.0],
-            },
-            |b| {
-                let t = b.translation();
-                let q = b.rotation();
-                Pose {
-                    position: [t.x, t.y, t.z],
-                    // Pose stores quaternion as (w, x, y, z) regardless of glam's storage order.
-                    orientation: [q.w, q.x, q.y, q.z],
-                }
-            },
-        )
+        let b = world.body(body);
+        let t = b.translation();
+        let q = b.rotation();
+        Pose {
+            position: [t.x, t.y, t.z],
+            // Pose stores quaternion as (w, x, y, z) regardless of glam's storage order.
+            orientation: [q.w, q.x, q.y, q.z],
+        }
     }
 
     /// Read a body's twist (linear + angular velocity) from the world.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `body` names no body in `world` (ADR 0109).
     #[must_use]
     pub fn get_vel(world: &Rapier3DWorld, body: RigidBodyHandle) -> Twist {
-        world.bodies.get(body).map_or(
-            Twist {
-                linear: [0.0; 3],
-                angular: [0.0; 3],
-            },
-            |b| {
-                let v = b.linvel();
-                let w = b.angvel();
-                Twist {
-                    linear: [v.x, v.y, v.z],
-                    angular: [w.x, w.y, w.z],
-                }
-            },
-        )
+        let b = world.body(body);
+        let v = b.linvel();
+        let w = b.angvel();
+        Twist {
+            linear: [v.x, v.y, v.z],
+            angular: [w.x, w.y, w.z],
+        }
     }
 
     /// Apply a scalar actuator torque to a revolute joint's single free axis.
@@ -512,6 +516,14 @@ impl Rapier3DBackend {
     /// - **Self-contacts never contribute.** Two colliders sharing one rigid body
     ///   cannot produce a contact pair in rapier 0.32, matching `MuJoCo`'s
     ///   undisableable same-body geom filter.
+    /// - **A diverged world is not filtered.** A non-finite pose or impulse
+    ///   gives a non-finite wrench. The environment that packs it ends the
+    ///   episode on the non-finite observation (ADR 0106).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `body` names no body in `world`, or if a contact pair names
+    /// a collider the world no longer holds (ADR 0109).
     #[must_use]
     pub fn contact_force(world: &Rapier3DWorld, body: RigidBodyHandle) -> [f32; 6] {
         // Instantaneous last-substep contact wrench (ADR 0041): aggregate the LAST solve's
@@ -533,9 +545,7 @@ impl Rapier3DBackend {
         // same-parent contact pairs (rapier3d-0.32.0 narrow_phase.rs:841,
         // "Same parents. Ignore collisions."), matching MuJoCo's undisableable
         // same-body geom filter, so two colliders on `body` never contribute.
-        let Some(rb) = world.bodies.get(body) else {
-            return [0.0; 6];
-        };
+        let rb = world.body(body);
         let com = rb.center_of_mass();
         let dt = world.integration_parameters.dt.max(f32::EPSILON);
 
@@ -579,10 +589,13 @@ impl Rapier3DBackend {
                         } else {
                             pair.collider1
                         };
-                        let contact_world = world
+                        // `collider` is on `body`, which the lookup above found.
+                        let contact_world = *world
                             .colliders
                             .get(collider)
-                            .map_or(local_p, |c| *c.position() * local_p);
+                            .expect("a collider of a body in the world is in the world")
+                            .position()
+                            * local_p;
                         let r = contact_world - com;
                         let torque = r.cross(force);
                         wrench[0] += force.x;
@@ -905,9 +918,8 @@ mod tests {
                 Rapier3DBackend::apply_joint_torque(w, h_trait, tau).expect("revolute joint");
             });
             w_manual.step_actuated(|w| {
-                if let Some(b) = w.bodies_mut().get_mut(child_manual) {
-                    b.add_torque(Vector::new(0.0, 0.0, tau), true);
-                }
+                w.body_mut(child_manual)
+                    .add_torque(Vector::new(0.0, 0.0, tau), true);
             });
         }
         let wt = w_trait.bodies.get(child_trait).unwrap().angvel().z;
@@ -1194,5 +1206,80 @@ mod tests {
             (fz_gf - fz_bf).abs() < 0.5,
             "attributed vertical force must not depend on insertion order (gf={fz_gf}, bf={fz_bf})"
         );
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// A world holding one body, and a handle that names none.
+    fn world_and_stale_handle() -> (Rapier3DWorld, RigidBodyHandle, RigidBodyHandle) {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, -9.81), 0.01, 1);
+        let live =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(1.0, 2.0, 3.0)));
+        (world, live, RigidBodyHandle::invalid())
+    }
+
+    #[test]
+    fn test_rapier3d_world_body_returns_the_body_a_live_handle_names() {
+        let (mut world, live, _) = world_and_stale_handle();
+        assert_eq!(
+            world.body(live).translation().z,
+            3.0,
+            "body reads the body it was asked for"
+        );
+        world
+            .body_mut(live)
+            .set_linvel(Vector::new(0.5, 0.0, 0.0), true);
+        assert_eq!(
+            Rapier3DBackend::get_vel(&world, live).linear,
+            [0.5, 0.0, 0.0],
+            "body_mut writes the body get_vel reads"
+        );
+        assert_eq!(
+            Rapier3DBackend::get_pose(&world, live).position,
+            [1.0, 2.0, 3.0],
+            "get_pose reads the body's translation"
+        );
+        assert_eq!(
+            Rapier3DBackend::contact_force(&world, live),
+            [0.0; 6],
+            "a body that touches nothing has no contact wrench"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn test_rapier3d_world_body_panics_on_a_handle_that_names_nothing() {
+        let (world, _, stale) = world_and_stale_handle();
+        let _ = world.body(stale);
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn test_rapier3d_world_body_mut_panics_on_a_handle_that_names_nothing() {
+        let (mut world, _, stale) = world_and_stale_handle();
+        let _ = world.body_mut(stale);
+    }
+
+    /// The pose of a missing body was once the origin, upright: a calm
+    /// reading a policy would have trained on.
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn test_rapier3d_backend_get_pose_panics_on_a_handle_that_names_nothing() {
+        let (world, _, stale) = world_and_stale_handle();
+        let _ = Rapier3DBackend::get_pose(&world, stale);
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn test_rapier3d_backend_get_vel_panics_on_a_handle_that_names_nothing() {
+        let (world, _, stale) = world_and_stale_handle();
+        let _ = Rapier3DBackend::get_vel(&world, stale);
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn test_rapier3d_backend_contact_force_panics_on_a_handle_that_names_nothing() {
+        let (world, _, stale) = world_and_stale_handle();
+        let _ = Rapier3DBackend::contact_force(&world, stale);
     }
 }

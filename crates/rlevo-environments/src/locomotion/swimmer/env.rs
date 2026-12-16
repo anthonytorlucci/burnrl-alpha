@@ -21,8 +21,10 @@ use super::config::SwimmerConfig;
 use super::observation::SwimmerObservation;
 use super::state::SwimmerState;
 
-/// Reward-component key: `$\text{forward\_reward\_weight} \cdot \text{vx\_com}$` (`$\geq 0$` when
-/// swimming forward, `$\leq 0$` when drifting backward).
+/// Reward-component key: `$\text{forward\_reward\_weight} \cdot \Delta x / \Delta t$`, where
+/// `$\Delta x$` is how far the front segment moved along world-x over the step
+/// and `$\Delta t$` is the step's duration, `dt` times `frame_skip` (`$\geq 0$`
+/// when swimming forward, `$\leq 0$` when drifting backward).
 pub const METADATA_KEY_FORWARD: &str = "forward";
 /// Reward-component key: `$-\text{ctrl\_cost\_weight} \cdot \|\text{action}\|^2$` (`$\leq 0$`).
 pub const METADATA_KEY_CTRL: &str = "ctrl";
@@ -258,19 +260,6 @@ impl Swimmer {
         ])
     }
 
-    /// Compute the two gear-scaled joint torques for `action` (clip → gear).
-    /// Pure: the torques are *applied* inside the `step_physics` substep hook so
-    /// they are re-applied fresh each substep (ADR 0037 force-lifetime contract).
-    ///
-    /// `gear` is intentionally left untouched here: the ADR 0037 force-lifetime
-    /// fix (see `step_physics` below) is scoped to clearing stale
-    /// forces/torques each step, not to re-tuning actuator gains. Re-tuning
-    /// `gear` toward the canonical Swimmer-v5 value (`gear [150, 150]`) is
-    /// deferred to a separate follow-up issue.
-    fn control_torques(&self, clipped: [f32; 2]) -> [f32; 2] {
-        self.config.gear.apply(&clipped)
-    }
-
     /// `action` clipped to `config.action_clip`. The torques and the control
     /// cost are both computed from this one value.
     fn clipped(&self, action: SwimmerAction) -> [f32; 2] {
@@ -317,12 +306,10 @@ impl Swimmer {
         let k = self.config.drag_coefficient;
         let k_ang = self.config.angular_drag_coefficient;
         self.world.step_actuated(|w| {
-            if let Some(body) = w.bodies_mut().get_mut(seg1) {
-                body.add_torque(Vector::new(0.0, 0.0, torques[0]), true);
-            }
-            if let Some(body) = w.bodies_mut().get_mut(seg2) {
-                body.add_torque(Vector::new(0.0, 0.0, torques[1]), true);
-            }
+            w.body_mut(seg1)
+                .add_torque(Vector::new(0.0, 0.0, torques[0]), true);
+            w.body_mut(seg2)
+                .add_torque(Vector::new(0.0, 0.0, torques[1]), true);
             apply_drag_to(w, [seg0, seg1, seg2], k, k_ang);
         });
     }
@@ -394,7 +381,9 @@ impl Environment for Swimmer {
     /// run `frame_skip` physics substeps (each preceded by viscous drag) →
     /// extract observation → compute reward.
     ///
-    /// Reward = `$\text{forward\_reward\_weight} \times \text{vx\_com} - \text{ctrl\_cost\_weight} \times \|\text{clipped\_action}\|^2$`.
+    /// Reward = `$\text{forward\_reward\_weight} \times \Delta x / \Delta t - \text{ctrl\_cost\_weight} \times \|\text{clipped\_action}\|^2$`,
+    /// `$\Delta x$` being the front segment's displacement along world-x over
+    /// the step and `$\Delta t$` the step's duration.
     /// Both components are stored in snapshot metadata under
     /// [`METADATA_KEY_FORWARD`] and [`METADATA_KEY_CTRL`].
     ///
@@ -414,6 +403,12 @@ impl Environment for Swimmer {
     ///   call-sequence bug it is even when the replayed action is malformed.
     /// - [`EnvironmentError::InvalidAction`] if any element of `action` is
     ///   non-finite (`NaN` or `$\pm\infty$`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a body handle the environment holds names no body in its
+    /// world. No public call reaches that state: it takes a programming
+    /// error in this crate (ADR 0109).
     fn step(
         &mut self,
         action: SwimmerAction,
@@ -432,8 +427,12 @@ impl Environment for Swimmer {
             )));
         }
 
+        // The torques are *applied* inside the `step_physics` substep hook so
+        // they are re-applied fresh each substep (ADR 0037 force-lifetime
+        // contract). `gear` is the config's as it stands: re-tuning it toward
+        // the canonical Swimmer-v5 `[150, 150]` is a separate change.
         let clipped = self.clipped(action);
-        let torques = self.control_torques(clipped);
+        let torques = self.config.gear.apply(&clipped);
         let x_before = self.front_x();
         self.step_physics(torques);
         self.steps += 1;
@@ -509,10 +508,9 @@ fn apply_drag_to(world: &mut Rapier3DWorld, handles: [RigidBodyHandle; 3], k: f3
         let fy = -k * v[1] * speed;
         let wz = twist.angular[2];
         let tau_z = -k_ang * wz;
-        if let Some(body) = world.bodies_mut().get_mut(handle) {
-            body.add_force(Vector::new(fx, fy, 0.0), true);
-            body.add_torque(Vector::new(0.0, 0.0, tau_z), true);
-        }
+        let body = world.body_mut(handle);
+        body.add_force(Vector::new(fx, fy, 0.0), true);
+        body.add_torque(Vector::new(0.0, 0.0, tau_z), true);
     }
 }
 
@@ -1012,15 +1010,15 @@ mod tests {
         let mut env = Swimmer::with_config(deterministic_cfg()).expect("valid config");
         env.reset().unwrap();
         // Forcibly set angular velocities on the three segments.
-        if let Some(b) = env.world.bodies_mut().get_mut(env.state.segment0) {
-            b.set_angvel(Vector::new(0.0, 0.0, 1.0), true);
-        }
-        if let Some(b) = env.world.bodies_mut().get_mut(env.state.segment1) {
-            b.set_angvel(Vector::new(0.0, 0.0, 1.5), true);
-        }
-        if let Some(b) = env.world.bodies_mut().get_mut(env.state.segment2) {
-            b.set_angvel(Vector::new(0.0, 0.0, 1.2), true);
-        }
+        env.world
+            .body_mut(env.state.segment0)
+            .set_angvel(Vector::new(0.0, 0.0, 1.0), true);
+        env.world
+            .body_mut(env.state.segment1)
+            .set_angvel(Vector::new(0.0, 0.0, 1.5), true);
+        env.world
+            .body_mut(env.state.segment2)
+            .set_angvel(Vector::new(0.0, 0.0, 1.2), true);
         // Read observation directly; no step, so no constraint reactions.
         let obs = env.extract_observation();
         // body_angle and joint angles: near zero (deterministic_cfg has
@@ -1131,7 +1129,7 @@ mod tests {
         // `step`. `user_torque`/`user_force` return glam `Vec3`s, so magnitude
         // is `.length()`.
         let residual = |body: RigidBodyHandle| -> (f32, f32) {
-            let rb = env.world.bodies().get(body).expect("segment body exists");
+            let rb = env.world.body(body);
             (rb.user_torque().length(), rb.user_force().length())
         };
         for (name, handle) in [
@@ -1292,5 +1290,49 @@ mod tests {
             (outside + 2e-4).abs() < 1e-9,
             "1e-4 * (1^2 + 1^2), got {outside}"
         );
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// With any one body handle naming nothing, `step` panics and names the
+    /// invariant. It once read a body at the origin, at rest, and went on.
+    #[test]
+    fn test_step_panics_on_a_body_handle_that_names_nothing() {
+        use rapier3d::prelude::RigidBodyHandle;
+        let cases = [
+            ("segment0", {
+                let mut env = Swimmer::default();
+                env.reset().expect("reset");
+                env.state.segment0 = RigidBodyHandle::invalid();
+                env
+            }),
+            ("segment1", {
+                let mut env = Swimmer::default();
+                env.reset().expect("reset");
+                env.state.segment1 = RigidBodyHandle::invalid();
+                env
+            }),
+            ("segment2", {
+                let mut env = Swimmer::default();
+                env.reset().expect("reset");
+                env.state.segment2 = RigidBodyHandle::invalid();
+                env
+            }),
+        ];
+        for (handle, mut env) in cases {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = env.step(SwimmerAction::new(0.1, 0.1));
+            }));
+            let payload = outcome.expect_err(&format!("step must panic with `{handle}` stale"));
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("a body handle names a body in the world"),
+                "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
+        }
     }
 }
