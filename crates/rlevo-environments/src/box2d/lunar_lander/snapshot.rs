@@ -50,6 +50,12 @@ use rlevo_core::environment::SnapshotMetadata;
 /// deviation kept for Gymnasium reward parity**, not a bug — rlevo reproduces
 /// `gymnasium.envs.box2d.lunar_lander` returns exactly. Do not "fix" the reward function to restore
 /// invariance.
+///
+/// # On a diverged step
+///
+/// A step that diverges (ADR 0107) has no finite potential. Its snapshot
+/// carries the last finite one, the potential of the step before, so the value
+/// under this key is always finite.
 // The elided lifetime in a `const` is `'static` (const lifetime elision), so
 // this is exactly `&'static str` — the type `SnapshotMetadata::with` requires.
 // Written `&str` to match the sibling `METADATA_KEY_*` consts and to satisfy

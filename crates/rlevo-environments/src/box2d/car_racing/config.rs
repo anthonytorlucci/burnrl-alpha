@@ -83,6 +83,13 @@ impl Validate for CarRacingConfig {
         config::ordered(C, "frame_penalty", f64::from(self.frame_penalty), 0.0)?;
         config::positive(C, "car_density", f64::from(self.car_density))?;
         config::in_range(C, "friction", 0.0, f64::INFINITY, f64::from(self.friction))?;
+        config::in_range(
+            C,
+            "gravity",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.gravity),
+        )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
         config::positive(C, "dt", f64::from(self.dt))?;
         Ok(())
@@ -113,5 +120,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "track_width");
+    }
+
+    /// Gravity has no bound and must still be finite (ADR 0060): a
+    /// non-finite one makes every step non-finite. Any finite value
+    /// validates, whatever its sign.
+    #[test]
+    fn test_car_racing_config_rejects_non_finite_gravity() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = CarRacingConfig {
+                gravity: bad,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "gravity", "{bad}");
+            assert!(
+                matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                "gravity = {bad}: {:?}",
+                err.kind
+            );
+        }
+        for gravity in [-1e38, -9.8, 0.0, 9.8] {
+            let config = CarRacingConfig {
+                gravity,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gravity = {gravity}");
+        }
     }
 }

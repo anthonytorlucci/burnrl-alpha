@@ -78,6 +78,13 @@ impl Validate for LunarLanderConfig {
             f64::INFINITY,
             f64::from(self.initial_random),
         )?;
+        config::in_range(
+            C,
+            "gravity",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.gravity),
+        )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
         config::positive(C, "dt", f64::from(self.dt))?;
         config::positive(C, "lander_density", f64::from(self.lander_density))?;
@@ -117,5 +124,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "main_engine_power");
+    }
+
+    /// Gravity has no bound and must still be finite (ADR 0060): a
+    /// non-finite one makes every step non-finite. Any finite value
+    /// validates, whatever its sign.
+    #[test]
+    fn test_lunar_lander_config_rejects_non_finite_gravity() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = LunarLanderConfig {
+                gravity: bad,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "gravity", "{bad}");
+            assert!(
+                matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                "gravity = {bad}: {:?}",
+                err.kind
+            );
+        }
+        for gravity in [-1e38, -9.8, 0.0, 9.8] {
+            let config = LunarLanderConfig {
+                gravity,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gravity = {gravity}");
+        }
     }
 }

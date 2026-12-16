@@ -21,6 +21,8 @@
 //! ## Termination conditions
 //!
 //! - Car visits `$\geq 95\%$` of track tiles → `Terminated` (lap complete).
+//! - A step that diverges (a body of the world is non-finite) → `Terminated`,
+//!   reward `0.0` (ADR 0107).
 //! - Step count reaches `config.max_steps` (default 1000) → `Truncated`.
 //!
 //! ## Track generation

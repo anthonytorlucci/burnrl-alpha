@@ -145,6 +145,28 @@ impl RapierWorld {
         &self.bodies
     }
 
+    /// Whether every body that can move has a finite pose and velocity:
+    /// translation, rotation, linear velocity and angular velocity.
+    ///
+    /// A step that diverges leaves a `NaN` or an infinity in one of them. The
+    /// three environments ask after every step and end the episode on `false`
+    /// (ADR 0107). Stepping a non-finite world again is not safe: `BipedalWalker`
+    /// was measured to panic, with an index out of bounds in the broad phase,
+    /// ten to nineteen steps later.
+    ///
+    /// A fixed body is not read. The solver never moves one, and
+    /// `BipedalWalker` builds one for every segment of its terrain.
+    #[must_use]
+    pub(crate) fn motion_is_finite(&self) -> bool {
+        self.bodies.iter().all(|(_, body)| {
+            body.is_fixed()
+                || (body.translation().is_finite()
+                    && body.rotation().angle().is_finite()
+                    && body.linvel().is_finite()
+                    && body.angvel().is_finite())
+        })
+    }
+
     /// Read-only access to all colliders.
     #[must_use]
     pub fn colliders(&self) -> &ColliderSet {
@@ -333,6 +355,58 @@ mod tests {
         assert!(
             (v_after_idle - v_after_force).abs() < 1e-4,
             "force persisted into idle step: {v_after_force} -> {v_after_idle}"
+        );
+    }
+
+    /// `motion_is_finite` reads all four quantities of a body: a non-finite
+    /// value in any one of them, and no other, is seen.
+    #[test]
+    fn test_motion_is_finite_sees_each_quantity() {
+        type Corrupt = fn(&mut RigidBody, f32);
+        let cases: [(&str, Corrupt); 4] = [
+            ("translation", |b, bad| {
+                b.set_translation(Vector::new(0.0, bad), false);
+            }),
+            ("rotation", |b, bad| {
+                b.set_rotation(Rotation::new(bad), false);
+            }),
+            ("linvel", |b, bad| {
+                b.set_linvel(Vector::new(bad, 0.0), false);
+            }),
+            ("angvel", |b, bad| b.set_angvel(bad, false)),
+        ];
+        for (name, corrupt) in cases {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut world = make_world();
+                world.add_body(RigidBodyBuilder::fixed());
+                let handle = world.add_body(
+                    RigidBodyBuilder::dynamic()
+                        .translation(Vector::new(0.0, 10.0))
+                        .additional_mass(1.0),
+                );
+                world.step();
+                assert!(world.motion_is_finite(), "a falling body is finite");
+
+                corrupt(world.bodies_mut().get_mut(handle).unwrap(), bad);
+                assert!(!world.motion_is_finite(), "{name} = {bad}");
+            }
+        }
+    }
+
+    /// A fixed body is not read: the solver never moves it, so a value there
+    /// is no sign of a diverged step.
+    #[test]
+    fn test_motion_is_finite_skips_a_fixed_body() {
+        let mut world = make_world();
+        let fixed = world.add_body(RigidBodyBuilder::fixed());
+        world
+            .bodies_mut()
+            .get_mut(fixed)
+            .unwrap()
+            .set_translation(Vector::new(f32::NAN, 0.0), false);
+        assert!(
+            world.motion_is_finite(),
+            "a fixed body's pose is not part of the check"
         );
     }
 }

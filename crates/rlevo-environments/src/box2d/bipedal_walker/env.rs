@@ -108,7 +108,9 @@ impl BipedalWalker {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
-    /// non-positive `motors_torque`, `dt`, or `max_steps == 0`).
+    /// non-positive `motors_torque`, `dt`, or `max_steps == 0`), or if the
+    /// world diverges in its warm-start step (ADR 0107), which a finite
+    /// `gravity` can do when it is large enough.
     pub fn with_config(config: BipedalWalkerConfig) -> Result<Self, ConfigError> {
         let terrain: Box<dyn TerrainGenerator> = match config.terrain {
             BipedalTerrain::Flat => Box::new(FlatTerrain),
@@ -126,7 +128,9 @@ impl BipedalWalker {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`] if `config` fails [`Validate`].
+    /// Returns a [`ConfigError`] if `config` fails [`Validate`], if `terrain`
+    /// violates its output contract (ADR 0040), or if the world diverges in
+    /// its warm-start step (ADR 0107).
     pub fn with_terrain(
         config: BipedalWalkerConfig,
         terrain: Box<dyn TerrainGenerator>,
@@ -176,6 +180,10 @@ impl BipedalWalker {
     /// output contract (ADR 0040): fewer than two points, or a decreasing x
     /// step. This is the single chokepoint that enforces the terrain-output
     /// invariant before any collider is built.
+    ///
+    /// Returns a [`ConfigError`] naming `gravity` if the warm-start step
+    /// leaves a body non-finite (ADR 0107). A config can validate, every
+    /// value finite, and still be more than the solver survives.
     fn rebuild_world(&mut self) -> Result<(), ConfigError> {
         self.world = RapierWorld::new(Vector::new(0.0, self.config.gravity), self.config.dt);
         let pts: Vec<[f32; 2]> = self.terrain.generate(&mut self.rng);
@@ -199,6 +207,18 @@ impl BipedalWalker {
         self.build_walker();
         // Warm-start: one step so joints settle
         self.world.step();
+        // That step can diverge, and a world that has cannot open an episode:
+        // `reset` has no status to say so with, and stepping it on panics in
+        // the broad phase (ADR 0107). `gravity` is the field named because it
+        // is the one value found to do it. There is no threshold to validate
+        // against: `1e28` diverges this step and `1e30` does not.
+        if !self.world.motion_is_finite() {
+            return Err(ConfigError {
+                config: "BipedalWalker",
+                field: "gravity",
+                kind: ConstraintKind::Custom("the world diverged in its warm-start step"),
+            });
+        }
         Ok(())
     }
 
@@ -521,7 +541,8 @@ impl Environment for BipedalWalker {
     /// # Errors
     ///
     /// Returns [`EnvironmentError::Config`] if the active terrain generator
-    /// violates its output contract (ADR 0040) when the world is rebuilt. On
+    /// violates its output contract (ADR 0040) when the world is rebuilt, or
+    /// if the rebuilt world diverges in its warm-start step (ADR 0107). On
     /// that path the guard is deliberately left **latched**: the sole fallible
     /// call runs first, and the guard is cleared only once a whole new world is
     /// in hand. Clearing it first would re-open a finished episode over the
@@ -547,6 +568,13 @@ impl Environment for BipedalWalker {
     }
 
     /// Advance the simulation by one timestep and return the resulting snapshot.
+    ///
+    /// The episode is `Terminated` when the hull touches the ground, with
+    /// `-100` added to that step's reward, or when the cumulative reward
+    /// falls below `-100`; and `Truncated` once `steps` reaches
+    /// `config.max_steps`. A step that diverges is `Terminated` with a reward
+    /// of `0.0` (ADR 0107): a body of the world, the observation or the
+    /// reward is non-finite.
     ///
     /// # Errors
     ///
@@ -589,19 +617,28 @@ impl Environment for BipedalWalker {
             .get(self.state.hull_handle)
             .map_or(0.0, |b| b.linvel().x);
         let reward = Self::compute_reward(&action, vel_x);
-        self.total_reward += reward;
 
         let obs = self.observe();
-        // Mirror the observation onto the state so `is_valid` can check its
-        // finiteness (physics-divergence detector); see `BipedalWalkerState`.
+        // Mirror the observation onto the state; see `BipedalWalkerState`.
         self.state.last_obs = obs.clone();
+
+        // A diverged step ends the episode with no reward (ADR 0107): a body,
+        // the observation or the reward is non-finite. It is a rule of the
+        // step and not an assertion, so the state invariant, which includes a
+        // finite `last_obs`, is asserted for every other step. The rest of
+        // the invariant is the handles, which only `rebuild_world` writes, so
+        // nothing a step can break goes unasserted on a diverged one.
+        let diverged = !(self.world.motion_is_finite() && obs.is_finite() && reward.is_finite());
         debug_assert!(
-            self.state.is_valid(),
+            diverged || self.state.is_valid(),
             "BipedalWalkerState invariant violated after step"
         );
+        if !diverged {
+            self.total_reward += reward;
+        }
 
         let hull_down = self.hull_touching_ground();
-        let terminated = hull_down || self.total_reward < -100.0;
+        let terminated = diverged || hull_down || self.total_reward < -100.0;
         let status = if terminated {
             EpisodeStatus::Terminated
         } else if self.steps >= self.config.max_steps {
@@ -611,7 +648,13 @@ impl Environment for BipedalWalker {
         };
 
         // Apply fall penalty
-        let final_reward = if hull_down { reward - 100.0 } else { reward };
+        let final_reward = if diverged {
+            0.0
+        } else if hull_down {
+            reward - 100.0
+        } else {
+            reward
+        };
         // Single exit: exactly one snapshot is built, and the guard is fed that
         // snapshot's own status, so no branch can forget to record.
         let snapshot = Snapshot {
@@ -1368,5 +1411,184 @@ mod scene_tests {
         env.state.leg1_contact = false;
         env.state.leg2_contact = false;
         assert_eq!(count(&env), 0);
+    }
+}
+
+#[cfg(test)]
+mod diverged_step_tests {
+    //! A diverged step ends the episode (ADR 0107). The config here
+    //! validates: its values are finite, and too large for the solver.
+    // Exact comparison is intentional throughout this test module: a diverged
+    // step's reward is the literal `0.0`, assigned and read back without
+    // arithmetic. A tolerance would let a small non-zero reward pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+
+    use super::BipedalWalker;
+    use rlevo_core::config::{ConstraintKind, Validate};
+
+    use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(
+                    status,
+                    EpisodeStatus::Terminated,
+                    "the refusal names the status that ended the episode"
+                );
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    /// Motors no step survives.
+    fn diverging() -> BipedalWalker {
+        BipedalWalker::with_config(BipedalWalkerConfig {
+            motors_torque: 1e30,
+            speed_hip: 1e30,
+            speed_knee: 1e30,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap()
+    }
+
+    const FULL: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, 1.0, -1.0]);
+
+    /// The first full-torque step diverges: `Terminated` with reward `0.0`,
+    /// and not the `-100` of a fall, with the observation as read.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        let mut env = diverging();
+        let reset = env.reset().unwrap();
+        assert!(
+            reset.observation.is_finite(),
+            "the reset is an ordinary one"
+        );
+
+        let snap = env.step(FULL).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the motors must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(
+            snap.reward.0, 0.0,
+            "a diverged step earns nothing, and not the -100 of a fall"
+        );
+        assert!(
+            env.total_reward.is_finite(),
+            "the diverged reward stays out of the running total: {}",
+            env.total_reward
+        );
+        assert_refused_as_terminated(env.step(FULL));
+    }
+
+    /// Stepping a non-finite world on makes the broad phase index out of
+    /// bounds within twenty steps. Ending the episode on the first diverged
+    /// step is what keeps the walker from reaching that, episode after
+    /// episode.
+    #[test]
+    fn test_diverged_episodes_never_reach_the_broad_phase_panic() {
+        let mut env = diverging();
+        for episode in 0..30 {
+            let reset = env.reset().unwrap();
+            assert!(reset.observation.is_finite(), "episode {episode}");
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps <= 3, "episode {episode} ran past its diverged step");
+                if env.step(FULL).unwrap().status.is_done() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A world that diverges in its warm-start step is refused where it is
+    /// built. The gravity validates, being finite, and is more than the
+    /// solver survives; before this the environment was built and its
+    /// `reset` returned a non-finite observation as `Running`.
+    #[test]
+    fn test_bipedal_walker_refuses_a_world_that_diverges_as_it_is_built() {
+        for gravity in [-1e38, -1e30, -1e28, 1e28, 1e38] {
+            let config = BipedalWalkerConfig {
+                gravity,
+                ..BipedalWalkerConfig::default()
+            };
+            assert!(
+                config.validate().is_ok(),
+                "gravity = {gravity} is finite and validates"
+            );
+            let err = BipedalWalker::with_config(config)
+                .err()
+                .unwrap_or_else(|| panic!("gravity = {gravity} must not build an environment"));
+            assert_eq!(err.field, "gravity", "gravity = {gravity}: {err:?}");
+            assert!(
+                matches!(err.kind, ConstraintKind::Custom(_)),
+                "gravity = {gravity}: {:?}",
+                err.kind
+            );
+        }
+    }
+
+    /// A large gravity the solver does survive still builds, and its reset
+    /// reads finite: the refusal is for a diverged world, not a large number.
+    #[test]
+    fn test_bipedal_walker_builds_under_a_large_gravity_it_survives() {
+        for gravity in [-1e20, -1e6, 0.0, 9.8] {
+            let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
+                gravity,
+                ..BipedalWalkerConfig::default()
+            })
+            .unwrap_or_else(|err| panic!("gravity = {gravity} must build: {err:?}"));
+            let reset = env.reset().unwrap();
+            assert!(
+                reset.observation.is_finite(),
+                "gravity = {gravity}: the reset reads finite, got {:?}",
+                reset.observation
+            );
+        }
+    }
+
+    /// `reset` rebuilds the world, so it meets the same refusal, as
+    /// `EnvironmentError::Config`. A finished episode stays finished: the
+    /// guard is not re-opened over a world that never came up.
+    #[test]
+    fn test_bipedal_walker_reset_refuses_a_world_that_diverges_as_it_is_rebuilt() {
+        let mut env = diverging();
+        env.reset().unwrap();
+        let ended = env.step(FULL).unwrap();
+        assert_eq!(
+            ended.status,
+            EpisodeStatus::Terminated,
+            "the motors end the episode on its first step"
+        );
+
+        env.config.gravity = -1e30;
+        match env.reset() {
+            Err(EnvironmentError::Config(err)) => {
+                assert_eq!(err.field, "gravity", "the refusal names the field: {err:?}");
+            }
+            other => panic!("expected a config error from reset, got {other:?}"),
+        }
+        assert_refused_as_terminated(env.step(FULL));
+
+        env.config.gravity = BipedalWalkerConfig::default().gravity;
+        let reset = env.reset().unwrap();
+        assert!(
+            reset.observation.is_finite(),
+            "a reset under a gravity the solver survives opens an episode again"
+        );
     }
 }

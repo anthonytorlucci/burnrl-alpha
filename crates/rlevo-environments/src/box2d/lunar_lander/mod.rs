@@ -23,6 +23,8 @@
 //! - Crash (lander touches ground without both legs) → `Terminated` (`$-100$`).
 //! - Out of bounds → `Terminated` (`$-100$`).
 //! - Soft landing (both legs down, low velocity and angle) → `Terminated` (+100).
+//! - A step that diverges (a body, the observation or the reward is
+//!   non-finite) → `Terminated`, reward `0.0` (ADR 0107).
 //! - Step count reaches `config.max_steps` (default 1000) → `Truncated`.
 //!
 //! ## Quick start

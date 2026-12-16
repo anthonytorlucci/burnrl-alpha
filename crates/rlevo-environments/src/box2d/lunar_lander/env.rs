@@ -341,6 +341,19 @@ impl LunarLanderCore {
         let obs = self.compute_obs();
         let shaping = Self::shaping(&obs);
         let reward_shaping = shaping - self.state.prev_shaping;
+
+        // A diverged step ends the episode with no reward (ADR 0107): a body,
+        // the observation or the shaping delta is non-finite. The delta is
+        // tested beside the observation because a finite state far enough out
+        // overflows the shaping potential. `prev_shaping` keeps its last finite
+        // value, so the state stays valid and the metadata stays finite.
+        if !(self.world.motion_is_finite() && obs.is_finite() && reward_shaping.is_finite()) {
+            debug_assert!(
+                self.state.is_valid(),
+                "LunarLanderState invariant violated after a diverged step"
+            );
+            return (obs, 0.0, EpisodeStatus::Terminated);
+        }
         self.state.prev_shaping = shaping;
 
         let ctrl_cost = 0.3 * (main.abs() + lateral.abs());
@@ -461,6 +474,10 @@ impl Environment for LunarLanderDiscrete {
     /// - `Running` — episode continues.
     /// - `Terminated` — lander crashed (hull contacts the ground) or flew out
     ///   of bounds (reward `$-100$`), or landed softly (reward +100).
+    ///   A step that diverges is `Terminated` with a reward of `0.0`
+    ///   (ADR 0107): a body of the world, the observation or the shaping
+    ///   delta is non-finite. Its shaping metadata is the last finite
+    ///   potential, the one of the step before.
     /// - `Truncated` — `config.max_steps` reached without a terminal event.
     ///
     /// # Errors
@@ -568,6 +585,9 @@ impl Environment for LunarLanderContinuous {
     }
 
     /// Advance the simulation by one timestep and return the resulting snapshot.
+    ///
+    /// The status is as [`LunarLanderDiscrete`]'s `step` gives it, a diverged
+    /// step included: `Terminated` with a reward of `0.0` (ADR 0107).
     ///
     /// # Errors
     ///
@@ -1338,5 +1358,158 @@ mod scene_tests {
             rewards
         };
         assert_eq!(run(false), run(true));
+    }
+}
+
+#[cfg(test)]
+mod diverged_step_tests {
+    //! A diverged step ends the episode (ADR 0107). Every config here
+    //! validates: its values are finite, and too large for the solver.
+    // Exact comparison is intentional throughout this test module: a diverged
+    // step's reward is the literal `0.0`, assigned and read back without
+    // arithmetic. A tolerance would let a small non-zero reward pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+
+    use super::{LunarLanderContinuous, LunarLanderDiscrete};
+    use crate::box2d::lunar_lander::{
+        LunarLanderConfig, LunarLanderContinuousAction, LunarLanderDiscreteAction,
+        METADATA_KEY_SHAPING,
+    };
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(
+                    status,
+                    EpisodeStatus::Terminated,
+                    "the refusal names the status that ended the episode"
+                );
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    /// An engine no step survives: the thrust overflows `f32` and every body
+    /// comes back non-finite.
+    fn diverging() -> LunarLanderConfig {
+        LunarLanderConfig {
+            main_engine_power: 1e30,
+            ..LunarLanderConfig::default()
+        }
+    }
+
+    /// The first full-thrust step diverges: `Terminated`, reward `0.0`, the
+    /// observation as read, and a finite shaping potential in the metadata.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the engine must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+        let shaping = snap.metadata.as_ref().unwrap().components[METADATA_KEY_SHAPING];
+        assert!(shaping.is_finite(), "shaping = {shaping}");
+        assert_refused_as_terminated(env.step(LunarLanderContinuousAction([0.0, 0.0])));
+    }
+
+    /// The discrete lander shares the step, and the rule with it.
+    #[test]
+    fn test_diverged_step_terminates_the_discrete_lander() {
+        let mut env = LunarLanderDiscrete::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderDiscreteAction::MainEngine).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the engine must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+        assert_refused_as_terminated(env.step(LunarLanderDiscreteAction::DoNothing));
+    }
+
+    /// A step can diverge with every observed value finite: under a gravity
+    /// of `-1e38` the lander's speed is finite and its square is not, so the
+    /// shaping potential overflows. The reward is what gives it away.
+    #[test]
+    fn test_a_finite_observation_with_a_non_finite_reward_is_a_diverged_step() {
+        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig {
+            gravity: -1e38,
+            ..LunarLanderConfig::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderContinuousAction([0.0, 0.0])).unwrap();
+        assert!(
+            snap.observation.is_finite(),
+            "this case needs a finite observation, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a non-finite reward alone is a diverged step"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+    }
+
+    /// `reset` after a diverged step rebuilds the world: the next episode
+    /// starts finite and running.
+    #[test]
+    fn test_reset_after_a_diverged_step_starts_a_finite_episode() {
+        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+        let diverged = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
+        assert_eq!(
+            diverged.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+
+        let fresh = env.reset().unwrap();
+        assert!(
+            fresh.observation.is_finite(),
+            "the rebuilt world reads finite, got {:?}",
+            fresh.observation
+        );
+        assert_eq!(
+            fresh.status,
+            EpisodeStatus::Running,
+            "a reset opens a running episode"
+        );
+        // No thrust, so this step is an ordinary one.
+        let snap = env.step(LunarLanderContinuousAction([0.0, 0.0])).unwrap();
+        assert!(
+            snap.observation.is_finite() && snap.reward.0.is_finite(),
+            "an unpowered step after the reset is finite, reward {}",
+            snap.reward.0
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Running,
+            "an unpowered step after the reset runs on"
+        );
     }
 }
