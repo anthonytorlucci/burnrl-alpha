@@ -23,6 +23,8 @@
 //!
 //! - Hull contacts the ground → `Terminated` (`$-100$` penalty applied).
 //! - Cumulative reward < `$-100$` → `Terminated`.
+//! - A step that diverges (a body, the observation or the reward is
+//!   non-finite) → `Terminated`, reward `0.0` (ADR 0107).
 //! - Step count reaches `config.max_steps` (default 1600) → `Truncated`.
 //!
 //! ## Quick start

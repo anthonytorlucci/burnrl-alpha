@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 /// Configuration for [`super::CarRacing`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarRacingConfig {
-    /// Number of Bezier control points for track generation.
+    /// Number of control points the track's spline passes through. At least
+    /// three, the fewest that enclose an area.
     pub track_n_checkpoints: usize,
     /// Track turn rate (curvature control).
     pub track_turn_rate: f32,
-    /// Half-width of the road surface (world units).
+    /// Full width of the road surface, in thirtieths of a world unit: the
+    /// default of 40 is a road 1.33 world units wide.
     pub track_width: f32,
     /// Fraction of track tiles that must be visited to complete a lap.
     pub lap_complete_percent: f32,
@@ -65,7 +67,12 @@ impl Default for CarRacingConfig {
 impl Validate for CarRacingConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         const C: &str = "CarRacingConfig";
-        config::nonzero(C, "track_n_checkpoints", self.track_n_checkpoints)?;
+        config::at_least(
+            C,
+            "track_n_checkpoints",
+            self.track_n_checkpoints,
+            super::track::MIN_CHECKPOINTS,
+        )?;
         config::positive(C, "track_width", f64::from(self.track_width))?;
         config::positive(
             C,
@@ -83,6 +90,13 @@ impl Validate for CarRacingConfig {
         config::ordered(C, "frame_penalty", f64::from(self.frame_penalty), 0.0)?;
         config::positive(C, "car_density", f64::from(self.car_density))?;
         config::in_range(C, "friction", 0.0, f64::INFINITY, f64::from(self.friction))?;
+        config::in_range(
+            C,
+            "gravity",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.gravity),
+        )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
         config::positive(C, "dt", f64::from(self.dt))?;
         Ok(())
@@ -113,5 +127,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "track_width");
+    }
+
+    /// Gravity has no bound and must still be finite (ADR 0060): a
+    /// non-finite one makes every step non-finite. Any finite value
+    /// validates, whatever its sign.
+    #[test]
+    fn test_car_racing_config_rejects_non_finite_gravity() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = CarRacingConfig {
+                gravity: bad,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "gravity", "{bad}");
+            assert!(
+                matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                "gravity = {bad}: {:?}",
+                err.kind
+            );
+        }
+        for gravity in [-1e38, -9.8, 0.0, 9.8] {
+            let config = CarRacingConfig {
+                gravity,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gravity = {gravity}");
+        }
+    }
+
+    /// Three control points are the fewest that enclose an area. One gives a
+    /// point and two a line; both used to validate.
+    #[test]
+    fn test_car_racing_config_needs_three_checkpoints() {
+        for checkpoints in [0, 1, 2] {
+            let err = CarRacingConfig {
+                track_n_checkpoints: checkpoints,
+                ..CarRacingConfig::default()
+            }
+            .validate()
+            .expect_err("fewer than three checkpoints is refused");
+            assert_eq!(err.field, "track_n_checkpoints", "{checkpoints}: {err:?}");
+            assert_eq!(
+                err.kind,
+                config::ConstraintKind::TooSmall {
+                    min: 3,
+                    got: checkpoints as u64
+                },
+                "{checkpoints} checkpoints"
+            );
+        }
+        assert!(
+            CarRacingConfig {
+                track_n_checkpoints: 3,
+                ..CarRacingConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "three checkpoints validate"
+        );
     }
 }

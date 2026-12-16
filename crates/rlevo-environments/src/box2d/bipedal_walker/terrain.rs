@@ -91,6 +91,7 @@ fn positive_finite(config: &'static str, field: &'static str, got: f32) -> Resul
 /// satisfy, for the polyline `pts`:
 ///
 /// - `pts.len() >= 2` — at least one segment exists.
+/// - Every coordinate of every point is **finite**.
 /// - `pts[i][0] <= pts[i + 1][0]` for all `i` — x is **non-decreasing**
 ///   left-to-right (a decreasing step would build a backwards, overlapping
 ///   ground collider).

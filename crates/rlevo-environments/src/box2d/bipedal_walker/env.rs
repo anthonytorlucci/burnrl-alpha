@@ -6,15 +6,17 @@
 //!
 //! The walker body is assembled from five rigid bodies (hull + two upper legs +
 //! two lower legs) connected by four revolute joints (two hips, two knees).
-//! Each joint has a velocity motor whose target speed is set by the action and
-//! capped by `motors_torque`. Physics advances one step of `dt` seconds per
-//! `step()` call.
+//! Each joint has a velocity motor whose target speed is set by the action
+//! and whose torque is capped by `motors_torque`. How hard the motor pulls
+//! toward its target is a fixed gain and no part of the config. Physics
+//! advances one step of `dt` seconds per `step()` call.
 //!
 //! ## Reward shaping
 //!
-//! Each step the reward is `$\text{vel\_x} - 0.3 \times \sum_i a_i^2$`, where `vel_x` is the hull's
-//! horizontal velocity and `$a_i$` are the four action components. If the hull contacts the ground an
-//! additional `$-100$` penalty is subtracted from that step's reward and the episode is terminated.
+//! Each step the reward is `$\Delta x / dt - 0.3 \times \sum_i a_i^2$`, where `$\Delta x$` is how
+//! far the hull moved forward over the step and `$a_i$` are the four action components. If the hull
+//! contacts the ground an additional `$-100$` penalty is subtracted from that step's reward and the
+//! episode is terminated.
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -49,6 +51,30 @@ const LOWER_H: f32 = 34.0 / 2.0;
 const SCALE: f32 = 30.0;
 /// Ground y-level (world units).
 const GROUND_Y: f32 = -1.0;
+/// How hard a joint motor pulls toward its target speed: the damping of
+/// rapier's acceleration-based motor, in 1/s. At 80 and a `dt` of 1/50 s the
+/// motor closes about three fifths of the speed error in a step that nothing
+/// resists.
+///
+/// It is a constant and not `motors_torque`. The config value was passed
+/// here as well as to the torque cap, so raising the cap also stiffened the
+/// motor. The value is the default cap's, which keeps the default walker's
+/// motion as it was.
+const MOTOR_GAIN: f32 = 80.0;
+/// Half the thickness of a terrain segment's collider, in world units. A
+/// segment is centred on the terrain line, so the surface the walker stands
+/// on is this far above it.
+const TERRAIN_HALF_THICKNESS: f32 = 0.05;
+/// The gap between the walker's feet and the spawn pad as the world is built,
+/// in world units: enough that no part of it starts inside the ground.
+const SPAWN_CLEARANCE: f32 = 0.05;
+/// The collision groups of every part of the walker: it is in a group of its
+/// own and collides with the first group only. Terrain keeps the default
+/// groups, which are every group, so the walker meets the terrain and no part
+/// of the walker meets another. Its two legs are built on top of one another
+/// and would otherwise push each other apart and hold both contact flags set.
+const WALKER_GROUPS: InteractionGroups =
+    InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And);
 
 /// `BipedalWalker` reinforcement learning environment.
 ///
@@ -83,7 +109,8 @@ pub struct BipedalWalker {
     terrain: Box<dyn TerrainGenerator>,
     rng: StdRng,
     steps: usize,
-    /// Running sum of rewards (for the < `$-100$` termination check).
+    /// The sum of the rewards this episode has returned, the fall penalty
+    /// included. Its one reader is the < `$-100$` termination check.
     total_reward: f32,
     /// Rejects a `step()` taken after the walker fell (or the episode was truncated). Neither
     /// termination condition is a latch the physics enforces: the fallen hull stays in contact with
@@ -108,7 +135,8 @@ impl BipedalWalker {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
-    /// non-positive `motors_torque`, `dt`, or `max_steps == 0`).
+    /// non-positive `motors_torque`, `dt`, or `max_steps == 0`), or if the
+    /// world diverges in its warm-start step (ADR 0107).
     pub fn with_config(config: BipedalWalkerConfig) -> Result<Self, ConfigError> {
         let terrain: Box<dyn TerrainGenerator> = match config.terrain {
             BipedalTerrain::Flat => Box::new(FlatTerrain),
@@ -126,7 +154,9 @@ impl BipedalWalker {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`] if `config` fails [`Validate`].
+    /// Returns a [`ConfigError`] if `config` fails [`Validate`], if `terrain`
+    /// violates its output contract (ADR 0040), or if the world diverges in
+    /// its warm-start step (ADR 0107).
     pub fn with_terrain(
         config: BipedalWalkerConfig,
         terrain: Box<dyn TerrainGenerator>,
@@ -173,32 +203,73 @@ impl BipedalWalker {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if the active [`TerrainGenerator`] violates its
-    /// output contract (ADR 0040): fewer than two points, or a decreasing x
-    /// step. This is the single chokepoint that enforces the terrain-output
-    /// invariant before any collider is built.
+    /// output contract (ADR 0040): fewer than two points, a point that is not
+    /// finite, or a decreasing x step. The error's message says which. This is
+    /// the single chokepoint that enforces the terrain-output invariant before
+    /// any collider is built.
+    ///
+    /// Returns a [`ConfigError`] naming `gravity` if the warm-start step
+    /// leaves a body non-finite (ADR 0107).
     fn rebuild_world(&mut self) -> Result<(), ConfigError> {
         self.world = RapierWorld::new(Vector::new(0.0, self.config.gravity), self.config.dt);
         let pts: Vec<[f32; 2]> = self.terrain.generate(&mut self.rng);
-        // Validate the generator output contract (ADR 0040): at least two
-        // points, x non-decreasing left-to-right. Hardcore terrain generation
-        // can backtrack its final point for some seeds, producing a
-        // non-monotonic x-sequence; building a ground collider straight from
-        // those points would yield a backwards or zero-length segment. This
-        // check is the chokepoint that catches that before any collider is
-        // built.
-        if pts.len() < 2 || pts.windows(2).any(|w| w[0][0] > w[1][0]) {
+        // Validate the generator output contract (ADR 0040), one rule at a
+        // time so that the refusal says which was broken: at least two
+        // points, every coordinate finite, x non-decreasing left-to-right.
+        // Hardcore terrain generation can backtrack its final point for some
+        // seeds, producing a non-monotonic x-sequence; building a ground
+        // collider straight from those points would yield a backwards or
+        // zero-length segment. This check is the chokepoint that catches that
+        // before any collider is built.
+        //
+        // Finiteness is checked before order. No comparison with a `NaN` is
+        // true, so a `NaN` x passes the order check, and a non-finite point
+        // would become a ground collider that `motion_is_finite` does not
+        // read, a fixed body being one it skips.
+        let broken = if pts.len() < 2 {
+            Some("terrain generator produced fewer than 2 points")
+        } else if pts.iter().flatten().any(|c| !c.is_finite()) {
+            Some("terrain generator produced a point that is not finite")
+        } else if pts.windows(2).any(|w| w[0][0] > w[1][0]) {
+            Some("terrain generator produced a point whose x decreases from the one before")
+        } else {
+            None
+        };
+        if let Some(rule) = broken {
             return Err(ConfigError {
                 config: "BipedalWalker",
                 field: "terrain",
-                kind: ConstraintKind::Custom(
-                    "terrain generator produced fewer than 2 non-decreasing points",
-                ),
+                kind: ConstraintKind::Custom(rule),
             });
         }
         self.build_ground(&pts);
         self.build_walker();
-        // Warm-start: one step so joints settle
+        self.warm_start()
+    }
+
+    /// Takes the one step that lets the joints settle, and refuses a world
+    /// that step has diverged.
+    ///
+    /// A diverged world cannot open an episode: `reset` has no status to say
+    /// so with, and stepping it on panics in the broad phase (ADR 0107). No
+    /// config is known to reach this. The one that did, a large gravity, did
+    /// it by throwing the walker out of the ground it was then built inside.
+    /// `gravity` is still the field the error names, as the likeliest cause
+    /// of another.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] naming `gravity` if a body is non-finite
+    /// after the step.
+    fn warm_start(&mut self) -> Result<(), ConfigError> {
         self.world.step();
+        if !self.world.motion_is_finite() {
+            return Err(ConfigError {
+                config: "BipedalWalker",
+                field: "gravity",
+                kind: ConstraintKind::Custom("the world diverged in its warm-start step"),
+            });
+        }
         Ok(())
     }
 
@@ -228,7 +299,7 @@ impl BipedalWalker {
             let angle = dy.atan2(dx);
             let seg_rb = self.world.add_body(RigidBodyBuilder::fixed());
             self.world.add_collider(
-                ColliderBuilder::cuboid(len, 0.05)
+                ColliderBuilder::cuboid(len, TERRAIN_HALF_THICKNESS)
                     .rotation(angle)
                     .translation(Vector::new(mx, my + GROUND_Y))
                     .friction(self.config.hull_friction),
@@ -239,7 +310,14 @@ impl BipedalWalker {
 
     fn build_walker(&mut self) {
         let spawn_x = 0.0;
-        let spawn_y = GROUND_Y + HULL_H / SCALE + LEG_H * 2.0 / SCALE + 0.05;
+        // The hull's centre, with both segments of a leg hanging straight
+        // below it and the feet just clear of the spawn pad's surface.
+        let spawn_y = GROUND_Y
+            + TERRAIN_HALF_THICKNESS
+            + SPAWN_CLEARANCE
+            + LOWER_H * 2.0 / SCALE
+            + LEG_H * 2.0 / SCALE
+            + HULL_H / SCALE;
 
         // Hull
         let hull_rb = self.world.add_body(
@@ -251,7 +329,8 @@ impl BipedalWalker {
         self.world.add_collider(
             ColliderBuilder::cuboid(HULL_W / SCALE, HULL_H / SCALE)
                 .density(5.0)
-                .friction(self.config.hull_friction),
+                .friction(self.config.hull_friction)
+                .collision_groups(WALKER_GROUPS),
             hull_rb,
         );
         self.state.hull_handle = hull_rb;
@@ -289,7 +368,6 @@ impl BipedalWalker {
             Vector::new(-LEG_W / SCALE / 2.0, -HULL_H / SCALE),
             Vector::new(0.0, LEG_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_hip,
         );
         self.state.knee1_joint = self.attach_revolute(
             self.state.leg1_upper_handle,
@@ -297,7 +375,6 @@ impl BipedalWalker {
             Vector::new(0.0, -LEG_H / SCALE),
             Vector::new(0.0, LOWER_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_knee,
         );
         self.state.hip2_joint = self.attach_revolute(
             hull_rb,
@@ -305,7 +382,6 @@ impl BipedalWalker {
             Vector::new(LEG_W / SCALE / 2.0, -HULL_H / SCALE),
             Vector::new(0.0, LEG_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_hip,
         );
         self.state.knee2_joint = self.attach_revolute(
             self.state.leg2_upper_handle,
@@ -313,7 +389,6 @@ impl BipedalWalker {
             Vector::new(0.0, -LEG_H / SCALE),
             Vector::new(0.0, LOWER_H / SCALE),
             self.config.motors_torque,
-            self.config.speed_knee,
         );
     }
 
@@ -327,13 +402,16 @@ impl BipedalWalker {
         self.world.add_collider(
             ColliderBuilder::cuboid(hw, hh)
                 .density(1.0)
-                .friction(self.config.leg_friction),
+                .friction(self.config.leg_friction)
+                .collision_groups(WALKER_GROUPS),
             rb,
         );
         rb
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Joins `child` to `parent` with a revolute joint whose motor can
+    /// deliver at most `max_torque`. The motor's target speed is set each
+    /// step, by `apply_motors`.
     fn attach_revolute(
         &mut self,
         parent: RigidBodyHandle,
@@ -341,7 +419,6 @@ impl BipedalWalker {
         anchor1: Vector,
         anchor2: Vector,
         max_torque: f32,
-        _speed: f32,
     ) -> ImpulseJointHandle {
         let mut joint = RevoluteJoint::new();
         joint.set_local_anchor1(anchor1);
@@ -353,7 +430,6 @@ impl BipedalWalker {
 
     fn apply_motors(&mut self, action: &BipedalWalkerAction) {
         let [h1, k1, h2, k2] = action.0;
-        let torque = self.config.motors_torque;
         let speed_hip = self.config.speed_hip;
         let speed_knee = self.config.speed_knee;
 
@@ -363,11 +439,11 @@ impl BipedalWalker {
             (self.state.hip2_joint, h2, speed_hip),
             (self.state.knee2_joint, k2, speed_knee),
         ] {
-            if let Some(joint) = self.world.joints_mut().get_mut(handle, true) {
-                joint
-                    .data
-                    .set_motor_velocity(JointAxis::AngX, target * speed, torque);
-            }
+            self.world.joint_mut(handle).data.set_motor_velocity(
+                JointAxis::AngX,
+                target * speed,
+                MOTOR_GAIN,
+            );
         }
     }
 
@@ -379,16 +455,13 @@ impl BipedalWalker {
     /// physics geometry via [`cast_lidar`](Self::cast_lidar). It is not cached on
     /// the state; it is recomputed on demand each `reset()` / `step()`.
     fn compute_observation(&self, state: &BipedalWalkerState) -> BipedalWalkerObservation {
-        let bodies = self.world.bodies();
-        let joints_set = self.world.joints();
         let mut v = [0.0f32; 24];
 
-        if let Some(hull) = bodies.get(state.hull_handle) {
-            v[0] = hull.rotation().angle();
-            v[1] = hull.angvel();
-            v[2] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
-            v[3] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
-        }
+        let hull = self.world.body(state.hull_handle);
+        v[0] = hull.rotation().angle();
+        v[1] = hull.angvel();
+        v[2] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
+        v[3] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
 
         // Joint observations: relative angle and speed-normalized relative
         // angular velocity between each joint's parent (body1) and child (body2).
@@ -403,12 +476,10 @@ impl BipedalWalker {
             (state.knee2_joint, 11, self.config.speed_knee),
         ];
         for (jhandle, base, speed) in joints {
-            if let Some(j) = joints_set.get(jhandle)
-                && let (Some(p), Some(c)) = (bodies.get(j.body1), bodies.get(j.body2))
-            {
-                v[base] = c.rotation().angle() - p.rotation().angle();
-                v[base + 1] = (c.angvel() - p.angvel()) / speed;
-            }
+            let joint = self.world.joint(jhandle);
+            let (p, c) = (self.world.body(joint.body1), self.world.body(joint.body2));
+            v[base] = c.rotation().angle() - p.rotation().angle();
+            v[base + 1] = (c.angvel() - p.angvel()) / speed;
         }
         v[8] = f32::from(state.leg1_contact);
         v[13] = f32::from(state.leg2_contact);
@@ -422,43 +493,32 @@ impl BipedalWalker {
 
     fn cast_lidar(&self, state: &BipedalWalkerState) -> [f32; 10] {
         let mut readings = [1.0f32; 10];
-        if let Some(hull) = self.world.bodies().get(state.hull_handle) {
-            let origin = hull.translation();
-            for (i, reading) in readings.iter_mut().enumerate() {
-                let dir = lidar_direction(i);
-                if let Some(toi) = self.world.cast_ray(
-                    Vector::new(origin.x, origin.y),
-                    dir,
-                    self.config.lidar_range,
-                ) {
-                    *reading = (toi / self.config.lidar_range).clamp(0.0, 1.0);
-                }
+        let origin = self.world.body(state.hull_handle).translation();
+        for (i, reading) in readings.iter_mut().enumerate() {
+            let dir = lidar_direction(i);
+            // The rays start inside the hull, and they are solid, so they
+            // are cast at the terrain alone: its bodies are the fixed ones.
+            // Any filter that let the walker in would read the hull at
+            // distance zero on every ray.
+            if let Some(toi) = self.world.cast_ray(
+                Vector::new(origin.x, origin.y),
+                dir,
+                self.config.lidar_range,
+                QueryFilter::only_fixed(),
+            ) {
+                *reading = (toi / self.config.lidar_range).clamp(0.0, 1.0);
             }
         }
         readings
     }
 
     fn update_contact_flags(&mut self) {
-        let lower1 = self
-            .world
-            .bodies()
-            .get(self.state.leg1_lower_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        let lower2 = self
-            .world
-            .bodies()
-            .get(self.state.leg2_lower_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        self.state.leg1_contact = lower1.is_some_and(|c| self.world.is_in_contact(c));
-        self.state.leg2_contact = lower2.is_some_and(|c| self.world.is_in_contact(c));
+        self.state.leg1_contact = self.world.body_is_in_contact(self.state.leg1_lower_handle);
+        self.state.leg2_contact = self.world.body_is_in_contact(self.state.leg2_lower_handle);
     }
 
     fn hull_touching_ground(&self) -> bool {
-        self.world
-            .bodies()
-            .get(self.state.hull_handle)
-            .and_then(|b| b.colliders().iter().next().copied())
-            .is_some_and(|c| self.world.is_in_contact(c))
+        self.world.body_is_in_contact(self.state.hull_handle)
     }
 
     /// Compute the per-step reward.
@@ -466,19 +526,30 @@ impl BipedalWalker {
     /// The formula is:
     ///
     /// ```math
-    /// \text{reward} = \text{vel\_x} - 0.3 \times (a_0^2 + a_1^2 + a_2^2 + a_3^2)
+    /// \text{reward} = \text{progress} - 0.3 \times (a_0^2 + a_1^2 + a_2^2 + a_3^2)
     /// ```
     ///
-    /// where `vel_x` is the hull's horizontal velocity (world units per second)
-    /// and `$a_i$` are the four action components. The quadratic control penalty
-    /// discourages wasteful motor effort; the velocity term rewards forward
-    /// progress.
+    /// where `progress` is `$\Delta x / dt$`, the distance the hull moved
+    /// forward over the step divided by the step's length (world units per
+    /// second), and `$a_i$` are the four action components. The quadratic
+    /// control penalty discourages wasteful motor effort; the progress term
+    /// rewards moving forward.
+    ///
+    /// The progress terms of an episode add up to the distance the hull has
+    /// covered, over `dt`, whatever path it took. The hull's velocity at the
+    /// end of a step is not that: where a contact moves the hull, the two
+    /// differ, and a walker could be paid for speed it did not travel at.
     ///
     /// If the hull contacts the ground the caller in `step()` subtracts an additional `$-100$` from
     /// the value returned here.
-    fn compute_reward(action: &BipedalWalkerAction, vel_x: f32) -> f32 {
+    fn compute_reward(action: &BipedalWalkerAction, progress: f32) -> f32 {
         let ctrl_cost = 0.3 * action.0.iter().map(|a| a * a).sum::<f32>();
-        vel_x - ctrl_cost
+        progress - ctrl_cost
+    }
+
+    /// The hull's forward position.
+    fn hull_x(&self) -> f32 {
+        self.world.body(self.state.hull_handle).translation().x
     }
 
     /// Borrow the internal physics state for in-crate invariant tests.
@@ -521,7 +592,8 @@ impl Environment for BipedalWalker {
     /// # Errors
     ///
     /// Returns [`EnvironmentError::Config`] if the active terrain generator
-    /// violates its output contract (ADR 0040) when the world is rebuilt. On
+    /// violates its output contract (ADR 0040) when the world is rebuilt, or
+    /// if the rebuilt world diverges in its warm-start step (ADR 0107). On
     /// that path the guard is deliberately left **latched**: the sole fallible
     /// call runs first, and the guard is cleared only once a whole new world is
     /// in hand. Clearing it first would re-open a finished episode over the
@@ -548,12 +620,25 @@ impl Environment for BipedalWalker {
 
     /// Advance the simulation by one timestep and return the resulting snapshot.
     ///
+    /// The episode is `Terminated` when the hull touches the ground, with
+    /// `-100` added to that step's reward, or when the cumulative reward
+    /// falls below `-100`; and `Truncated` once `steps` reaches
+    /// `config.max_steps`. A step that diverges is `Terminated` with a reward
+    /// of `0.0` (ADR 0107): a body of the world, the observation or the
+    /// reward is non-finite.
+    ///
     /// # Errors
     ///
     /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has
     /// already ended; call [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if any component of `action` is
     /// outside `[-1, 1]` or is non-finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: Self::ActionType,
@@ -578,30 +663,41 @@ impl Environment for BipedalWalker {
             )));
         }
 
+        let x_before = self.hull_x();
         self.apply_motors(&action);
         self.world.step();
         self.steps += 1;
         self.update_contact_flags();
 
-        let vel_x = self
-            .world
-            .bodies()
-            .get(self.state.hull_handle)
-            .map_or(0.0, |b| b.linvel().x);
-        let reward = Self::compute_reward(&action, vel_x);
-        self.total_reward += reward;
+        let progress = (self.hull_x() - x_before) / self.config.dt;
+        let reward = Self::compute_reward(&action, progress);
 
         let obs = self.observe();
-        // Mirror the observation onto the state so `is_valid` can check its
-        // finiteness (physics-divergence detector); see `BipedalWalkerState`.
+        // Mirror the observation onto the state; see `BipedalWalkerState`.
         self.state.last_obs = obs.clone();
+
+        // A diverged step ends the episode with no reward (ADR 0107): a body,
+        // the observation or the reward is non-finite. It is a rule of the
+        // step and not an assertion, so the state invariant, which includes a
+        // finite `last_obs`, is asserted for every other step. The rest of
+        // the invariant is the handles, which only `rebuild_world` writes, so
+        // nothing a step can break goes unasserted on a diverged one.
+        let diverged = !(self.world.motion_is_finite() && obs.is_finite() && reward.is_finite());
         debug_assert!(
-            self.state.is_valid(),
+            diverged || self.state.is_valid(),
             "BipedalWalkerState invariant violated after step"
         );
-
         let hull_down = self.hull_touching_ground();
-        let terminated = hull_down || self.total_reward < -100.0;
+        // The reward the step returns, fall penalty included.
+        let final_reward = if diverged {
+            0.0
+        } else if hull_down {
+            reward - 100.0
+        } else {
+            reward
+        };
+        self.total_reward += final_reward;
+        let terminated = diverged || hull_down || self.total_reward < -100.0;
         let status = if terminated {
             EpisodeStatus::Terminated
         } else if self.steps >= self.config.max_steps {
@@ -610,8 +706,6 @@ impl Environment for BipedalWalker {
             EpisodeStatus::Running
         };
 
-        // Apply fall penalty
-        let final_reward = if hull_down { reward - 100.0 } else { reward };
         // Single exit: exactly one snapshot is built, and the guard is fed that
         // snapshot's own status, so no branch can forget to record.
         let snapshot = Snapshot {
@@ -678,19 +772,15 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .flat_map(|leg| cuboid_outlines(world, leg))
         .collect();
         let hull = cuboid_outlines(world, s.hull_handle);
-        let lidar: Vec<[Point2; 2]> = world
-            .bodies()
-            .get(s.hull_handle)
-            .map(|hull| {
-                let origin = Point2::new(hull.translation().x, hull.translation().y);
-                let range = self.config.lidar_range;
-                self.cast_lidar(s)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &reading)| lidar_ray(origin, i, reading, range))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let hull_at = world.body(s.hull_handle).translation();
+        let origin = Point2::new(hull_at.x, hull_at.y);
+        let range = self.config.lidar_range;
+        let lidar: Vec<[Point2; 2]> = self
+            .cast_lidar(s)
+            .iter()
+            .enumerate()
+            .map(|(i, &reading)| lidar_ray(origin, i, reading, range))
+            .collect();
         let foot = (0.0, -LOWER_H / SCALE);
         let contacts = [
             (s.leg1_contact, s.leg1_lower_handle),
@@ -699,10 +789,7 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .into_iter()
         .filter(|(touching, _)| *touching)
         .filter_map(|(_, leg)| body_point(world, leg, foot));
-        let hull_x = world
-            .bodies()
-            .get(s.hull_handle)
-            .map_or(0.0, |b| b.translation().x);
+        let hull_x = hull_at.x;
         let lowest = hull
             .iter()
             .chain(&legs)
@@ -985,6 +1072,66 @@ mod tests {
                 vec![[-10.0, 0.0], [5.0, 0.0], [1.0, 0.0]]
             }
         }
+    }
+
+    /// Test-only generator: every point but one is sound, and that one has
+    /// the given x and y.
+    #[derive(Debug)]
+    struct OneBadPointTerrain([f32; 2]);
+
+    impl TerrainGenerator for OneBadPointTerrain {
+        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+            vec![[-10.0, 0.0], self.0, [190.0, 0.0]]
+        }
+    }
+
+    /// The message of the `Custom` kind a terrain refusal carries.
+    fn terrain_refusal(terrain: Box<dyn TerrainGenerator>) -> &'static str {
+        let err = BipedalWalker::with_terrain(BipedalWalkerConfig::default(), terrain)
+            .expect_err("the terrain breaks its output contract");
+        assert_eq!(
+            err.field, "terrain",
+            "the refusal names the terrain: {err:?}"
+        );
+        match err.kind {
+            ConstraintKind::Custom(message) => message,
+            other => panic!("a terrain refusal is a Custom kind, got {other:?}"),
+        }
+    }
+
+    /// Each way a generator can break its contract is refused with a message
+    /// of its own. One message used to stand for both.
+    #[test]
+    fn test_rebuild_world_says_which_terrain_rule_was_broken() {
+        let too_few = terrain_refusal(Box::new(TooFewPointsTerrain));
+        let backwards = terrain_refusal(Box::new(DecreasingXTerrain));
+        assert!(too_few.contains("fewer than 2"), "got: {too_few}");
+        assert!(backwards.contains("decreases"), "got: {backwards}");
+        assert_ne!(too_few, backwards, "the two refusals read differently");
+    }
+
+    /// A point with a `NaN` or an infinite coordinate is refused. A `NaN` x
+    /// used to pass, since no comparison with it is true, and the ground was
+    /// then built from it.
+    #[test]
+    fn test_rebuild_world_rejects_a_non_finite_terrain_point() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for point in [[bad, 0.0], [50.0, bad]] {
+                let message = terrain_refusal(Box::new(OneBadPointTerrain(point)));
+                assert!(
+                    message.contains("not finite"),
+                    "{point:?} is refused as non-finite, got: {message}"
+                );
+            }
+        }
+        assert!(
+            BipedalWalker::with_terrain(
+                BipedalWalkerConfig::default(),
+                Box::new(OneBadPointTerrain([50.0, 3.0]))
+            )
+            .is_ok(),
+            "the same terrain with a finite point builds"
+        );
     }
 
     #[test]
@@ -1368,5 +1515,726 @@ mod scene_tests {
         env.state.leg1_contact = false;
         env.state.leg2_contact = false;
         assert_eq!(count(&env), 0);
+    }
+}
+
+#[cfg(test)]
+mod diverged_step_tests {
+    //! A diverged step ends the episode (ADR 0107). The config here
+    //! validates: its values are finite, and too large for the solver.
+    // Exact comparison is intentional throughout this test module: a diverged
+    // step's reward is the literal `0.0`, assigned and read back without
+    // arithmetic. A tolerance would let a small non-zero reward pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+
+    use super::BipedalWalker;
+    use rlevo_core::config::{ConstraintKind, Validate};
+
+    use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(
+                    status,
+                    EpisodeStatus::Terminated,
+                    "the refusal names the status that ended the episode"
+                );
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    /// Motors no step survives.
+    fn diverging() -> BipedalWalker {
+        BipedalWalker::with_config(BipedalWalkerConfig {
+            motors_torque: 1e30,
+            speed_hip: 1e30,
+            speed_knee: 1e30,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap()
+    }
+
+    const FULL: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, 1.0, -1.0]);
+
+    /// The first full-torque step diverges: `Terminated` with reward `0.0`,
+    /// and not the `-100` of a fall, with the observation as read.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        let mut env = diverging();
+        let reset = env.reset().unwrap();
+        assert!(
+            reset.observation.is_finite(),
+            "the reset is an ordinary one"
+        );
+
+        let snap = env.step(FULL).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the motors must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(
+            snap.reward.0, 0.0,
+            "a diverged step earns nothing, and not the -100 of a fall"
+        );
+        assert!(
+            env.total_reward.is_finite(),
+            "the diverged reward stays out of the running total: {}",
+            env.total_reward
+        );
+        assert_refused_as_terminated(env.step(FULL));
+    }
+
+    /// Stepping a non-finite world on makes the broad phase index out of
+    /// bounds within twenty steps. Ending the episode on the first diverged
+    /// step is what keeps the walker from reaching that, episode after
+    /// episode.
+    #[test]
+    fn test_diverged_episodes_never_reach_the_broad_phase_panic() {
+        let mut env = diverging();
+        for episode in 0..30 {
+            let reset = env.reset().unwrap();
+            assert!(reset.observation.is_finite(), "episode {episode}");
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps <= 3, "episode {episode} ran past its diverged step");
+                if env.step(FULL).unwrap().status.is_done() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A world that diverges in its warm-start step is refused. No config
+    /// is known to diverge it, so a body is corrupted before the step is
+    /// taken again.
+    #[test]
+    fn test_bipedal_walker_warm_start_refuses_a_diverged_world() {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).unwrap();
+        assert!(
+            env.warm_start().is_ok(),
+            "a second warm-start step on a sound world is accepted"
+        );
+        let hull = env.state.hull_handle;
+        env.world
+            .bodies_mut()
+            .get_mut(hull)
+            .unwrap()
+            .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), true);
+        let err = env
+            .warm_start()
+            .expect_err("a non-finite body after the step is refused");
+        assert_eq!(err.field, "gravity", "the refusal names a field: {err:?}");
+        assert!(
+            matches!(err.kind, ConstraintKind::Custom(_)),
+            "it is no range or sign rule that was broken: {:?}",
+            err.kind
+        );
+    }
+
+    /// Every finite gravity builds a walker whose reset reads finite. Before
+    /// the walker was built clear of the ground, gravities of `1e28` and of
+    /// `1e35` and beyond threw it out of the ground it started inside, and
+    /// its reset read `NaN`.
+    #[test]
+    fn test_bipedal_walker_builds_and_resets_finite_under_any_finite_gravity() {
+        for gravity in [
+            -1e38, -1e35, -1e30, -1e28, -1e20, -1e6, -9.8, 0.0, 9.8, 1e28, 1e38,
+        ] {
+            let config = BipedalWalkerConfig {
+                gravity,
+                ..BipedalWalkerConfig::default()
+            };
+            assert!(config.validate().is_ok(), "gravity = {gravity} validates");
+            let mut env = BipedalWalker::with_config(config)
+                .unwrap_or_else(|err| panic!("gravity = {gravity} must build: {err:?}"));
+            let reset = env.reset().unwrap();
+            assert!(
+                reset.observation.is_finite(),
+                "gravity = {gravity}: the reset reads finite, got {:?}",
+                reset.observation
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod spawn_and_lidar_tests {
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use super::{
+        BipedalWalker, GROUND_Y, SCALE, TERRAIN_HALF_THICKNESS, WALKER_GROUPS, lidar_direction,
+    };
+    use crate::box2d::bipedal_walker::{BipedalTerrain, BipedalWalkerAction, BipedalWalkerConfig};
+
+    /// The height of the surface the walker stands on at its spawn point.
+    const SURFACE_Y: f32 = GROUND_Y + TERRAIN_HALF_THICKNESS;
+    const IDLE: BipedalWalkerAction = BipedalWalkerAction([0.0; 4]);
+    const TERRAINS: [BipedalTerrain; 3] = [
+        BipedalTerrain::Flat,
+        BipedalTerrain::Rough,
+        BipedalTerrain::Hardcore,
+    ];
+
+    fn walker(terrain: BipedalTerrain) -> BipedalWalker {
+        BipedalWalker::with_config(BipedalWalkerConfig {
+            terrain,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// The lowest point of each of the walker's five colliders.
+    fn lowest_points(env: &BipedalWalker) -> [f32; 5] {
+        let s = &env.state;
+        [
+            s.hull_handle,
+            s.leg1_upper_handle,
+            s.leg1_lower_handle,
+            s.leg2_upper_handle,
+            s.leg2_lower_handle,
+        ]
+        .map(|body| {
+            let collider = env.world.bodies().get(body).unwrap().colliders()[0];
+            env.world
+                .colliders()
+                .get(collider)
+                .unwrap()
+                .compute_aabb()
+                .mins
+                .y
+        })
+    }
+
+    /// Every part of the walker is in the walker's collision groups, the hull
+    /// with the legs: a hull left out would meet a lower leg as a knee bends,
+    /// and a hull that touches anything ends the episode as a fall.
+    #[test]
+    fn test_bipedal_walker_parts_collide_with_the_terrain_alone() {
+        let env = walker(BipedalTerrain::Flat);
+        let s = &env.state;
+        for (part, body) in [
+            ("hull", s.hull_handle),
+            ("leg 1 upper", s.leg1_upper_handle),
+            ("leg 1 lower", s.leg1_lower_handle),
+            ("leg 2 upper", s.leg2_upper_handle),
+            ("leg 2 lower", s.leg2_lower_handle),
+        ] {
+            let collider = env.world.bodies().get(body).unwrap().colliders()[0];
+            let groups = env
+                .world
+                .colliders()
+                .get(collider)
+                .unwrap()
+                .collision_groups();
+            assert_eq!(
+                groups, WALKER_GROUPS,
+                "the {part} is in the walker's groups"
+            );
+            assert!(
+                !groups.test(WALKER_GROUPS),
+                "the {part} does not collide with another part of the walker"
+            );
+        }
+        let ground = env.world.colliders().get(env.ground_handle).unwrap();
+        assert!(
+            ground.collision_groups().test(WALKER_GROUPS),
+            "the ground collides with the walker"
+        );
+    }
+
+    /// No part of the walker starts inside the ground, and its feet start
+    /// close above it. The lower legs used to reach 1.2 units below the
+    /// surface.
+    #[test]
+    fn test_bipedal_walker_spawns_with_its_feet_above_the_ground() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            let lowest = lowest_points(&env);
+            for (part, y) in lowest.iter().enumerate() {
+                assert!(
+                    *y > SURFACE_Y,
+                    "{terrain:?}: part {part} reaches {y}, the surface is at {SURFACE_Y}"
+                );
+            }
+            for foot in [lowest[2], lowest[4]] {
+                assert!(
+                    foot - SURFACE_Y < 0.1,
+                    "{terrain:?}: a foot starts {} above the surface, which is a drop",
+                    foot - SURFACE_Y
+                );
+            }
+        }
+    }
+
+    /// The contact flags say whether a foot is on the ground. A walker in
+    /// the air reads neither, and one that has landed reads both. While its
+    /// legs collided with each other, both flags were set from the first
+    /// step whatever the ground did.
+    #[test]
+    fn test_bipedal_walker_contact_flags_follow_the_ground() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            let reset = env.reset().unwrap();
+            assert_eq!(
+                (reset.observation.values[8], reset.observation.values[13]),
+                (0.0, 0.0),
+                "{terrain:?}: no foot touches at reset"
+            );
+            let first = env.step(IDLE).unwrap();
+            assert_eq!(
+                (first.observation.values[8], first.observation.values[13]),
+                (0.0, 0.0),
+                "{terrain:?}: one step on, the walker is still in the air"
+            );
+            let mut landed = first;
+            for _ in 0..20 {
+                landed = env.step(IDLE).unwrap();
+            }
+            assert_eq!(
+                (landed.observation.values[8], landed.observation.values[13]),
+                (1.0, 1.0),
+                "{terrain:?}: both feet are on the ground once it has landed"
+            );
+        }
+    }
+
+    /// An idle walker lands and stands: its feet rest on the surface, its
+    /// hull stays level and clear of the ground, and the episode runs on.
+    /// Its legs used to hang through the ground slab.
+    #[test]
+    fn test_bipedal_walker_stands_on_the_ground_after_it_lands() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            let mut snap = env.step(IDLE).unwrap();
+            for _ in 0..59 {
+                snap = env.step(IDLE).unwrap();
+            }
+            assert_eq!(
+                snap.status,
+                EpisodeStatus::Running,
+                "{terrain:?}: standing does not end the episode"
+            );
+            assert!(
+                snap.observation.values[0].abs() < 0.05,
+                "{terrain:?}: the hull is level, angle {}",
+                snap.observation.values[0]
+            );
+            assert!(
+                !env.hull_touching_ground(),
+                "{terrain:?}: the hull touches nothing while the walker stands"
+            );
+            let lowest = lowest_points(&env);
+            for foot in [lowest[2], lowest[4]] {
+                assert!(
+                    (foot - SURFACE_Y).abs() < 0.02,
+                    "{terrain:?}: a foot rests at {foot}, the surface is at {SURFACE_Y}"
+                );
+            }
+        }
+    }
+
+    /// The lidar reads the terrain and not the walker. Its rays start inside
+    /// the hull, and every one of them used to read the hull at zero.
+    ///
+    /// On flat ground at reset the hull is level, so the rays that point
+    /// below the horizon meet the ground at the distance geometry gives, and
+    /// the rays that point above it meet nothing. The terrain is a strip that
+    /// ends at x = 190 / `SCALE`; a ray shallow enough to pass its end lands
+    /// on the slab under it, which is lower by the strip's half thickness.
+    #[test]
+    fn test_bipedal_walker_lidar_reads_the_terrain_and_not_the_walker() {
+        let mut env = walker(BipedalTerrain::Flat);
+        let reset = env.reset().unwrap();
+        let lidar = &reset.observation.values[14..24];
+        let hull = env.world.bodies().get(env.state.hull_handle).unwrap();
+        let height = hull.translation().y - SURFACE_Y;
+        assert!(height > 2.0, "the hull is a leg's length up, got {height}");
+
+        for (ray, reading) in lidar.iter().enumerate() {
+            let direction = lidar_direction(ray);
+            let down = -direction.y;
+            if down > 0.0 {
+                let on_strip = height / down;
+                let lands_on_strip = hull.translation().x + direction.x * on_strip < 190.0 / SCALE;
+                let distance = if lands_on_strip {
+                    on_strip
+                } else {
+                    (height + TERRAIN_HALF_THICKNESS) / down
+                };
+                let expected = distance / env.config.lidar_range;
+                assert!(
+                    (reading - expected).abs() < 1e-4,
+                    "ray {ray} points down and meets the surface at {expected}, read {reading}"
+                );
+                assert!(
+                    *reading > 0.0 && *reading < 1.0,
+                    "ray {ray} reads a hit within range, got {reading}"
+                );
+            } else {
+                assert!(
+                    (reading - 1.0).abs() < f32::EPSILON,
+                    "ray {ray} points up and meets nothing, read {reading}"
+                );
+            }
+        }
+        assert!(
+            lidar.iter().filter(|r| **r < 1.0).count() == 5,
+            "five rays point below the horizon: {lidar:?}"
+        );
+    }
+
+    /// The readings stay the terrain's while the walker moves: a ray that
+    /// read the hull or a leg would read zero.
+    #[test]
+    fn test_bipedal_walker_lidar_never_reads_zero_while_it_stands() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            for step in 0..60 {
+                let snap = env.step(IDLE).unwrap();
+                let lidar = &snap.observation.values[14..24];
+                assert!(
+                    lidar.iter().all(|r| *r > 0.0),
+                    "{terrain:?}, step {step}: a ray read the walker: {lidar:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod motor_and_reward_tests {
+    // Exact comparison is intentional where this module uses it: two walkers
+    // that differ only in a value the motion must not depend on are compared
+    // bit for bit, and a running sum is compared with the same additions made
+    // in the same order. A tolerance would let a real dependence pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
+
+    const IDLE: BipedalWalkerAction = BipedalWalkerAction([0.0; 4]);
+    const DRIVE: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, -1.0, 1.0]);
+    /// A bound on every loop below, so that a walker that never falls fails a
+    /// test and does not hang it.
+    const STEP_CAP: usize = 400;
+
+    fn walker(motors_torque: f32) -> BipedalWalker {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
+            motors_torque,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    /// The first hip's speed relative to the hull, in rad/s, over four steps
+    /// of a full command on that joint alone.
+    fn hip_speeds(env: &mut BipedalWalker) -> [f32; 4] {
+        let speed_hip = env.config.speed_hip;
+        std::array::from_fn(|_| {
+            let snap = env.step(BipedalWalkerAction([1.0, 0.0, 0.0, 0.0])).unwrap();
+            snap.observation.values[5] * speed_hip
+        })
+    }
+
+    /// `motors_torque` is the motor's torque cap and nothing else. A leg that
+    /// swings free needs far less than the default cap, so raising the cap
+    /// changes nothing. It used to be the motor's gain as well, and a cap of
+    /// 8000 swung the leg half as fast again on the first step.
+    #[test]
+    fn test_bipedal_walker_motors_torque_does_not_change_an_unloaded_motor() {
+        let default_cap = hip_speeds(&mut walker(80.0));
+        for cap in [800.0, 8000.0, 8e6] {
+            assert_eq!(
+                hip_speeds(&mut walker(cap)),
+                default_cap,
+                "a cap of {cap} moves a free leg as a cap of 80 does"
+            );
+        }
+        assert!(
+            default_cap[0] > 1.0 && default_cap[0] < 2.0,
+            "the motor closes part of the way to 4 rad/s in a step, got {}",
+            default_cap[0]
+        );
+        assert!(
+            default_cap.windows(2).all(|w| w[1] > w[0]),
+            "and keeps closing on it: {default_cap:?}"
+        );
+    }
+
+    /// The cap still caps: a motor allowed almost no torque barely moves the
+    /// leg.
+    #[test]
+    fn test_bipedal_walker_motors_torque_limits_the_motor() {
+        let starved = hip_speeds(&mut walker(0.01));
+        let default_cap = hip_speeds(&mut walker(80.0));
+        assert!(
+            starved[3].abs() < 0.05 * default_cap[3],
+            "a cap of 0.01 reaches {}, the default cap {}",
+            starved[3],
+            default_cap[3]
+        );
+    }
+
+    /// The progress term of the reward is the distance the hull moved over
+    /// the step, divided by `dt`, on every step and on the last.
+    /// It used to be the hull's velocity at the end of the step, which
+    /// differs from it by up to 0.16 in this episode.
+    #[test]
+    fn test_bipedal_walker_reward_pays_for_distance_covered() {
+        let mut env = walker(80.0);
+        let dt = env.config.dt;
+        let control = 0.3 * DRIVE.0.iter().map(|a| a * a).sum::<f32>();
+        let mut widest_gap = 0.0_f32;
+        for step in 1..=STEP_CAP {
+            let before = env.hull_x();
+            let snap = env.step(DRIVE).unwrap();
+            let moved = (env.hull_x() - before) / dt;
+            let hull = env.world.bodies().get(env.state.hull_handle).unwrap();
+            widest_gap = widest_gap.max((hull.linvel().x - moved).abs());
+            if snap.status == EpisodeStatus::Running {
+                assert_eq!(
+                    snap.reward.0,
+                    moved - control,
+                    "step {step}: the distance moved over dt, less the control cost"
+                );
+                continue;
+            }
+            // This episode ends on its running total or by a fall. Either
+            // way its last step is paid as any other, less a fall's penalty.
+            let penalty = if env.hull_touching_ground() {
+                100.0
+            } else {
+                0.0
+            };
+            assert_eq!(
+                snap.reward.0,
+                moved - control - penalty,
+                "step {step}: the last step is paid the same way, less {penalty}"
+            );
+            assert!(
+                widest_gap > 0.05,
+                "velocity and distance moved must differ somewhere, or this tests nothing: {widest_gap}"
+            );
+            return;
+        }
+        panic!("a driven walker's episode ends within {STEP_CAP} steps");
+    }
+
+    /// `total_reward` is the sum of the rewards the episode returned, at
+    /// every step and on the step of the fall. The fall's `-100` used to be
+    /// left out of it.
+    #[test]
+    fn test_bipedal_walker_total_reward_is_the_sum_of_the_rewards_returned() {
+        let mut env = walker(80.0);
+        let mut returned = 0.0_f32;
+        for step in 1..=STEP_CAP {
+            let snap = env.step(IDLE).unwrap();
+            returned += snap.reward.0;
+            assert_eq!(
+                env.total_reward, returned,
+                "step {step}: the running total is the sum of what was returned"
+            );
+            if snap.status != EpisodeStatus::Running {
+                assert_eq!(snap.status, EpisodeStatus::Terminated, "the walker fell");
+                assert!(
+                    snap.reward.0 < -99.0,
+                    "the fall's step carries the penalty, got {}",
+                    snap.reward.0
+                );
+                assert!(
+                    env.total_reward < -100.0,
+                    "and the total holds it too, got {}",
+                    env.total_reward
+                );
+                return;
+            }
+        }
+        panic!("an idle walker falls within {STEP_CAP} steps");
+    }
+}
+
+#[cfg(test)]
+mod missing_handle_tests {
+    //! A handle the environment holds that names nothing is a bug in the
+    //! function that built the world, and the step panics on it (ADR 0108).
+    //! It used to read as a zero, as no contact, or as nothing to do.
+    //!
+    //! The handle each test plants is a stale one, not `invalid()`: the
+    //! state's own `debug_assert!` sees `invalid()`, and only in a debug
+    //! build.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::BipedalWalkerAction;
+
+    const IDLE: [f32; 4] = [0.0; 4];
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_step_panics_on_a_hull_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.hull_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_step_panics_on_a_leg_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.leg2_lower_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_bipedal_walker_step_panics_on_a_joint_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.knee2_joint = ImpulseJointHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_scene_panics_on_a_hull_that_is_not_in_the_world() {
+        use rlevo_core::render::SceneSource;
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.hull_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.scene();
+    }
+}
+
+#[cfg(test)]
+mod which_body_tests {
+    //! Each read of the world uses the body it is about. The tests read the
+    //! same quantity straight from the body, by its handle, and compare; each
+    //! also shows that another body would have given a different answer, so
+    //! that a read moved to the wrong handle fails here.
+    // Exact comparison is intentional throughout this test module: each
+    // expected value is the same arithmetic on the same `f32`s the
+    // environment used, so it is reproduced bit for bit, and a tolerance
+    // would let a read from a nearby body pass.
+    #![allow(clippy::float_cmp)]
+
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use crate::box2d::physics::RapierWorld;
+
+    /// Whether the one collider of `body` touches anything, asked of the
+    /// world directly.
+    fn touching(world: &RapierWorld, body: RigidBodyHandle) -> bool {
+        let rb = world.bodies().get(body).expect("the body is in the world");
+        world.is_in_contact(rb.colliders()[0])
+    }
+
+    fn at(world: &RapierWorld, body: RigidBodyHandle) -> Vector {
+        world
+            .bodies()
+            .get(body)
+            .expect("the body is in the world")
+            .translation()
+    }
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::BipedalWalkerAction;
+
+    const STEP_CAP: usize = 400;
+
+    /// Each leg's contact flag is that leg's own lower segment touching the
+    /// ground, on steps where the two legs differ.
+    #[test]
+    fn test_bipedal_walker_contact_flags_are_each_legs_own() {
+        let mut differed = 0;
+        for action in [[0.0; 4], [1.0, -1.0, -1.0, 1.0], [1.0, 1.0, -1.0, -1.0]] {
+            let mut env = BipedalWalker::default();
+            env.reset().expect("reset");
+            for step in 1..=STEP_CAP {
+                let snap = env.step(BipedalWalkerAction(action)).expect("step");
+                let leg1 = touching(&env.world, env.state.leg1_lower_handle);
+                let leg2 = touching(&env.world, env.state.leg2_lower_handle);
+                assert_eq!(
+                    snap.observation.values[8],
+                    f32::from(leg1),
+                    "{action:?} step {step}: leg 1's flag is leg 1's contact"
+                );
+                assert_eq!(
+                    snap.observation.values[13],
+                    f32::from(leg2),
+                    "{action:?} step {step}: leg 2's flag is leg 2's contact"
+                );
+                differed += usize::from(leg1 != leg2);
+                if snap.status != EpisodeStatus::Running {
+                    break;
+                }
+            }
+        }
+        assert!(
+            differed > 0,
+            "one leg must touch without the other on some step, or this tests nothing"
+        );
+    }
+
+    /// The reward's progress is the hull's displacement, and not a leg's.
+    #[test]
+    fn test_bipedal_walker_reward_measures_the_hull() {
+        let drive = [1.0_f32, -1.0, -1.0, 1.0];
+        let control = 0.3 * drive.iter().map(|a| a * a).sum::<f32>();
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        let dt = env.config.dt;
+        let mut widest_gap = 0.0_f32;
+        let mut checked = 0;
+        for step in 1..=STEP_CAP {
+            let hull_before = at(&env.world, env.state.hull_handle).x;
+            let leg_before = at(&env.world, env.state.leg1_lower_handle).x;
+            let snap = env.step(BipedalWalkerAction(drive)).expect("step");
+            if snap.status != EpisodeStatus::Running {
+                break;
+            }
+            let hull_moved = (at(&env.world, env.state.hull_handle).x - hull_before) / dt;
+            let leg_moved = (at(&env.world, env.state.leg1_lower_handle).x - leg_before) / dt;
+            assert_eq!(
+                snap.reward.0,
+                hull_moved - control,
+                "step {step}: the hull's displacement over dt, less the control cost"
+            );
+            widest_gap = widest_gap.max((hull_moved - leg_moved).abs());
+            checked += 1;
+        }
+        assert!(
+            checked > 10,
+            "the driven walker runs for a while: {checked}"
+        );
+        assert!(
+            widest_gap > 0.1,
+            "a leg must move differently from the hull somewhere: {widest_gap}"
+        );
     }
 }

@@ -217,96 +217,75 @@ impl LunarLanderCore {
             WindMode::Off => {}
             WindMode::Constant { force } => {
                 let f = *force;
-                if let Some(body) = self.world.bodies_mut().get_mut(lander_rb) {
-                    body.add_force(Vector::new(f, 0.0), true);
-                }
+                self.world
+                    .body_mut(lander_rb)
+                    .add_force(Vector::new(f, 0.0), true);
             }
             WindMode::Stochastic { max_force, .. } => {
                 let max = *max_force;
                 if let Some(rng) = &mut self.wind_rng {
                     let fx = rng.random_range(-max..=max);
                     let fy = rng.random_range(-max * 0.5..=max * 0.5);
-                    if let Some(body) = self.world.bodies_mut().get_mut(lander_rb) {
-                        body.add_force(Vector::new(fx, fy), true);
-                    }
+                    self.world
+                        .body_mut(lander_rb)
+                        .add_force(Vector::new(fx, fy), true);
                 }
             }
         }
     }
 
     fn apply_engines(&mut self, main: f32, lateral: f32) {
-        let lander = self.state.lander_handle;
-        if let Some(body) = self.world.bodies_mut().get_mut(lander) {
-            let angle = body.rotation().angle();
-            // Main engine (fires downward in body-local frame)
-            if main > 0.0 {
-                let thrust = main * self.config.main_engine_power;
-                let fx = -angle.sin() * thrust;
-                let fy = angle.cos() * thrust;
-                body.add_force(Vector::new(fx, fy), true);
-            }
-            // Side engines
-            if lateral.abs() > 0.01 {
-                let thrust = lateral * self.config.side_engine_power;
-                let fx = angle.cos() * thrust;
-                let fy = angle.sin() * thrust;
-                body.add_force(Vector::new(fx, fy), true);
-            }
+        let (main_power, side_power) =
+            (self.config.main_engine_power, self.config.side_engine_power);
+        let body = self.world.body_mut(self.state.lander_handle);
+        let angle = body.rotation().angle();
+        // Main engine (fires downward in body-local frame)
+        if main > 0.0 {
+            let thrust = main * main_power;
+            let fx = -angle.sin() * thrust;
+            let fy = angle.cos() * thrust;
+            body.add_force(Vector::new(fx, fy), true);
+        }
+        // Side engines
+        if lateral.abs() > 0.01 {
+            let thrust = lateral * side_power;
+            let fx = angle.cos() * thrust;
+            let fy = angle.sin() * thrust;
+            body.add_force(Vector::new(fx, fy), true);
         }
     }
 
     fn update_contacts(&mut self) {
-        let leg1_col = self
-            .world
-            .bodies()
-            .get(self.state.leg1_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        let leg2_col = self
-            .world
-            .bodies()
-            .get(self.state.leg2_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        self.state.leg1_contact = leg1_col.is_some_and(|c| self.world.is_in_contact(c));
-        self.state.leg2_contact = leg2_col.is_some_and(|c| self.world.is_in_contact(c));
+        self.state.leg1_contact = self.world.body_is_in_contact(self.state.leg1_handle);
+        self.state.leg2_contact = self.world.body_is_in_contact(self.state.leg2_handle);
     }
 
     /// Returns `true` if the hull is touching the ground.
     ///
-    /// Mirrors [`Self::update_contacts`]: the hull body has a single collider,
-    /// fetched via `b.colliders().iter().next().copied()`. Hull↔leg contacts
-    /// are disabled at joint setup (`set_contacts_enabled(false)`), so the only
-    /// thing the hull can contact is the ground. A missing body degrades to
-    /// `false` (never panics) per the never-panic-on-runtime-data rule.
+    /// Mirrors [`Self::update_contacts`]: the hull body has a single collider.
+    /// Hull↔leg contacts are disabled at joint setup
+    /// (`set_contacts_enabled(false)`), so the only thing the hull can contact
+    /// is the ground. A hull that is not in the world is a bug in `rebuild`
+    /// and panics (ADR 0108); it used to read as no contact.
     ///
     /// This is the physics basis for Gym's `game_over` flag: in Gymnasium's
     /// `LunarLander`, a crash is set the instant the hull body begins touching
     /// the ground, unconditionally (leg contact does not suppress it).
     fn hull_in_contact(&self) -> bool {
-        let hull_col = self
-            .world
-            .bodies()
-            .get(self.state.lander_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        hull_col.is_some_and(|c| self.world.is_in_contact(c))
+        self.world.body_is_in_contact(self.state.lander_handle)
     }
 
     fn compute_obs(&self) -> LunarLanderObservation {
-        let bodies = self.world.bodies();
-        let (x, y, vx, vy, angle, angvel) =
-            bodies
-                .get(self.state.lander_handle)
-                .map_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), |b| {
-                    let t = b.translation();
-                    let v = b.linvel();
-                    (
-                        (t.x - HELIPAD_X) / (VIEWPORT_W / SCALE / 2.0),
-                        (t.y - HELIPAD_Y) / (VIEWPORT_H / SCALE / 2.0),
-                        v.x * (VIEWPORT_W / SCALE / 2.0) / 20.0,
-                        v.y * (VIEWPORT_H / SCALE / 2.0) / 20.0,
-                        b.rotation().angle(),
-                        b.angvel() * 20.0 / SCALE,
-                    )
-                });
+        let lander = self.world.body(self.state.lander_handle);
+        let (at, vel) = (lander.translation(), lander.linvel());
+        let (x, y, vx, vy, angle, angvel) = (
+            (at.x - HELIPAD_X) / (VIEWPORT_W / SCALE / 2.0),
+            (at.y - HELIPAD_Y) / (VIEWPORT_H / SCALE / 2.0),
+            vel.x * (VIEWPORT_W / SCALE / 2.0) / 20.0,
+            vel.y * (VIEWPORT_H / SCALE / 2.0) / 20.0,
+            lander.rotation().angle(),
+            lander.angvel() * 20.0 / SCALE,
+        );
         LunarLanderObservation::new([
             x,
             y,
@@ -341,15 +320,25 @@ impl LunarLanderCore {
         let obs = self.compute_obs();
         let shaping = Self::shaping(&obs);
         let reward_shaping = shaping - self.state.prev_shaping;
+
+        // A diverged step ends the episode with no reward (ADR 0107): a body,
+        // the observation or the shaping delta is non-finite. The delta is
+        // tested beside the observation because a finite state far enough out
+        // overflows the shaping potential. `prev_shaping` keeps its last finite
+        // value, so the state stays valid and the metadata stays finite.
+        if !(self.world.motion_is_finite() && obs.is_finite() && reward_shaping.is_finite()) {
+            debug_assert!(
+                self.state.is_valid(),
+                "LunarLanderState invariant violated after a diverged step"
+            );
+            return (obs, 0.0, EpisodeStatus::Terminated);
+        }
         self.state.prev_shaping = shaping;
 
         let ctrl_cost = 0.3 * (main.abs() + lateral.abs());
         let mut reward = reward_shaping - ctrl_cost;
 
-        let lander = self.world.bodies().get(self.state.lander_handle);
-        let pos = lander
-            .map(rapier2d::dynamics::RigidBody::translation)
-            .unwrap_or_default();
+        let pos = self.world.body(self.state.lander_handle).translation();
         // A crash is a hull–ground contact, mirroring Gymnasium's `game_over`
         // flag (set unconditionally the instant the hull touches the ground;
         // leg contact does NOT suppress it). A clean landing keeps the hull off
@@ -461,6 +450,10 @@ impl Environment for LunarLanderDiscrete {
     /// - `Running` — episode continues.
     /// - `Terminated` — lander crashed (hull contacts the ground) or flew out
     ///   of bounds (reward `$-100$`), or landed softly (reward +100).
+    ///   A step that diverges is `Terminated` with a reward of `0.0`
+    ///   (ADR 0107): a body of the world, the observation or the shaping
+    ///   delta is non-finite. Its shaping metadata is the last finite
+    ///   potential, the one of the step before.
     /// - `Truncated` — `config.max_steps` reached without a terminal event.
     ///
     /// # Errors
@@ -470,6 +463,12 @@ impl Environment for LunarLanderDiscrete {
     /// [`reset`](Environment::reset) first. All four
     /// [`LunarLanderDiscreteAction`] variants are always valid, so this is the
     /// only error this variant can return.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: LunarLanderDiscreteAction,
@@ -569,6 +568,9 @@ impl Environment for LunarLanderContinuous {
 
     /// Advance the simulation by one timestep and return the resulting snapshot.
     ///
+    /// The status is as [`LunarLanderDiscrete`]'s `step` gives it, a diverged
+    /// step included: `Terminated` with a reward of `0.0` (ADR 0107).
+    ///
     /// # Errors
     ///
     /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has
@@ -582,6 +584,12 @@ impl Environment for LunarLanderContinuous {
     ///
     /// On success the snapshot status mirrors [`LunarLanderDiscrete::step`]:
     /// `Running`, `Terminated` (crash/landing), or `Truncated` (step limit).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: LunarLanderContinuousAction,
@@ -1338,5 +1346,354 @@ mod scene_tests {
             rewards
         };
         assert_eq!(run(false), run(true));
+    }
+}
+
+#[cfg(test)]
+mod diverged_step_tests {
+    //! A diverged step ends the episode (ADR 0107). Every config here
+    //! validates: its values are finite, and too large for the solver.
+    // Exact comparison is intentional throughout this test module: a diverged
+    // step's reward is the literal `0.0`, assigned and read back without
+    // arithmetic. A tolerance would let a small non-zero reward pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+
+    use super::{LunarLanderContinuous, LunarLanderDiscrete};
+    use crate::box2d::lunar_lander::{
+        LunarLanderConfig, LunarLanderContinuousAction, LunarLanderDiscreteAction,
+        METADATA_KEY_SHAPING,
+    };
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(
+                    status,
+                    EpisodeStatus::Terminated,
+                    "the refusal names the status that ended the episode"
+                );
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    /// An engine no step survives: the thrust overflows `f32` and every body
+    /// comes back non-finite.
+    fn diverging() -> LunarLanderConfig {
+        LunarLanderConfig {
+            main_engine_power: 1e30,
+            ..LunarLanderConfig::default()
+        }
+    }
+
+    /// The first full-thrust step diverges: `Terminated`, reward `0.0`, the
+    /// observation as read, and a finite shaping potential in the metadata.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the engine must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+        let shaping = snap.metadata.as_ref().unwrap().components[METADATA_KEY_SHAPING];
+        assert!(shaping.is_finite(), "shaping = {shaping}");
+        assert_refused_as_terminated(env.step(LunarLanderContinuousAction([0.0, 0.0])));
+    }
+
+    /// The discrete lander shares the step, and the rule with it.
+    #[test]
+    fn test_diverged_step_terminates_the_discrete_lander() {
+        let mut env = LunarLanderDiscrete::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderDiscreteAction::MainEngine).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the engine must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+        assert_refused_as_terminated(env.step(LunarLanderDiscreteAction::DoNothing));
+    }
+
+    /// A step can diverge with every observed value finite: under a gravity
+    /// of `-1e38` the lander's speed is finite and its square is not, so the
+    /// shaping potential overflows. The reward is what gives it away.
+    #[test]
+    fn test_a_finite_observation_with_a_non_finite_reward_is_a_diverged_step() {
+        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig {
+            gravity: -1e38,
+            ..LunarLanderConfig::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(LunarLanderContinuousAction([0.0, 0.0])).unwrap();
+        assert!(
+            snap.observation.is_finite(),
+            "this case needs a finite observation, got {:?}",
+            snap.observation
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Terminated,
+            "a non-finite reward alone is a diverged step"
+        );
+        assert_eq!(snap.reward.0, 0.0, "a diverged step earns nothing");
+    }
+
+    /// `reset` after a diverged step rebuilds the world: the next episode
+    /// starts finite and running.
+    #[test]
+    fn test_reset_after_a_diverged_step_starts_a_finite_episode() {
+        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        env.reset().unwrap();
+        let diverged = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
+        assert_eq!(
+            diverged.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+
+        let fresh = env.reset().unwrap();
+        assert!(
+            fresh.observation.is_finite(),
+            "the rebuilt world reads finite, got {:?}",
+            fresh.observation
+        );
+        assert_eq!(
+            fresh.status,
+            EpisodeStatus::Running,
+            "a reset opens a running episode"
+        );
+        // No thrust, so this step is an ordinary one.
+        let snap = env.step(LunarLanderContinuousAction([0.0, 0.0])).unwrap();
+        assert!(
+            snap.observation.is_finite() && snap.reward.0.is_finite(),
+            "an unpowered step after the reset is finite, reward {}",
+            snap.reward.0
+        );
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Running,
+            "an unpowered step after the reset runs on"
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_handle_tests {
+    //! A handle the environment holds that names nothing is a bug in the
+    //! function that built the world, and the step panics on it (ADR 0108).
+    //! It used to read as a zero, as no contact, or as nothing to do.
+    //!
+    //! The handle each test plants is a stale one, not `invalid()`: the
+    //! state's own `debug_assert!` sees `invalid()`, and only in a debug
+    //! build.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::{LunarLanderContinuous, LunarLanderDiscrete};
+    use crate::box2d::lunar_lander::{LunarLanderContinuousAction, LunarLanderDiscreteAction};
+
+    /// A lander that was not in the world used to read as a lander at the
+    /// origin, at rest.
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_lunar_lander_discrete_step_panics_on_a_lander_that_is_not_in_the_world() {
+        let mut env = LunarLanderDiscrete::default();
+        env.reset().expect("reset");
+        env.core.state.lander_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(LunarLanderDiscreteAction::DoNothing);
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_lunar_lander_continuous_step_panics_on_a_leg_that_is_not_in_the_world() {
+        let mut env = LunarLanderContinuous::default();
+        env.reset().expect("reset");
+        env.core.state.leg2_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(LunarLanderContinuousAction([0.0, 0.0]));
+    }
+}
+
+#[cfg(test)]
+mod which_body_tests {
+    //! Each read of the world uses the body it is about. The tests read the
+    //! same quantity straight from the body, by its handle, and compare; each
+    //! also shows that another body would have given a different answer, so
+    //! that a read moved to the wrong handle fails here.
+    // Exact comparison is intentional throughout this test module: each
+    // expected value is the same arithmetic on the same `f32`s the
+    // environment used, so it is reproduced bit for bit, and a tolerance
+    // would let a read from a nearby body pass.
+    #![allow(clippy::float_cmp)]
+
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use crate::box2d::physics::RapierWorld;
+
+    /// Whether the one collider of `body` touches anything, asked of the
+    /// world directly.
+    fn touching(world: &RapierWorld, body: RigidBodyHandle) -> bool {
+        let rb = world.bodies().get(body).expect("the body is in the world");
+        world.is_in_contact(rb.colliders()[0])
+    }
+
+    fn at(world: &RapierWorld, body: RigidBodyHandle) -> Vector {
+        world
+            .bodies()
+            .get(body)
+            .expect("the body is in the world")
+            .translation()
+    }
+
+    use super::{HELIPAD_X, HELIPAD_Y, LunarLanderContinuous, SCALE, VIEWPORT_H, VIEWPORT_W};
+    use crate::box2d::lunar_lander::{LunarLanderConfig, LunarLanderContinuousAction, WindMode};
+
+    const STEP_CAP: usize = 1000;
+
+    /// What an episode showed, for the tests to require.
+    #[derive(Default)]
+    struct Seen {
+        legs_differed: usize,
+        leg_down_hull_up: usize,
+        ended_out_of_bounds: bool,
+        ended_by_hull_contact: bool,
+    }
+
+    /// Runs one episode and checks, on every step, each read of the world
+    /// against the body it is about.
+    fn check_episode(config: LunarLanderConfig, action: [f32; 2]) -> Seen {
+        let mut env = LunarLanderContinuous::with_config(config).expect("the config validates");
+        env.reset().expect("reset");
+        let mut seen = Seen::default();
+        for step in 1..=STEP_CAP {
+            let snap = env.step(LunarLanderContinuousAction(action)).expect("step");
+            let (world, state) = (&env.core.world, &env.core.state);
+            let hull = at(world, state.lander_handle);
+            let obs = snap.observation.values;
+
+            // The pose in the observation is the hull's.
+            assert_eq!(
+                obs[0],
+                (hull.x - HELIPAD_X) / (VIEWPORT_W / SCALE / 2.0),
+                "step {step}: x is the hull's"
+            );
+            assert_eq!(
+                obs[1],
+                (hull.y - HELIPAD_Y) / (VIEWPORT_H / SCALE / 2.0),
+                "step {step}: y is the hull's"
+            );
+            // The comparisons above are exact, so a leg need only be
+            // somewhere else at all for a pose read from it to fail them.
+            for leg in [state.leg1_handle, state.leg2_handle] {
+                let leg = at(world, leg);
+                assert!(
+                    leg.x != hull.x && leg.y != hull.y,
+                    "step {step}: a leg is where the hull is, so this tests nothing: \
+                     leg {leg:?}, hull {hull:?}"
+                );
+            }
+
+            // Each leg's flag is that leg's own contact.
+            let leg1 = touching(world, state.leg1_handle);
+            let leg2 = touching(world, state.leg2_handle);
+            assert_eq!(obs[6], f32::from(leg1), "step {step}: leg 1's flag");
+            assert_eq!(obs[7], f32::from(leg2), "step {step}: leg 2's flag");
+            seen.legs_differed += usize::from(leg1 != leg2);
+
+            // A crash is the hull touching, and out of bounds is where the
+            // hull is. A leg touching is neither.
+            let hull_down = touching(world, state.lander_handle);
+            let hull_out =
+                hull.x < 0.0 || hull.x > VIEWPORT_W / SCALE || hull.y > VIEWPORT_H / SCALE;
+            seen.leg_down_hull_up += usize::from(leg1 && !hull_down);
+            let lost = snap.status == EpisodeStatus::Terminated && snap.reward.0 == -100.0;
+            assert_eq!(
+                lost,
+                hull_down || hull_out,
+                "step {step}: the episode is lost exactly when the hull touches the ground \
+                 or leaves the world (touching: {hull_down}, out: {hull_out}, leg 1: {leg1})"
+            );
+            if snap.status != EpisodeStatus::Running {
+                seen.ended_out_of_bounds = hull_out;
+                seen.ended_by_hull_contact = hull_down;
+                break;
+            }
+        }
+        seen
+    }
+
+    fn config(wind: WindMode, seed: u64) -> LunarLanderConfig {
+        LunarLanderConfig {
+            wind_mode: wind,
+            seed,
+            ..LunarLanderConfig::default()
+        }
+    }
+
+    /// The observation's pose and contact flags, and the crash, each read
+    /// the body they are about, through descents in which the legs touch
+    /// down one before the other and before the hull.
+    #[test]
+    fn test_lunar_lander_reads_the_hull_and_each_leg_as_its_own() {
+        let mut total = Seen::default();
+        for seed in 0..6 {
+            for action in [[0.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.4, 0.6]] {
+                let seen = check_episode(config(WindMode::Off, seed), action);
+                total.legs_differed += seen.legs_differed;
+                total.leg_down_hull_up += seen.leg_down_hull_up;
+                total.ended_by_hull_contact |= seen.ended_by_hull_contact;
+            }
+        }
+        assert!(
+            total.legs_differed > 0,
+            "one leg must touch without the other on some step, or this tests nothing"
+        );
+        assert!(
+            total.leg_down_hull_up > 0,
+            "leg 1 must touch while the hull does not on some step, or this tests nothing"
+        );
+        assert!(
+            total.ended_by_hull_contact,
+            "some descent must end with the hull on the ground"
+        );
+    }
+
+    /// The world's edge is tested against the hull's position: an episode
+    /// blown sideways is lost on the step the hull crosses, and not on the
+    /// step a leg does.
+    #[test]
+    fn test_lunar_lander_leaves_the_world_where_its_hull_does() {
+        for force in [40.0, -40.0] {
+            let seen = check_episode(config(WindMode::Constant { force }, 0), [0.6, 0.0]);
+            assert!(
+                seen.ended_out_of_bounds,
+                "a wind of {force} must carry the lander out of the world"
+            );
+        }
     }
 }

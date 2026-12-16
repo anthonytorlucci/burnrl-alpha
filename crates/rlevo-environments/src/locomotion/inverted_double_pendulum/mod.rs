@@ -24,7 +24,7 @@
 //!   `$[\text{cart\_x}, \sin\theta_1, \sin\theta_2, \cos\theta_1, \cos\theta_2, \text{cart\_vx}, \dot\theta_1, \dot\theta_2, F_{\text{ext},x}]$`.
 //!   `$\theta_2$` is the **relative** elbow angle (`$\text{pole2 world} - \text{pole1 world}$`), wrapped.
 //! * Reward:
-//!   `$\text{alive\_bonus} - 0.01 \cdot x_{\text{tip}}^2 - (y_{\text{tip}} - 2)^2 - 1\text{e-}3 \cdot |\omega_1| - 5\text{e-}3 \cdot |\omega_2|$`,
+//!   `$\text{alive\_bonus} - 0.01 \cdot x_{\text{tip}}^2 - (y_{\text{tip}} - 2)^2 - 1\text{e-}3 \cdot \omega_1^2 - 5\text{e-}3 \cdot \omega_2^2$`,
 //!   with `alive_bonus = 10.0` while healthy and `0` otherwise.
 //! * Termination: `$y_{\text{tip}} \leq 1.0$`, or non-finite state, in
 //!   either termination mode (ADR 0106).
@@ -50,9 +50,9 @@
 //!   analogue (read the cart slider joint's constraint impulse from Rapier,
 //!   divide by substep `dt`, clip to `$\pm 10$`), or explicitly document the
 //!   deviation as deliberate.
-//! * `$\omega_2$` is reported as world-frame angular velocity (not relative to pole1),
-//!   matching `MuJoCo`'s `qvel` for the second hinge — i.e. it is the body's
-//!   absolute rate, not the rate of the relative joint angle.
+//! * `$\omega_2$` is the rate of the angle between the two poles, pole2's
+//!   angular velocity less pole1's, as `MuJoCo`'s `qvel` gives the second
+//!   hinge. The velocity penalty squares it and `$\omega_1$`.
 
 pub mod action;
 pub mod config;

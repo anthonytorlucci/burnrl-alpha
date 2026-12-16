@@ -320,6 +320,12 @@ impl Environment for InvertedPendulum {
     /// fell, the step diverged, or `max_steps` was reached); call [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if the action value is non-finite (`NaN` or
     /// `$\pm\infty$`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a body handle the environment holds names no body in its
+    /// world. No public call reaches that state: it takes a programming
+    /// error in this crate (ADR 0109).
     fn step(
         &mut self,
         action: InvertedPendulumAction,
@@ -348,9 +354,8 @@ impl Environment for InvertedPendulum {
         let force = self.control_force(action);
         let cart_handle = self.state.cart;
         self.world.step_actuated(|w| {
-            if let Some(cart) = w.bodies_mut().get_mut(cart_handle) {
-                cart.add_force(Vector::new(force, 0.0, 0.0), true);
-            }
+            w.body_mut(cart_handle)
+                .add_force(Vector::new(force, 0.0, 0.0), true);
         });
         self.steps += 1;
 
@@ -385,6 +390,11 @@ fn cart_half_z(config: &InvertedPendulumConfig) -> f32 {
 /// motion out of that plane is not shown. Each frame's bounds and floor are
 /// centred on the cart, which has no rail ends; a sink that keeps the first
 /// frame's bounds, as the rerun sink does, opens on where the cart starts.
+///
+/// # Panics
+///
+/// `scene` panics if a body handle the environment holds names no body in
+/// its world, which takes a programming error in this crate (ADR 0109).
 impl rlevo_core::render::SceneSource for InvertedPendulum {
     fn scene(&self) -> rlevo_core::render::Scene {
         use rlevo_core::render::{Point2, Rect, Scene};
@@ -992,6 +1002,44 @@ mod tests {
                 0.0
             );
             assert_refused_as_terminated(env.step(InvertedPendulumAction([0.0])));
+        }
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// With any one body handle naming nothing, `step` panics and names the
+    /// invariant. It once read a body at the origin, at rest, and went on.
+    #[test]
+    fn test_step_panics_on_a_body_handle_that_names_nothing() {
+        use rapier3d::prelude::RigidBodyHandle;
+        let cases = [
+            ("cart", {
+                let mut env = InvertedPendulum::default();
+                env.reset().expect("reset");
+                env.state.cart = RigidBodyHandle::invalid();
+                env
+            }),
+            ("pole", {
+                let mut env = InvertedPendulum::default();
+                env.reset().expect("reset");
+                env.state.pole = RigidBodyHandle::invalid();
+                env
+            }),
+        ];
+        for (handle, mut env) in cases {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = env.step(InvertedPendulumAction::new(0.1));
+            }));
+            let payload = outcome.expect_err(&format!("step must panic with `{handle}` stale"));
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("a body handle names a body in the world"),
+                "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
         }
     }
 }

@@ -43,8 +43,28 @@ impl RapierWorld {
     /// Create a new world with the given gravity vector and physics timestep.
     ///
     /// Typical gravity for a 2D side-view: `Vector::new(0.0, -9.8)`.
+    ///
+    /// `gravity` must be finite, and `dt` finite and positive. Neither is
+    /// checked in a release build: a non-finite value there leaves every
+    /// dynamic body non-finite after its first step, a `dt` of zero gives a
+    /// world that never moves, and a negative one a world that runs
+    /// backwards. The three environments validate both in their configs
+    /// before they build a world.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if `gravity` is not finite or `dt` is not finite
+    /// and positive.
     #[must_use]
     pub fn new(gravity: Vector, dt: f32) -> Self {
+        debug_assert!(
+            gravity.is_finite(),
+            "gravity must be finite, got {gravity:?}"
+        );
+        debug_assert!(
+            dt.is_finite() && dt > 0.0,
+            "dt must be finite and positive, got {dt}"
+        );
         let params = IntegrationParameters {
             dt,
             ..IntegrationParameters::default()
@@ -145,6 +165,28 @@ impl RapierWorld {
         &self.bodies
     }
 
+    /// Whether every body that can move has a finite pose and velocity:
+    /// translation, rotation, linear velocity and angular velocity.
+    ///
+    /// A step that diverges leaves a `NaN` or an infinity in one of them. The
+    /// three environments ask after every step and end the episode on `false`
+    /// (ADR 0107). Stepping a non-finite world again is not safe: `BipedalWalker`
+    /// was measured to panic, with an index out of bounds in the broad phase,
+    /// ten to nineteen steps later.
+    ///
+    /// A fixed body is not read. The solver never moves one, and
+    /// `BipedalWalker` builds one for every segment of its terrain.
+    #[must_use]
+    pub(crate) fn motion_is_finite(&self) -> bool {
+        self.bodies.iter().all(|(_, body)| {
+            body.is_fixed()
+                || (body.translation().is_finite()
+                    && body.rotation().angle().is_finite()
+                    && body.linvel().is_finite()
+                    && body.angvel().is_finite())
+        })
+    }
+
     /// Read-only access to all colliders.
     #[must_use]
     pub fn colliders(&self) -> &ColliderSet {
@@ -167,6 +209,72 @@ impl RapierWorld {
         &mut self.impulse_joints
     }
 
+    // ─── Lookups by a handle the environment holds ────────────────────────────
+    //
+    // An environment builds its bodies and joints in one function and keeps
+    // their handles, and nothing removes one before the next rebuild. A handle
+    // that names nothing is therefore a bug in that function, and these say so
+    // (ADR 0108). They replace lookups that returned a zero, a `false` or
+    // nothing at all, each of which reads as a state the simulation can be in.
+
+    /// The body `handle` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle.
+    #[must_use]
+    pub(crate) fn body(&self, handle: RigidBodyHandle) -> &RigidBody {
+        self.bodies.get(handle).expect(MISSING_BODY)
+    }
+
+    /// The body `handle` names, to apply a force or an impulse to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle.
+    pub(crate) fn body_mut(&mut self, handle: RigidBodyHandle) -> &mut RigidBody {
+        self.bodies.get_mut(handle).expect(MISSING_BODY)
+    }
+
+    /// The joint `handle` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no joint in this world has that handle.
+    #[must_use]
+    pub(crate) fn joint(&self, handle: ImpulseJointHandle) -> &ImpulseJoint {
+        self.impulse_joints.get(handle).expect(MISSING_JOINT)
+    }
+
+    /// The joint `handle` names, to set its motor. Wakes the bodies it joins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no joint in this world has that handle.
+    pub(crate) fn joint_mut(&mut self, handle: ImpulseJointHandle) -> &mut ImpulseJoint {
+        self.impulse_joints
+            .get_mut(handle, true)
+            .expect(MISSING_JOINT)
+    }
+
+    /// Whether the first collider of the body `handle` names is in contact
+    /// with any other collider. Each body these environments ask about has
+    /// one collider.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle, or if the body has no
+    /// collider.
+    #[must_use]
+    pub(crate) fn body_is_in_contact(&self, handle: RigidBodyHandle) -> bool {
+        let collider = *self
+            .body(handle)
+            .colliders()
+            .first()
+            .expect("a body an environment asks about for contact has a collider");
+        self.is_in_contact(collider)
+    }
+
     // ─── Contact queries ──────────────────────────────────────────────────────
 
     /// Returns `true` if `collider` is currently in contact with any other collider.
@@ -180,16 +288,24 @@ impl RapierWorld {
     // ─── Ray casting ─────────────────────────────────────────────────────────
 
     /// Cast a ray from `origin` in `dir`, returning the distance to the
-    /// first hit collider, or `None` if no hit within `max_toi`.
+    /// first collider `filter` lets it hit, or `None` if there is none within
+    /// `max_toi`.
+    ///
+    /// The ray is solid: one that starts inside a collider it may hit reports
+    /// that collider at distance zero. A sensor mounted on a body therefore
+    /// passes a filter that leaves that body out, or it reads nothing else.
     #[must_use]
-    pub fn cast_ray(&self, origin: Vector, dir: Vector, max_toi: f32) -> Option<f32> {
+    pub fn cast_ray(
+        &self,
+        origin: Vector,
+        dir: Vector,
+        max_toi: f32,
+        filter: QueryFilter<'_>,
+    ) -> Option<f32> {
         let dispatcher = DefaultQueryDispatcher;
-        let qp = self.broad_phase.as_query_pipeline(
-            &dispatcher,
-            &self.bodies,
-            &self.colliders,
-            QueryFilter::default(),
-        );
+        let qp =
+            self.broad_phase
+                .as_query_pipeline(&dispatcher, &self.bodies, &self.colliders, filter);
         let ray = Ray::new(origin, dir);
         qp.cast_ray(&ray, max_toi, true).map(|(_, toi)| toi)
     }
@@ -335,7 +451,144 @@ mod tests {
             "force persisted into idle step: {v_after_force} -> {v_after_idle}"
         );
     }
+
+    /// `motion_is_finite` reads all four quantities of a body: a non-finite
+    /// value in any one of them, and no other, is seen.
+    #[test]
+    fn test_motion_is_finite_sees_each_quantity() {
+        type Corrupt = fn(&mut RigidBody, f32);
+        let cases: [(&str, Corrupt); 4] = [
+            ("translation", |b, bad| {
+                b.set_translation(Vector::new(0.0, bad), false);
+            }),
+            ("rotation", |b, bad| {
+                b.set_rotation(Rotation::new(bad), false);
+            }),
+            ("linvel", |b, bad| {
+                b.set_linvel(Vector::new(bad, 0.0), false);
+            }),
+            ("angvel", |b, bad| b.set_angvel(bad, false)),
+        ];
+        for (name, corrupt) in cases {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut world = make_world();
+                world.add_body(RigidBodyBuilder::fixed());
+                let handle = world.add_body(
+                    RigidBodyBuilder::dynamic()
+                        .translation(Vector::new(0.0, 10.0))
+                        .additional_mass(1.0),
+                );
+                world.step();
+                assert!(world.motion_is_finite(), "a falling body is finite");
+
+                corrupt(world.bodies_mut().get_mut(handle).unwrap(), bad);
+                assert!(!world.motion_is_finite(), "{name} = {bad}");
+            }
+        }
+    }
+
+    /// `new` refuses a gravity or a timestep no world can be stepped with.
+    /// The refusal is a `debug_assert!`, so this test exists in a debug build
+    /// only; each case is caught on its own so that one panic cannot stand in
+    /// for the rest.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_rapier_world_new_refuses_a_bad_gravity_or_dt_in_debug() {
+        const DT: f32 = 1.0 / 60.0;
+        let refused = |gravity: Vector, dt: f32| {
+            std::panic::catch_unwind(|| {
+                let _ = RapierWorld::new(gravity, dt);
+            })
+            .is_err()
+        };
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(refused(Vector::new(0.0, bad), DT), "gravity.y = {bad}");
+            assert!(refused(Vector::new(bad, 0.0), DT), "gravity.x = {bad}");
+            assert!(refused(Vector::new(0.0, -9.8), bad), "dt = {bad}");
+        }
+        for bad in [0.0, -0.02] {
+            assert!(refused(Vector::new(0.0, -9.8), bad), "dt = {bad}");
+        }
+        for gravity in [0.0, -9.8, 9.8, -1e30] {
+            assert!(
+                !refused(Vector::new(0.0, gravity), DT),
+                "a finite gravity of {gravity} builds a world"
+            );
+        }
+    }
+
+    /// A ray is solid, so one that starts inside a body reads that body at
+    /// zero unless the filter leaves it out. This is what a sensor mounted
+    /// on a body has to do to read anything else.
+    #[test]
+    fn test_cast_ray_reads_what_its_filter_lets_it_hit() {
+        let mut world = make_world();
+        let ground = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(
+            ColliderBuilder::cuboid(10.0, 0.5).translation(Vector::new(0.0, -0.5)),
+            ground,
+        );
+        let sensor = world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 3.0)));
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), sensor);
+        world.step();
+        let origin = world.bodies().get(sensor).unwrap().translation();
+        let down = Vector::new(0.0, -1.0);
+
+        let any = world.cast_ray(origin, down, 100.0, QueryFilter::default());
+        assert_eq!(
+            any,
+            Some(0.0),
+            "the ray starts inside the sensor's own body"
+        );
+
+        let terrain = world
+            .cast_ray(origin, down, 100.0, QueryFilter::only_fixed())
+            .expect("the ground is below the sensor");
+        assert!(
+            (terrain - origin.y).abs() < 1e-4,
+            "the ground's surface is at y = 0, {} below the sensor; read {terrain}",
+            origin.y
+        );
+        assert_eq!(
+            world.cast_ray(origin, down, 1.0, QueryFilter::only_fixed()),
+            None,
+            "the ground is out of a range of 1"
+        );
+        assert_eq!(
+            world.cast_ray(
+                origin,
+                Vector::new(0.0, 1.0),
+                100.0,
+                QueryFilter::only_fixed()
+            ),
+            None,
+            "nothing fixed is above the sensor"
+        );
+    }
+
+    /// A fixed body is not read: the solver never moves it, so a value there
+    /// is no sign of a diverged step.
+    #[test]
+    fn test_motion_is_finite_skips_a_fixed_body() {
+        let mut world = make_world();
+        let fixed = world.add_body(RigidBodyBuilder::fixed());
+        world
+            .bodies_mut()
+            .get_mut(fixed)
+            .unwrap()
+            .set_translation(Vector::new(f32::NAN, 0.0), false);
+        assert!(
+            world.motion_is_finite(),
+            "a fixed body's pose is not part of the check"
+        );
+    }
 }
+
+/// What [`RapierWorld::body`] and [`RapierWorld::body_mut`] panic with.
+const MISSING_BODY: &str = "a body handle an environment holds names a body in its world";
+
+/// What [`RapierWorld::joint`] and [`RapierWorld::joint_mut`] panic with.
+const MISSING_JOINT: &str = "a joint handle an environment holds names a joint in its world";
 
 /// The outline of every cuboid collider attached to `body`, in world
 /// coordinates, `+y` up: each a closed line strip of five points (the first
@@ -429,5 +682,107 @@ mod outline_tests {
             (tip.x - 3.0).abs() < 1e-5 && (tip.y - 6.0).abs() < 1e-5,
             "{tip:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod handle_lookup_tests {
+    //! The lookups by a handle an environment holds (ADR 0108).
+    use rapier2d::prelude::*;
+
+    use super::RapierWorld;
+
+    /// A handle no body or joint in a small world has.
+    const STALE: u32 = 9_999;
+
+    fn world() -> RapierWorld {
+        RapierWorld::new(Vector::new(0.0, -9.8), 1.0 / 60.0)
+    }
+
+    #[test]
+    fn test_rapier_world_body_returns_the_body_its_handle_names() {
+        let mut world = world();
+        let _other = world.add_body(RigidBodyBuilder::dynamic());
+        let body = world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(3.0, 4.0)));
+        assert!(
+            (world.body(body).translation().x - 3.0).abs() < f32::EPSILON,
+            "the body read is the one the handle names"
+        );
+        world.body_mut(body).set_linvel(Vector::new(2.0, 0.0), true);
+        assert!(
+            (world.body(body).linvel().x - 2.0).abs() < f32::EPSILON,
+            "the body written is the one the handle names"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_rapier_world_body_panics_on_a_handle_that_names_nothing() {
+        let _ = world().body(RigidBodyHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_rapier_world_body_mut_panics_on_a_handle_that_names_nothing() {
+        let _ = world().body_mut(RigidBodyHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_rapier_world_joint_panics_on_a_handle_that_names_nothing() {
+        let _ = world().joint(ImpulseJointHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_rapier_world_joint_mut_panics_on_a_handle_that_names_nothing() {
+        let _ = world().joint_mut(ImpulseJointHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    fn test_rapier_world_joint_returns_the_joint_its_handle_names() {
+        let mut world = world();
+        let a = world.add_body(RigidBodyBuilder::dynamic());
+        let b = world.add_body(RigidBodyBuilder::dynamic());
+        let joint = world.add_joint(RevoluteJointBuilder::new(), a, b, true);
+        assert_eq!(world.joint(joint).body1, a, "the joint's first body");
+        assert_eq!(world.joint_mut(joint).body2, b, "the joint's second body");
+    }
+
+    /// A box resting on the ground is in contact and one far above it is
+    /// not, each asked by its body.
+    #[test]
+    fn test_rapier_world_body_is_in_contact_follows_the_body_asked_about() {
+        let mut world = world();
+        let ground = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(ColliderBuilder::cuboid(10.0, 0.5), ground);
+        let resting =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 1.0)));
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), resting);
+        let aloft = world.add_body(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(5.0, 500.0))
+                .gravity_scale(0.0),
+        );
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), aloft);
+        for _ in 0..30 {
+            world.step();
+        }
+        assert!(
+            world.body_is_in_contact(resting),
+            "the resting box touches the ground"
+        );
+        assert!(
+            !world.body_is_in_contact(aloft),
+            "the box held aloft touches nothing"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a body an environment asks about for contact has a collider")]
+    fn test_rapier_world_body_is_in_contact_panics_on_a_body_with_no_collider() {
+        let mut world = world();
+        let bare = world.add_body(RigidBodyBuilder::dynamic());
+        let _ = world.body_is_in_contact(bare);
     }
 }

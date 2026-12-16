@@ -35,7 +35,9 @@ pub struct BipedalWalkerConfig {
     pub hull_friction: f32,
     /// Leg friction coefficient.
     pub leg_friction: f32,
-    /// Maximum motor torque applied to each joint.
+    /// The most torque a joint's motor can deliver. It is a cap and nothing
+    /// else: how hard the motor pulls toward its target speed does not
+    /// depend on it.
     pub motors_torque: f32,
     /// Hip motor speed (rad/s).
     pub speed_hip: f32,
@@ -92,6 +94,13 @@ impl Validate for BipedalWalkerConfig {
         config::positive(C, "speed_hip", f64::from(self.speed_hip))?;
         config::positive(C, "speed_knee", f64::from(self.speed_knee))?;
         config::positive(C, "lidar_range", f64::from(self.lidar_range))?;
+        config::in_range(
+            C,
+            "gravity",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.gravity),
+        )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
         config::positive(C, "dt", f64::from(self.dt))?;
         Ok(())
@@ -122,5 +131,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "motors_torque");
+    }
+
+    /// Gravity has no bound and must still be finite (ADR 0060): a
+    /// non-finite one makes every step non-finite. Any finite value
+    /// validates, whatever its sign.
+    #[test]
+    fn test_bipedal_walker_config_rejects_non_finite_gravity() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = BipedalWalkerConfig {
+                gravity: bad,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "gravity", "{bad}");
+            assert!(
+                matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                "gravity = {bad}: {:?}",
+                err.kind
+            );
+        }
+        for gravity in [-1e38, -9.8, 0.0, 9.8] {
+            let config = BipedalWalkerConfig {
+                gravity,
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gravity = {gravity}");
+        }
     }
 }

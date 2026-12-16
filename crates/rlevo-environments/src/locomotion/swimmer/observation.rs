@@ -4,13 +4,15 @@ use rlevo_core::base::{HostRow, Observation};
 use serde::{Deserialize, Serialize};
 
 /// 8-dim observation. Layout matches Gymnasium's `qpos[2:5]` + `qvel`:
-/// `[body_angle, joint1_angle, joint2_angle, vx_com, vy_com,
+/// `[body_angle, joint1_angle, joint2_angle, vx_front, vy_front,
 ///   omega_body, joint1_dot, joint2_dot]`.
 ///
 /// * `body_angle` — absolute z-rotation of segment0 (wrapped to `$(-\pi, \pi]$`).
 /// * `joint{1,2}_angle` — **relative** angle between adjacent segments
 ///   (`$\text{child} - \text{parent}$` in world-z), wrapped.
-/// * `vx_com, vy_com, omega_body` — segment0's linear/angular velocity.
+/// * `vx_front, vy_front, omega_body` — the linear and angular velocity of
+///   segment0, the front segment. It is not the chain's centre of mass:
+///   Gymnasium's `qvel[0:2]` is the front tip's velocity too.
 /// * `joint{k}_dot` — relative angular rate `$\omega_{\text{child}} - \omega_{\text{parent}}$`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SwimmerObservation(pub [f32; 8]);
@@ -39,13 +41,13 @@ impl SwimmerObservation {
     /// X-component of segment0's linear velocity in world coordinates.
     /// Positive values correspond to forward (world-x) motion.
     #[must_use]
-    pub const fn vx_com(&self) -> f32 {
+    pub const fn vx_front(&self) -> f32 {
         self.0[3]
     }
 
     /// Y-component of segment0's linear velocity in world coordinates.
     #[must_use]
-    pub const fn vy_com(&self) -> f32 {
+    pub const fn vy_front(&self) -> f32 {
         self.0[4]
     }
 

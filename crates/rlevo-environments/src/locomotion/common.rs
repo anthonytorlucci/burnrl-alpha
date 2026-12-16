@@ -173,13 +173,14 @@ impl<const N: usize> Gear<N> {
 }
 
 /// Quadratic control cost `$\text{weight} \cdot \|\text{action}\|^2$`.
+///
+/// The cost is finite for a finite action whose squares do not overflow. A
+/// non-finite component gives a non-finite cost at any weight, zero included
+/// (`0 * inf` is `NaN`): the environments pass a clipped, finite action, and
+/// end the episode on a non-finite reward term (ADR 0106).
 #[must_use]
 pub fn ctrl_cost<const N: usize>(weight: f32, action: &[f32; N]) -> f32 {
-    let mut sum = 0.0f32;
-    for a in action {
-        sum += a * a;
-    }
-    weight * sum
+    weight * action.iter().map(|a| a * a).sum::<f32>()
 }
 
 /// Normalise an angle (radians) to the half-open interval `$(-\pi, \pi]$`.
@@ -187,6 +188,11 @@ pub fn ctrl_cost<const N: usize>(weight: f32, action: &[f32; N]) -> f32 {
 /// Used by any env that extracts a joint angle from a quaternion and needs a
 /// unique branch cut (e.g. `InvertedPendulum`'s pole angle, `Reacher`'s
 /// relative elbow angle).
+///
+/// An angle already in the interval is returned bit for bit. That is why the
+/// remainder is the truncated `%` and not `rem_euclid`: the Euclidean form
+/// carries a small negative angle up to just below `$2\pi$` and back, and
+/// rounds it on the way. A non-finite angle gives `NaN`.
 #[must_use]
 pub fn wrap_to_pi(angle: f32) -> f32 {
     let two_pi = std::f32::consts::TAU;
@@ -299,5 +305,91 @@ mod tests {
             assert_eq!(mode.status(diverged, healthy, 10, 10), at, "{case}");
             assert_eq!(mode.status(diverged, healthy, 11, 10), at, "{case}");
         }
+    }
+
+    #[test]
+    fn test_ctrl_cost_is_zero_at_zero_weight_or_zero_action() {
+        assert_eq!(
+            ctrl_cost(0.0, &[1.0, 2.0]),
+            0.0,
+            "a zero weight charges nothing for a finite action"
+        );
+        assert_eq!(
+            ctrl_cost(1.0, &[0.0; 3]),
+            0.0,
+            "a zero action costs nothing"
+        );
+        assert_eq!(ctrl_cost(0.5, &[1.0, -2.0, 3.0]), 7.0, "0.5 * (1 + 4 + 9)");
+    }
+
+    /// What the function's docs say of a non-finite component: the cost is
+    /// non-finite at any weight, so a caller's finiteness check sees it.
+    #[test]
+    fn test_ctrl_cost_is_non_finite_for_a_non_finite_action() {
+        for weight in [0.0, 1.0] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(
+                    !ctrl_cost(weight, &[0.5, bad]).is_finite(),
+                    "weight {weight}, component {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrap_to_pi_gives_nan_for_a_non_finite_angle() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(wrap_to_pi(bad).is_nan(), "wrap_to_pi({bad})");
+        }
+    }
+
+    /// Over a sweep of angles out to forty turns: the result is in
+    /// `$(-\pi, \pi]$`, differs from the input by a whole number of turns,
+    /// and wrapping it again changes nothing.
+    #[test]
+    fn test_wrap_to_pi_lands_in_the_interval_and_is_idempotent() {
+        use std::f32::consts::{PI, TAU};
+        for i in -40_000_i32..=40_000 {
+            // Justified: `i` is far below the 2^24 an `f32` holds exactly.
+            #[allow(clippy::cast_precision_loss)]
+            let angle = i as f32 * 6.283e-3;
+            let wrapped = wrap_to_pi(angle);
+            assert!(
+                wrapped > -PI && wrapped <= PI,
+                "wrap_to_pi({angle}) = {wrapped} is outside (-pi, pi]"
+            );
+            let turns = (angle - wrapped) / TAU;
+            assert!(
+                (turns - turns.round()).abs() < 1e-3,
+                "wrap_to_pi({angle}) = {wrapped} is {turns} turns away"
+            );
+            assert_eq!(
+                wrap_to_pi(wrapped).to_bits(),
+                wrapped.to_bits(),
+                "wrapping {wrapped} again must change nothing"
+            );
+        }
+    }
+
+    /// An angle already in the interval comes back bit for bit. The Euclidean
+    /// remainder does not manage this: it rounds a small negative angle on
+    /// its way up to `$2\pi$` and back.
+    #[test]
+    fn test_wrap_to_pi_returns_an_in_range_angle_unchanged() {
+        use std::f32::consts::{PI, TAU};
+        for angle in [-3.0_f32, -1e-3, -1e-7, -0.0, 0.0, 1e-7, 1e-3, 3.0, PI] {
+            assert_eq!(
+                wrap_to_pi(angle).to_bits(),
+                angle.to_bits(),
+                "wrap_to_pi({angle})"
+            );
+        }
+        let euclid = (-1e-3_f32).rem_euclid(TAU) - TAU;
+        assert_ne!(
+            euclid.to_bits(),
+            (-1e-3_f32).to_bits(),
+            "the Euclidean form is expected to round -1e-3; if it no longer \
+             does, the reason wrap_to_pi gives for `%` is gone"
+        );
     }
 }

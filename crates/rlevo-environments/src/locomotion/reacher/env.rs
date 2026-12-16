@@ -26,7 +26,8 @@ use super::state::ReacherState;
 
 /// Reward-component key: `$-\|\text{finger} - \text{target}\|$` (`$\leq 0$`).
 pub const METADATA_KEY_REWARD_DISTANCE: &str = "reward_distance";
-/// Reward-component key: `$-0.1 \cdot \|\text{action}\|^2$` (`$\leq 0$`).
+/// Reward-component key: `$-w \cdot \|\text{action}\|^2$` (`$\leq 0$`), `$w$` being
+/// `ctrl_cost_weight`, 1 by default.
 pub const METADATA_KEY_REWARD_CONTROL: &str = "reward_control";
 
 /// Reacher — a 2-link planar arm whose fingertip must reach a randomly
@@ -251,13 +252,11 @@ impl Reacher {
         ])
     }
 
-    /// Compute the two joint torques for `action` (clip → gear). Pure: the
-    /// torques are *applied* inside the `step_actuated` closure so they are
-    /// re-applied fresh each substep (ADR 0037 force-lifetime contract).
-    fn control_torques(&self, action: ReacherAction) -> [f32; 2] {
+    /// `action` clipped to `config.action_clip`. The torques and the control
+    /// cost are both computed from this one value.
+    fn clipped(&self, action: ReacherAction) -> [f32; 2] {
         let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
-        self.config.gear.apply(&clipped)
+        [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)]
     }
 }
 
@@ -338,6 +337,16 @@ impl Environment for Reacher {
     ///   call-sequence bug it is even when the replayed action is malformed.
     /// - [`EnvironmentError::InvalidAction`] if either action element is
     ///   non-finite (`NaN` or `$\pm\infty$`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a body handle the environment holds names no body in its
+    /// world. No public call reaches that state: it takes a programming
+    /// error in this crate (ADR 0109).
+    ///
+    /// Panics too if `shoulder` or `elbow` names no revolute joint: the
+    /// environment builds both, so `apply_joint_torque` refusing one is the
+    /// same kind of error.
     fn step(
         &mut self,
         action: ReacherAction,
@@ -377,7 +386,10 @@ impl Environment for Reacher {
         // `$\Rightarrow$` counterclockwise, unchanged. The env owns and constructed both joints as
         // `+Z` revolute impulse joints, so a non-revolute/stale-handle error would be a programming
         // error (docs/rules.md §4) — hence `expect`.
-        let torques = self.control_torques(action);
+        // The torques are *applied* inside the `step_actuated` closure so they
+        // are re-applied fresh each substep (ADR 0037 force-lifetime contract).
+        let clipped = self.clipped(action);
+        let torques = self.config.gear.apply(&clipped);
         let shoulder: Rapier3DJointHandle = self.state.shoulder.into();
         let elbow: Rapier3DJointHandle = self.state.elbow.into();
         self.world.step_actuated(|w| {
@@ -393,10 +405,8 @@ impl Environment for Reacher {
 
         let [dx, dy] = obs.finger_minus_target_xy();
         let reward_distance: f32 = -(dx * dx + dy * dy).sqrt();
-        // Clip to the bound-enforced action before computing ctrl cost so that
-        // unclipped inputs don't inflate the cost.
-        let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
+        // The cost is of the clipped action, the one the torques came from, so
+        // an out-of-range input cannot inflate it.
         let reward_control: f32 = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
         // A diverged step (a non-finite observation or reward term) earns
@@ -974,13 +984,7 @@ mod tests {
         // link1 (shoulder) carries the actuated torque
         // `$\tau[0] - \tau[1] = 100\ \text{N}\cdot\text{m}$`; its residual accumulator must be
         // zeroed after `step`. `user_torque` returns a glam `Vec3`, so magnitude is `.length()`.
-        let residual: f32 = env
-            .world
-            .bodies()
-            .get(env.state.link1)
-            .expect("link1 rigid body exists")
-            .user_torque()
-            .length();
+        let residual: f32 = env.world.body(env.state.link1).user_torque().length();
 
         assert!(
             residual < RESIDUAL_TOL,
@@ -1063,5 +1067,88 @@ mod tests {
         let components = &snap.metadata.as_ref().unwrap().components;
         assert!(components.values().all(|v| *v == 0.0), "{components:?}");
         assert_refused_as_terminated(env.step(ReacherAction([0.0, 0.0])));
+    }
+
+    // ── the control cost ─────────────────────────────────────────────────────
+
+    /// Gymnasium's `Reacher-v5` weighs the control cost by 1
+    /// (`reward_control_weight`), so a unit-norm action costs exactly 1.
+    #[test]
+    fn test_step_control_cost_uses_the_gymnasium_weight_by_default() {
+        assert_eq!(
+            ReacherConfig::default().ctrl_cost_weight,
+            1.0,
+            "the default weight is Gymnasium's reward_control_weight"
+        );
+        let mut env = Reacher::with_config(cfg(3)).expect("valid config");
+        env.reset().unwrap();
+        let snap = env.step(ReacherAction::new(0.6, -0.8)).unwrap();
+        let control = snap.metadata.as_ref().unwrap().components[METADATA_KEY_REWARD_CONTROL];
+        assert!(
+            (control + 1.0).abs() < 1e-6,
+            "0.6^2 + 0.8^2 = 1 at weight 1, got {control}"
+        );
+    }
+
+    /// The cost is of the action the torques came from: an input outside
+    /// `action_clip` is charged as the clipped action is.
+    #[test]
+    fn test_step_control_cost_charges_the_clipped_action() {
+        let control_of = |action: ReacherAction| {
+            let mut env = Reacher::with_config(cfg(3)).expect("valid config");
+            env.reset().unwrap();
+            let snap = env.step(action).unwrap();
+            snap.metadata.as_ref().unwrap().components[METADATA_KEY_REWARD_CONTROL]
+        };
+        let outside = control_of(ReacherAction::new(3.0, -4.0));
+        assert_eq!(
+            outside,
+            control_of(ReacherAction::new(1.0, -1.0)),
+            "an out-of-range action costs what its clipped form costs"
+        );
+        assert!(
+            (outside + 2.0).abs() < 1e-6,
+            "1^2 + 1^2 = 2 at weight 1, got {outside}"
+        );
+    }
+
+    // ── a handle that names nothing (ADR 0109) ───────────────────────────────
+
+    /// With any one body handle naming nothing, `step` panics and names the
+    /// invariant. It once read a body at the origin, at rest, and went on.
+    /// The target's handle is left out: a step reads the target's position
+    /// from the state and never looks its body up.
+    #[test]
+    fn test_step_panics_on_a_body_handle_that_names_nothing() {
+        use rapier3d::prelude::RigidBodyHandle;
+        let cases = [
+            ("link1", {
+                let mut env = Reacher::default();
+                env.reset().expect("reset");
+                env.state.link1 = RigidBodyHandle::invalid();
+                env
+            }),
+            ("link2", {
+                let mut env = Reacher::default();
+                env.reset().expect("reset");
+                env.state.link2 = RigidBodyHandle::invalid();
+                env
+            }),
+        ];
+        for (handle, mut env) in cases {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = env.step(ReacherAction::new(0.1, 0.1));
+            }));
+            let payload = outcome.expect_err(&format!("step must panic with `{handle}` stale"));
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("a body handle names a body in the world"),
+                "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
+        }
     }
 }

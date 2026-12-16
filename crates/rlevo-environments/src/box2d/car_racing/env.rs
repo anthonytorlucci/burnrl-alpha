@@ -137,9 +137,10 @@ impl CarRacing {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
-    /// non-positive `track_width`, `lap_complete_percent` outside `(0, 1]`, or
-    /// a non-negative `frame_penalty`).
+    /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g. fewer
+    /// than three `track_n_checkpoints`, a non-positive `track_width`,
+    /// `lap_complete_percent` outside `(0, 1]`, or a non-negative
+    /// `frame_penalty`).
     pub fn with_config(config: CarRacingConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
@@ -257,82 +258,61 @@ impl CarRacing {
             .wheel_handles
             .iter()
             .zip(WHEEL_MOUNTS)
-            .filter_map(|(handle, [mx, my])| {
-                let wheel = self.world.bodies().get(*handle)?;
+            .map(|(handle, [mx, my])| {
+                let wheel = self.world.body(*handle);
                 let m = wheel.mass();
                 let own = wheel.mass_properties().local_mprops.principal_inertia();
-                Some((m, own + m * (mx * mx + my * my)))
+                (m, own + m * (mx * mx + my * my))
             })
             .collect();
-        if let Some(car) = self.world.bodies_mut().get_mut(self.state.car_handle) {
-            let mass = car.mass() + wheels.iter().map(|(m, _)| m).sum::<f32>();
-            let inertia = car.mass_properties().local_mprops.principal_inertia()
-                + wheels.iter().map(|(_, i)| i).sum::<f32>();
-            let angle = car.rotation().angle();
-            let forward = Vector::new(-angle.sin(), angle.cos());
-            let right = Vector::new(angle.cos(), angle.sin());
-            // The fraction of a velocity a decay at gain `gain` removes over
-            // the step, as a negative factor.
-            let removed = |gain: f32| {
-                if mass > 0.0 {
-                    (-(gain / mass) * dt).exp() - 1.0
-                } else {
-                    0.0
-                }
-            };
+        let car = self.world.body_mut(self.state.car_handle);
+        let mass = car.mass() + wheels.iter().map(|(m, _)| m).sum::<f32>();
+        let inertia = car.mass_properties().local_mprops.principal_inertia()
+            + wheels.iter().map(|(_, i)| i).sum::<f32>();
+        let angle = car.rotation().angle();
+        let forward = Vector::new(-angle.sin(), angle.cos());
+        let right = Vector::new(angle.cos(), angle.sin());
+        // The fraction of a velocity a decay at gain `gain` removes over
+        // the step, as a negative factor.
+        let removed = |gain: f32| {
+            if mass > 0.0 {
+                (-(gain / mass) * dt).exp() - 1.0
+            } else {
+                0.0
+            }
+        };
 
-            // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
-            // the damping that balances it acts on the body alone, so the
-            // thrust is sized by the body's mass, not the assembly's.
-            car.add_force(
-                forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
-                true,
-            );
+        // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
+        // the damping that balances it acts on the body alone, so the
+        // thrust is sized by the body's mass, not the assembly's.
+        car.add_force(
+            forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
+            true,
+        );
 
-            // Brake → opposing velocity
-            let vel = car.linvel();
-            car.apply_impulse(
-                vel * (removed(action.brake() * 200.0 * density) * mass),
-                true,
-            );
+        // Brake → opposing velocity
+        let vel = car.linvel();
+        car.apply_impulse(
+            vel * (removed(action.brake() * 200.0 * density) * mass),
+            true,
+        );
 
-            // Steer → turn rate, set for the step: the angular impulse that
-            // takes the car from its turn rate to the one steering asks for.
-            let target = action.steer() * vel.dot(forward) / MIN_TURN_RADIUS;
-            car.apply_torque_impulse(inertia * (target - car.angvel()), true);
+        // Steer → turn rate, set for the step: the angular impulse that
+        // takes the car from its turn rate to the one steering asks for.
+        let target = action.steer() * vel.dot(forward) / MIN_TURN_RADIUS;
+        car.apply_torque_impulse(inertia * (target - car.angvel()), true);
 
-            // Lateral grip (prevent drifting), on the velocity the brake left
-            let lateral_vel = car.linvel().dot(right);
-            car.apply_impulse(
-                right * (lateral_vel * removed(300.0 * density) * mass),
-                true,
-            );
-        }
-    }
-
-    /// Whether the car body and its four wheels have a finite pose and
-    /// velocity. A world that is not would be drawn as an empty frame and
-    /// step on silently, so `reset` and `step` assert it in debug builds, as
-    /// `BipedalWalker` does for its state.
-    pub(crate) fn motion_is_finite(&self) -> bool {
-        std::iter::once(self.state.car_handle)
-            .chain(self.state.wheel_handles)
-            .all(|handle| {
-                self.world.bodies().get(handle).is_some_and(|body| {
-                    body.translation().is_finite()
-                        && body.rotation().angle().is_finite()
-                        && body.linvel().is_finite()
-                        && body.angvel().is_finite()
-                })
-            })
+        // Lateral grip (prevent drifting), on the velocity the brake left
+        let lateral_vel = car.linvel().dot(right);
+        car.apply_impulse(
+            right * (lateral_vel * removed(300.0 * density) * mass),
+            true,
+        );
     }
 
     fn update_tile_visits(&mut self) -> f32 {
-        let pos = self
-            .world
-            .bodies()
-            .get(self.state.car_handle)
-            .map_or([0.0; 2], |b| [b.translation().x, b.translation().y]);
+        let at = self.world.body(self.state.car_handle).translation();
+        let pos = [at.x, at.y];
 
         let Some(nearest) = self.track.nearest_tile(pos) else {
             return 0.0;
@@ -379,16 +359,9 @@ impl CarRacing {
     /// buffer out into the observation. It is recomputed on demand each
     /// `reset()` / `step()`, not cached on the state.
     fn render_frame(&self, state: &CarRacingState) -> CarRacingObservation {
-        let car_pos = self
-            .world
-            .bodies()
-            .get(state.car_handle)
-            .map_or([0.0; 2], |b| [b.translation().x, b.translation().y]);
-        let car_angle = self
-            .world
-            .bodies()
-            .get(state.car_handle)
-            .map_or(0.0, |b| b.rotation().angle());
+        let car = self.world.body(state.car_handle);
+        let car_pos = [car.translation().x, car.translation().y];
+        let car_angle = car.rotation().angle();
 
         // The rasterizer is a per-frame scratch buffer, so it lives as a local
         // here rather than as env state — this keeps the sensor `&self`.
@@ -496,7 +469,13 @@ impl Environment for CarRacing {
             "CarRacingState invariant violated after reset"
         );
         debug_assert!(
-            self.motion_is_finite(),
+            std::iter::once(self.state.car_handle)
+                .chain(self.state.wheel_handles)
+                .all(|handle| self.world.bodies().get(handle).is_some()),
+            "CarRacing's car or a wheel is not in the world after reset"
+        );
+        debug_assert!(
+            self.world.motion_is_finite(),
             "CarRacing's car is not finite after reset"
         );
         Ok(Snapshot::running(obs, ScalarReward(0.0)))
@@ -511,7 +490,8 @@ impl Environment for CarRacing {
     /// The step reward is that tile reward plus the constant `frame_penalty`.
     /// The episode is `Terminated` once `tiles_visited` reaches
     /// `$\text{lap\_complete\_percent} \times \text{total\_tiles}$`, and `Truncated` once `steps`
-    /// reaches `config.max_steps`.
+    /// reaches `config.max_steps`. A step that leaves a body of the world
+    /// non-finite is `Terminated` with a reward of `0.0` (ADR 0107).
     ///
     /// # Errors
     ///
@@ -520,6 +500,12 @@ impl Environment for CarRacing {
     ///   [`reset`](Environment::reset) first.
     /// - [`EnvironmentError::InvalidAction`] if `action` violates the asymmetric
     ///   bounds `$\text{steer} \in [-1, 1]$`, `$\text{gas} \in [0, 1]$`, `$\text{brake} \in [0, 1]$`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: CarRacingAction,
@@ -545,10 +531,18 @@ impl Environment for CarRacing {
         self.world.step();
         self.steps += 1;
 
-        let tile_reward = self.update_tile_visits();
-        let reward = tile_reward + self.config.frame_penalty;
+        // A diverged step ends the episode with no reward (ADR 0107). The
+        // frame is bytes and cannot show it, so the world is asked: a car
+        // with no finite pose would be drawn as an empty frame and stepped on.
+        // The tile sweep is skipped, since the car is nowhere.
+        let diverged = !self.world.motion_is_finite();
+        let reward = if diverged {
+            0.0
+        } else {
+            self.update_tile_visits() + self.config.frame_penalty
+        };
 
-        let status = if self.state.lap_complete {
+        let status = if diverged || self.state.lap_complete {
             EpisodeStatus::Terminated
         } else if self.steps >= self.config.max_steps {
             EpisodeStatus::Truncated
@@ -560,10 +554,6 @@ impl Environment for CarRacing {
         debug_assert!(
             self.state.is_valid(),
             "CarRacingState invariant violated after step"
-        );
-        debug_assert!(
-            self.motion_is_finite(),
-            "CarRacing's car is not finite after step"
         );
         // Single exit: one snapshot is built, and the guard is fed that
         // snapshot's own status, so the two cannot disagree.
@@ -1254,7 +1244,10 @@ mod divergence_tests {
                         _ => first.clone(),
                     };
                     let snap = env.step(action).expect("step");
-                    assert!(env.motion_is_finite(), "{name}: non-finite at step {step}");
+                    assert!(
+                        env.world.motion_is_finite(),
+                        "{name}: non-finite at step {step}"
+                    );
                     let (speed, turn, mount) = motion(&env);
                     assert!(
                         speed <= TOP_SPEED * 1.01,
@@ -1338,13 +1331,215 @@ mod divergence_tests {
     fn a_non_finite_body_is_seen() {
         let mut env = env();
         env.reset().expect("reset");
-        assert!(env.motion_is_finite());
+        assert!(env.world.motion_is_finite(), "a reset car is finite");
         let wheel = env.state.wheel_handles[2];
         env.world
             .bodies_mut()
             .get_mut(wheel)
             .expect("a wheel")
             .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), false);
-        assert!(!env.motion_is_finite());
+        assert!(
+            !env.world.motion_is_finite(),
+            "a wheel with a non-finite velocity is seen"
+        );
+    }
+}
+
+#[cfg(test)]
+mod diverged_step_tests {
+    //! A diverged step ends the episode (ADR 0107). `CarRacing`'s frame is
+    //! bytes and its reward a tile count, so only the world can show it.
+    // Exact comparison is intentional throughout this test module: a diverged
+    // step's reward is the literal `0.0`, assigned and read back without
+    // arithmetic. A tolerance would let a small non-zero reward pass.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+
+    use super::{CarRacing, CarRacingConfig};
+    use crate::box2d::car_racing::CarRacingAction;
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(
+                    status,
+                    EpisodeStatus::Terminated,
+                    "the refusal names the status that ended the episode"
+                );
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    fn env() -> CarRacing {
+        let mut env = CarRacing::with_config(CarRacingConfig::default()).unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    /// One wheel with a non-finite velocity diverges the next step:
+    /// `Terminated`, reward `0.0` and not the frame penalty, and no tile
+    /// visited by a car that is nowhere.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut env = env();
+            let ordinary = env.step(CarRacingAction::new(0.0, 1.0, 0.0)).unwrap();
+            assert_eq!(
+                ordinary.status,
+                EpisodeStatus::Running,
+                "the step before the corruption is an ordinary one"
+            );
+            let visited = env.state.tiles_visited();
+
+            let wheel = env.state.wheel_handles[1];
+            env.world
+                .bodies_mut()
+                .get_mut(wheel)
+                .expect("a wheel")
+                .set_linvel(rapier2d::math::Vector::new(bad, 0.0), true);
+
+            let snap = env.step(CarRacingAction::new(0.0, 1.0, 0.0)).unwrap();
+            assert!(!env.world.motion_is_finite(), "{bad}: the world diverged");
+            assert_eq!(
+                snap.status,
+                EpisodeStatus::Terminated,
+                "{bad}: a diverged step ends the episode"
+            );
+            assert_eq!(
+                snap.reward.0, 0.0,
+                "{bad}: a diverged step earns nothing, not the frame penalty"
+            );
+            assert_eq!(
+                env.state.tiles_visited(),
+                visited,
+                "{bad}: a diverged step visits no tile"
+            );
+            assert_refused_as_terminated(env.step(CarRacingAction::new(0.0, 0.0, 0.0)));
+        }
+    }
+
+    /// `reset` after a diverged step rebuilds the world: the next episode
+    /// runs, and an ordinary step is paid again.
+    #[test]
+    fn test_reset_after_a_diverged_step_starts_a_finite_episode() {
+        let mut env = env();
+        let car = env.state.car_handle;
+        env.world
+            .bodies_mut()
+            .get_mut(car)
+            .expect("the car")
+            .set_angvel(f32::NAN, true);
+        let diverged = env.step(CarRacingAction::new(0.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            diverged.status,
+            EpisodeStatus::Terminated,
+            "a diverged step ends the episode"
+        );
+
+        env.reset().unwrap();
+        assert!(env.world.motion_is_finite(), "the rebuilt world is finite");
+        let snap = env.step(CarRacingAction::new(0.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            snap.status,
+            EpisodeStatus::Running,
+            "a step after the reset runs on"
+        );
+        assert!(
+            snap.reward.0 != 0.0,
+            "an ordinary step pays: {}",
+            snap.reward.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_handle_tests {
+    //! A handle the environment holds that names nothing is a bug in the
+    //! function that built the world, and the step panics on it (ADR 0108).
+    //! It used to read as a zero, as no contact, or as nothing to do.
+    //!
+    //! The handle each test plants is a stale one, not `invalid()`: the
+    //! state's own `debug_assert!` sees `invalid()`, and only in a debug
+    //! build.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::CarRacing;
+    use crate::box2d::car_racing::CarRacingAction;
+
+    /// A car that was not in the world used to be drawn, and scored, at the
+    /// origin.
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_car_racing_step_panics_on_a_car_that_is_not_in_the_world() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        env.state.car_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(CarRacingAction::new(0.0, 0.0, 0.0));
+    }
+
+    /// A wheel that was not in the world used to be left out of the mass the
+    /// controls move.
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_car_racing_step_panics_on_a_wheel_that_is_not_in_the_world() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        env.state.wheel_handles[3] = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(CarRacingAction::new(0.0, 0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod which_body_tests {
+    //! The frame is drawn from the car's pose and from no wheel's.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::CarRacing;
+    use crate::box2d::car_racing::CarRacingAction;
+
+    /// Moving a wheel alone leaves the frame as it was, and moving the car
+    /// changes it. No step is taken in between, so the joints move nothing.
+    #[test]
+    fn test_car_racing_frame_follows_the_car_and_no_wheel() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        for _ in 0..20 {
+            env.step(CarRacingAction::new(0.5, 1.0, 0.0)).expect("step");
+        }
+        let before = env.observe();
+
+        for wheel in env.state.wheel_handles {
+            let body = env
+                .world
+                .bodies_mut()
+                .get_mut(wheel)
+                .expect("the wheel is in the world");
+            body.set_translation(body.translation() + Vector::new(7.0, -5.0), true);
+            body.set_rotation(Rotation::new(1.0), true);
+        }
+        assert!(
+            env.observe().pixels == before.pixels,
+            "moving the wheels alone leaves the frame as it was"
+        );
+
+        let car = env.state.car_handle;
+        let body = env
+            .world
+            .bodies_mut()
+            .get_mut(car)
+            .expect("the car is in the world");
+        body.set_translation(body.translation() + Vector::new(7.0, -5.0), true);
+        assert!(
+            env.observe().pixels != before.pixels,
+            "moving the car changes the frame"
+        );
     }
 }

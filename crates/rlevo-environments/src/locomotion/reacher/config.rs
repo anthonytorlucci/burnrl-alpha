@@ -11,9 +11,9 @@ use crate::locomotion::common::Gear;
 
 /// Environment configuration for [`super::Reacher`].
 ///
-/// Defaults match the Gymnasium v5 reacher XML: gear `[200, 200]`, dt 0.01,
-/// `frame_skip` 2 (env dt = 0.02), reset noise 0.1, ctrl-cost weight 0.1,
-/// target-disk radius 0.2, truncation at 50.
+/// Defaults match Gymnasium's `Reacher-v5`: gear `[200, 200]`, dt 0.01,
+/// `frame_skip` 2 (env dt = 0.02), reset noise 0.1, ctrl-cost weight 1
+/// (its `reward_control_weight`), target-disk radius 0.2, truncation at 50.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReacherConfig {
     /// Seed for the internal `StdRng` used during resets. The same seed
@@ -39,7 +39,8 @@ pub struct ReacherConfig {
     /// multiplication. Default: `[-1.0, 1.0]`.
     pub action_clip: Bounds,
     /// Weight applied to the squared control norm in the reward:
-    /// `$\text{reward\_control} = -\text{ctrl\_cost\_weight} \cdot \|\text{action}\|^2$`. Default: `0.1`.
+    /// `$\text{reward\_control} = -\text{ctrl\_cost\_weight} \cdot \|\text{action}\|^2$`. Default: `1.0`,
+    /// Gymnasium's `reward_control_weight`.
     pub ctrl_cost_weight: f32,
     /// Full length of link 1 (shoulder to elbow) in metres. Default: `0.10`.
     pub link1_length: f32,
@@ -64,7 +65,7 @@ impl Default for ReacherConfig {
             reset_noise_scale: 0.1,
             max_steps: 50,
             action_clip: Bounds::new(-1.0, 1.0),
-            ctrl_cost_weight: 0.1,
+            ctrl_cost_weight: 1.0,
             link1_length: 0.10,
             link2_length: 0.11,
             link_radius: 0.01,
