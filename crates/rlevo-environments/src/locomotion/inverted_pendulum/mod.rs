@@ -20,7 +20,8 @@
 //!   with `gear = [100]` (Gymnasium XML) directly to the cart.
 //! * Observation: `[cart_x, pole_angle, cart_vx, pole_angvel_y]` (4-dim).
 //! * Reward: `+1.0` per step while the pole is healthy; `0.0` otherwise.
-//! * Termination: `|pole_angle| >= 0.2 rad`, or non-finite state.
+//! * Termination: `|pole_angle| >= 0.2 rad`, or non-finite state, in either
+//!   termination mode (ADR 0106).
 //! * Truncation: `max_steps = 1000`.
 
 pub mod action;

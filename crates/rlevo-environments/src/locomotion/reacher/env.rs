@@ -12,13 +12,11 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rapier3d::prelude::*;
 use rlevo_core::config::{ConfigError, Validate};
-use rlevo_core::environment::{
-    Environment, EnvironmentError, EpisodeStatus, Snapshot, SnapshotMetadata,
-};
+use rlevo_core::environment::{Environment, EnvironmentError, Snapshot, SnapshotMetadata};
 use rlevo_core::reward::ScalarReward;
 
 use crate::locomotion::backend::{Rapier3DBackend, Rapier3DJointHandle, Rapier3DWorld};
-use crate::locomotion::common::{ctrl_cost, wrap_to_pi};
+use crate::locomotion::common::{TerminationMode, ctrl_cost, wrap_to_pi};
 use rlevo_core::episode::EpisodeGuard;
 
 use super::action::ReacherAction;
@@ -325,11 +323,17 @@ impl Environment for Reacher {
     /// applied. The snapshot metadata carries the two reward components under
     /// [`METADATA_KEY_REWARD_DISTANCE`] and [`METADATA_KEY_REWARD_CONTROL`].
     ///
+    /// Reacher has no health condition: the status is `Truncated` once
+    /// `steps` reaches `config.max_steps`. A step that diverges is
+    /// `Terminated` (ADR 0106): an element of the observation or a reward
+    /// term is non-finite. Its reward and both components are `0.0`, and the
+    /// observation is returned as read.
+    ///
     /// # Errors
     ///
     /// - [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has already
     ///   ended (`steps` reached `config.max_steps`, so the last snapshot was
-    ///   `Truncated`); call [`reset`](Environment::reset) first. Checked before
+    ///   `Truncated`, or a step diverged); call [`reset`](Environment::reset) first. Checked before
     ///   the action itself, so a post-terminal call is diagnosed as the
     ///   call-sequence bug it is even when the replayed action is malformed.
     /// - [`EnvironmentError::InvalidAction`] if either action element is
@@ -394,13 +398,20 @@ impl Environment for Reacher {
         let (lo, hi): (f32, f32) = self.config.action_clip.into();
         let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
         let reward_control: f32 = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
-        let total = reward_distance + reward_control;
 
-        let status = if self.steps >= self.config.max_steps {
-            EpisodeStatus::Truncated
+        // A diverged step (a non-finite observation or reward term) earns
+        // nothing and ends the episode, though Reacher has no health
+        // condition (ADR 0106).
+        let diverged =
+            !(obs.is_finite() && reward_distance.is_finite() && reward_control.is_finite());
+        let (reward_distance, reward_control) = if diverged {
+            (0.0, 0.0)
         } else {
-            EpisodeStatus::Running
+            (reward_distance, reward_control)
         };
+        let total = reward_distance + reward_control;
+        let status =
+            TerminationMode::Never.status(diverged, true, self.steps, self.config.max_steps);
 
         let meta = SnapshotMetadata::new()
             .with(METADATA_KEY_REWARD_DISTANCE, reward_distance)
@@ -428,8 +439,10 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
+    use crate::locomotion::common::Gear;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
+    use rlevo_core::environment::EpisodeStatus;
 
     fn cfg(seed: u64) -> ReacherConfig {
         ReacherConfig {
@@ -1004,5 +1017,51 @@ mod tests {
             a, b,
             "reset_with_seed must reproduce the same initial state"
         );
+    }
+
+    // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
+
+    /// A gear no step survives: the force overflows `f32` inside the solver
+    /// and every read of the world comes back non-finite. The ratio itself is
+    /// finite, so the config validates.
+    const DIVERGING_GEAR: f32 = 1e30;
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(status, EpisodeStatus::Terminated);
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    /// Reacher has no health condition, and a step that diverges ends the
+    /// episode all the same: `Terminated`, with a finite reward of `0.0`, both
+    /// components `0.0`, and the observation returned as it was read.
+    #[test]
+    fn test_diverged_step_terminates_with_zero_reward() {
+        let mut env = Reacher::with_config(ReacherConfig {
+            gear: Gear::new([DIVERGING_GEAR; 2]),
+            reset_noise_scale: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+
+        let snap = env.step(ReacherAction([1.0, -1.0])).unwrap();
+        assert!(
+            !snap.observation.is_finite(),
+            "the gear must diverge the step, got {:?}",
+            snap.observation
+        );
+        assert_eq!(snap.status, EpisodeStatus::Terminated);
+        assert_eq!(snap.reward.0, 0.0);
+        let components = &snap.metadata.as_ref().unwrap().components;
+        assert!(components.values().all(|v| *v == 0.0), "{components:?}");
+        assert_refused_as_terminated(env.step(ReacherAction([0.0, 0.0])));
     }
 }

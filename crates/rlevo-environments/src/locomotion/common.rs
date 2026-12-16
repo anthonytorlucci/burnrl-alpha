@@ -9,6 +9,7 @@
 //!   locomotion env pays, and [`wrap_to_pi`] for a unique angle branch cut.
 
 use rlevo_core::bounds::Bounds;
+use rlevo_core::environment::EpisodeStatus;
 
 /// Healthy-state check for envs with an "unhealthy → terminate" condition.
 ///
@@ -16,6 +17,9 @@ use rlevo_core::bounds::Bounds;
 /// Hopper sets all three (z + angle + state); Ant only sets `z_range`;
 /// `HalfCheetah` / Swimmer / Reacher / Pusher / `HumanoidStandup` set none
 /// (they never terminate on unhealthy).
+///
+/// A health check judges a state. It is not the guard against a diverged
+/// simulation: [`TerminationMode`] holds that rule.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HealthyCheck {
     /// Inclusive `[lo, hi]` range for the torso's world-frame z (height).
@@ -79,7 +83,43 @@ pub enum TerminationMode {
     #[default]
     OnUnhealthy,
     /// Never terminate for health reasons (`HalfCheetah`, Swimmer, Reacher, ...).
+    ///
+    /// A step whose read of the world is non-finite still ends the episode:
+    /// that is not a health condition (ADR 0106).
     Never,
+}
+
+impl TerminationMode {
+    /// The status of a step, by the one rule the locomotion environments
+    /// share (ADR 0106). In order:
+    ///
+    /// 1. `diverged`, a step whose observation or reward is non-finite, is
+    ///    `Terminated` in **either** mode. There is no state left to continue
+    ///    from, and `Terminated` is the one status no learner bootstraps
+    ///    through.
+    /// 2. An unhealthy step is `Terminated` under
+    ///    [`OnUnhealthy`](Self::OnUnhealthy) and ignored under
+    ///    [`Never`](Self::Never).
+    /// 3. Otherwise the step is `Truncated` once `steps` reaches `max_steps`,
+    ///    and `Running` before that.
+    ///
+    /// An environment with no health condition passes `healthy: true`.
+    #[must_use]
+    pub(crate) fn status(
+        self,
+        diverged: bool,
+        healthy: bool,
+        steps: usize,
+        max_steps: usize,
+    ) -> EpisodeStatus {
+        if diverged || (!healthy && matches!(self, Self::OnUnhealthy)) {
+            EpisodeStatus::Terminated
+        } else if steps >= max_steps {
+            EpisodeStatus::Truncated
+        } else {
+            EpisodeStatus::Running
+        }
+    }
 }
 
 /// Gear ratios for an N-actuator env: `torque_i = action_i * gear_i`.
@@ -233,5 +273,31 @@ mod tests {
         assert!((wrap_to_pi(3.0 * PI / 2.0) - (-PI / 2.0)).abs() < 1e-5);
         assert!((wrap_to_pi(-3.0 * PI / 2.0) - (PI / 2.0)).abs() < 1e-5);
         assert!((wrap_to_pi(4.0 * PI) - 0.0).abs() < 1e-5);
+    }
+
+    /// The whole table of [`TerminationMode::status`] (ADR 0106). The row the
+    /// rule exists for is `diverged` under `Never`: it terminates, where an
+    /// unhealthy step under `Never` does not.
+    #[test]
+    fn termination_mode_status_table() {
+        use EpisodeStatus::{Running, Terminated, Truncated};
+        use TerminationMode::{Never, OnUnhealthy};
+        // (mode, diverged, healthy, before the cap, at the cap)
+        let table = [
+            (OnUnhealthy, false, true, Running, Truncated),
+            (OnUnhealthy, false, false, Terminated, Terminated),
+            (OnUnhealthy, true, true, Terminated, Terminated),
+            (OnUnhealthy, true, false, Terminated, Terminated),
+            (Never, false, true, Running, Truncated),
+            (Never, false, false, Running, Truncated),
+            (Never, true, true, Terminated, Terminated),
+            (Never, true, false, Terminated, Terminated),
+        ];
+        for (mode, diverged, healthy, before, at) in table {
+            let case = format!("{mode:?}, diverged={diverged}, healthy={healthy}");
+            assert_eq!(mode.status(diverged, healthy, 9, 10), before, "{case}");
+            assert_eq!(mode.status(diverged, healthy, 10, 10), at, "{case}");
+            assert_eq!(mode.status(diverged, healthy, 11, 10), at, "{case}");
+        }
     }
 }

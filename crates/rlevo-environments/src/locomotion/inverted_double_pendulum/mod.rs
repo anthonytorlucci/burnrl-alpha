@@ -26,7 +26,8 @@
 //! * Reward:
 //!   `$\text{alive\_bonus} - 0.01 \cdot x_{\text{tip}}^2 - (y_{\text{tip}} - 2)^2 - 1\text{e-}3 \cdot |\omega_1| - 5\text{e-}3 \cdot |\omega_2|$`,
 //!   with `alive_bonus = 10.0` while healthy and `0` otherwise.
-//! * Termination: `$y_{\text{tip}} \leq 1.0$`, or non-finite state.
+//! * Termination: `$y_{\text{tip}} \leq 1.0$`, or non-finite state, in
+//!   either termination mode (ADR 0106).
 //! * Truncation: `max_steps = 1000`.
 //!
 //! ## Divergence from Gymnasium
