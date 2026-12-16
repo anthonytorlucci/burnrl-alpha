@@ -11,7 +11,7 @@ use rlevo_core::environment::{
 use rlevo_core::reward::ScalarReward;
 
 use crate::locomotion::backend::{Pose, Rapier3DBackend, Rapier3DWorld};
-use crate::locomotion::common::{TerminationMode, wrap_to_pi};
+use crate::locomotion::common::wrap_to_pi;
 use rlevo_core::episode::EpisodeGuard;
 
 use super::action::InvertedDoublePendulumAction;
@@ -360,13 +360,16 @@ impl Environment for InvertedDoublePendulum {
     ///   reached.
     /// - `Terminated` — tip fell below `healthy.z_range` lower bound
     ///   (`$y_{\text{tip}} \leq 1.0$` by default) and `termination` is
-    ///   `OnUnhealthy`.
+    ///   `OnUnhealthy`; or the step diverged, in either termination mode
+    ///   (ADR 0106): an element of the observation, the tip position or a
+    ///   reward term is non-finite. That step's reward and its three
+    ///   components are `0.0`.
     /// - `Truncated` — `steps >= max_steps`.
     ///
     /// # Errors
     ///
     /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has
-    /// already ended (the tip dropped, or `max_steps` was reached); call
+    /// already ended (the tip dropped, the step diverged, or `max_steps` was reached); call
     /// [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if the action value is non-finite
     /// (`NaN` or infinity).
@@ -408,33 +411,12 @@ impl Environment for InvertedDoublePendulum {
         self.state.last_obs = obs;
 
         let tip = self.tip_position();
-        let x_tip = tip[0];
-        let y_tip = tip[2];
-
-        // Healthy check: gate on tip-z (Gymnasium's y_tip). Reuse HealthyCheck's
-        // `z_range` argument for the tip height — angle / state are unused.
-        let healthy = self.config.healthy.is_healthy(y_tip, 0.0, &obs.0);
-
-        let alive = if healthy {
-            self.config.alive_reward
-        } else {
-            0.0
-        };
-        let distance =
-            -self.config.x_tip_weight * x_tip * x_tip - (y_tip - self.config.y_tip_target).powi(2);
-        let omega1 = obs.theta1_dot().abs();
-        let omega2 = obs.theta2_dot().abs();
-        let velocity = -self.config.omega1_weight * omega1 - self.config.omega2_weight * omega2;
-        let total = alive + distance + velocity;
-
-        let status = if !healthy && matches!(self.config.termination, TerminationMode::OnUnhealthy)
-        {
-            EpisodeStatus::Terminated
-        } else if self.steps >= self.config.max_steps {
-            EpisodeStatus::Truncated
-        } else {
-            EpisodeStatus::Running
-        };
+        let Judgement {
+            alive,
+            distance,
+            velocity,
+            status,
+        } = self.judge(&obs, tip);
 
         let meta = SnapshotMetadata::new()
             .with(METADATA_KEY_ALIVE, alive)
@@ -444,12 +426,75 @@ impl Environment for InvertedDoublePendulum {
         // snapshot's own status, so no branch can forget to record.
         let snapshot = Snapshot {
             observation: obs,
-            reward: ScalarReward(total),
+            reward: ScalarReward(alive + distance + velocity),
             status,
             metadata: Some(meta),
         };
         self.guard.record(snapshot.status);
         Ok(snapshot)
+    }
+}
+
+/// What one read of the world is worth: the three reward components, which
+/// sum to the step's reward, and the step's status.
+struct Judgement {
+    alive: f32,
+    distance: f32,
+    velocity: f32,
+    status: EpisodeStatus,
+}
+
+impl InvertedDoublePendulum {
+    /// Judges one read of the world: `obs` and the tip position read beside
+    /// it.
+    ///
+    /// The step has diverged if the observation or either reward term computed
+    /// from the read is non-finite. A non-finite tip coordinate makes
+    /// `distance` non-finite whatever its weight, so the tip needs no check of
+    /// its own, and a finite state too large to square is caught with it. A
+    /// diverged step earns nothing, reports every component as `0.0`, and ends
+    /// the episode whatever `config.termination` says (ADR 0106).
+    ///
+    /// Split from `step` so the rule can be tested on a read no physics step
+    /// produces.
+    fn judge(&self, obs: &InvertedDoublePendulumObservation, tip: [f32; 3]) -> Judgement {
+        let x_tip = tip[0];
+        let y_tip = tip[2];
+
+        let distance =
+            -self.config.x_tip_weight * x_tip * x_tip - (y_tip - self.config.y_tip_target).powi(2);
+        let omega1 = obs.theta1_dot().abs();
+        let omega2 = obs.theta2_dot().abs();
+        let velocity = -self.config.omega1_weight * omega1 - self.config.omega2_weight * omega2;
+
+        let diverged = !(obs.is_finite() && distance.is_finite() && velocity.is_finite());
+        // Healthy check: gate on tip-z (Gymnasium's y_tip). Reuse HealthyCheck's
+        // `z_range` argument for the tip height — angle / state are unused.
+        let healthy = !diverged && self.config.healthy.is_healthy(y_tip, 0.0, &obs.0);
+        let status =
+            self.config
+                .termination
+                .status(diverged, healthy, self.steps, self.config.max_steps);
+
+        if diverged {
+            return Judgement {
+                alive: 0.0,
+                distance: 0.0,
+                velocity: 0.0,
+                status,
+            };
+        }
+        let alive = if healthy {
+            self.config.alive_reward
+        } else {
+            0.0
+        };
+        Judgement {
+            alive,
+            distance,
+            velocity,
+            status,
+        }
     }
 }
 
@@ -491,6 +536,8 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
+    use crate::locomotion::common::Gear;
+    use crate::locomotion::common::TerminationMode;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
 
@@ -1080,5 +1127,127 @@ mod tests {
             env.step(InvertedDoublePendulumAction::new(0.0)).is_ok(),
             "reset_with_seed must re-open the environment for a new episode"
         );
+    }
+
+    // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
+
+    /// A gear no step survives: the force overflows `f32` inside the solver
+    /// and every read of the world comes back non-finite. The ratio itself is
+    /// finite, so the config validates.
+    const DIVERGING_GEAR: f32 = 1e30;
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(status, EpisodeStatus::Terminated);
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    fn judged_env(termination: TerminationMode) -> InvertedDoublePendulum {
+        let mut env = InvertedDoublePendulum::with_config(InvertedDoublePendulumConfig {
+            termination,
+            reset_noise_scale: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    fn assert_diverged(judgement: &Judgement, case: &str) {
+        assert_eq!(judgement.status, EpisodeStatus::Terminated, "{case}");
+        assert_eq!(
+            [judgement.alive, judgement.distance, judgement.velocity],
+            [0.0; 3],
+            "{case}"
+        );
+    }
+
+    /// A non-finite value in any slot of the observation, beside a **finite,
+    /// healthy** tip, ends the episode with every reward component at `0.0`,
+    /// in both termination modes. `HealthyCheck` alone sees only the tip
+    /// height here.
+    #[test]
+    fn test_judge_terminates_on_a_non_finite_component_beside_a_healthy_tip() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let env = judged_env(termination);
+            let (obs, tip) = (env.observe(), env.tip_position());
+            for slot in 0..obs.0.len() {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut obs = obs;
+                    obs.0[slot] = bad;
+                    assert_diverged(
+                        &env.judge(&obs, tip),
+                        &format!("{termination:?}, slot {slot} = {bad}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The tip is read beside the observation and is not part of it. A
+    /// non-finite tip diverges the step even at `x_tip_weight: 0.0`, and so
+    /// does a finite tip too far out to square.
+    #[test]
+    fn test_judge_terminates_on_a_tip_no_reward_can_be_computed_from() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let mut env = judged_env(termination);
+            env.config.x_tip_weight = 0.0;
+            let (obs, tip) = (env.observe(), env.tip_position());
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let case = format!("{termination:?}, x_tip = {bad}");
+                assert_diverged(&env.judge(&obs, [bad, tip[1], tip[2]]), &case);
+            }
+
+            env.config.x_tip_weight = 0.01;
+            let case = format!("{termination:?}, x_tip = 1e30");
+            assert_diverged(&env.judge(&obs, [1e30, tip[1], tip[2]]), &case);
+        }
+    }
+
+    /// The read a reset leaves, finite and upright, is judged as before.
+    #[test]
+    fn test_judge_leaves_a_finite_read_alone() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let env = judged_env(termination);
+            let judgement = env.judge(&env.observe(), env.tip_position());
+            assert_eq!(judgement.status, EpisodeStatus::Running);
+            assert_eq!(judgement.alive, env.config.alive_reward);
+            assert!(judgement.distance.is_finite() && judgement.velocity.is_finite());
+        }
+    }
+
+    /// Through `step`, on a simulation that really diverges: the episode ends
+    /// `Terminated` with a finite reward of `0.0` in both modes.
+    #[test]
+    fn test_diverged_step_terminates_in_either_termination_mode() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let mut env = InvertedDoublePendulum::with_config(InvertedDoublePendulumConfig {
+                gear: Gear::new([DIVERGING_GEAR]),
+                termination,
+                reset_noise_scale: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+            env.reset().unwrap();
+
+            let snap = env.step(InvertedDoublePendulumAction([1.0])).unwrap();
+            assert!(
+                !snap.observation.is_finite(),
+                "{termination:?}: the gear must diverge the step, got {:?}",
+                snap.observation
+            );
+            assert_eq!(snap.status, EpisodeStatus::Terminated, "{termination:?}");
+            assert_eq!(snap.reward.0, 0.0, "{termination:?}");
+            let components = &snap.metadata.as_ref().unwrap().components;
+            assert!(components.values().all(|v| *v == 0.0), "{components:?}");
+            assert_refused_as_terminated(env.step(InvertedDoublePendulumAction([0.0])));
+        }
     }
 }

@@ -34,8 +34,9 @@
 //!   Gymnasium.
 //! * Reward: `$\text{forward} - \text{ctrl}$` with `$\text{forward} = 1.0 \cdot \text{vx\_com}$` and
 //!   `$\text{ctrl} = 1e{-4} \cdot \|\text{action}\|^2$`.
-//! * Termination: never (`TerminationMode::Never` implicitly; swimmer has no
-//!   healthy gate).
+//! * Termination: never on health (`TerminationMode::Never` implicitly; swimmer
+//!   has no healthy gate). Only a step that diverges terminates: a non-finite
+//!   observation or reward (ADR 0106).
 //! * Truncation: `max_steps = 1000`.
 //!
 //! ## Viscous drag

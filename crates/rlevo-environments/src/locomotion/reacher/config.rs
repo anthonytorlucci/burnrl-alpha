@@ -87,6 +87,15 @@ impl Validate for ReacherConfig {
             f64::from(self.reset_noise_scale),
         )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
+        for ratio in *self.gear.values() {
+            config::in_range(
+                C,
+                "gear",
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::from(ratio),
+            )?;
+        }
         config::in_range(
             C,
             "ctrl_cost_weight",
@@ -119,5 +128,41 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "link1_length");
+    }
+
+    /// A value the simulation multiplies by must be finite (ADR 0060). These
+    /// have no other bound, and a non-finite one makes every step non-finite.
+    #[test]
+    fn rejects_non_finite_unbounded_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cases = vec![(
+                "gear",
+                ReacherConfig {
+                    gear: Gear::new([1.0, bad]),
+                    ..Default::default()
+                },
+            )];
+            for (field, config) in cases {
+                let err = config.validate().unwrap_err();
+                assert_eq!(err.field, field, "{bad}");
+                assert!(
+                    matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                    "{field} = {bad}: {:?}",
+                    err.kind
+                );
+            }
+        }
+    }
+
+    /// Finite and unbounded: a negative or a very large value still validates.
+    #[test]
+    fn accepts_any_finite_gear() {
+        for ratio in [-1e30, -1.0, 0.0, 1e30] {
+            let config = ReacherConfig {
+                gear: Gear::new([ratio; 2]),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gear = {ratio}");
+        }
     }
 }

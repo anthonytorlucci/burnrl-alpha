@@ -10,7 +10,7 @@ use rlevo_core::environment::{
 use rlevo_core::reward::ScalarReward;
 
 use crate::locomotion::backend::{Rapier3DBackend, Rapier3DWorld};
-use crate::locomotion::common::{TerminationMode, wrap_to_pi};
+use crate::locomotion::common::wrap_to_pi;
 use rlevo_core::episode::EpisodeGuard;
 
 use super::action::InvertedPendulumAction;
@@ -210,6 +210,32 @@ impl InvertedPendulum {
 }
 
 impl InvertedPendulum {
+    /// Judges one read of the world: the alive bonus and the status of the
+    /// step that produced `obs`.
+    ///
+    /// The whole observation is checked for finiteness, not the pole angle
+    /// alone. A non-finite cart position or velocity beside a finite angle is
+    /// a diverged simulation all the same, and it earns no bonus and ends the
+    /// episode whatever `config.termination` says (ADR 0106).
+    ///
+    /// Split from `step` so the rule can be tested on an observation no
+    /// physics step produces.
+    fn judge(&self, obs: &InvertedPendulumObservation) -> (f32, EpisodeStatus) {
+        let diverged = !obs.is_finite();
+        let healthy = !diverged
+            && self.config.healthy.is_healthy(
+                /* torso_z (unused) */ 0.0,
+                obs.pole_angle(),
+                &obs.0,
+            );
+        let alive_bonus = if healthy { 1.0 } else { 0.0 };
+        let status =
+            self.config
+                .termination
+                .status(diverged, healthy, self.steps, self.config.max_steps);
+        (alive_bonus, status)
+    }
+
     /// Emission model: reads `[cart_x, pole_angle, cart_vx, pole_angvel_y]`
     /// directly from the physics world through the state's body handles; the
     /// world is the source of truth.
@@ -280,7 +306,9 @@ impl Environment for InvertedPendulum {
     /// 3. Extracts a new observation `[cart_x, pole_angle, cart_vx, pole_angvel_y]`.
     /// 4. Computes reward: `+1.0` if `|pole_angle| < 0.2`, else `0.0`.
     /// 5. Determines episode status:
-    ///    - `Terminated` if unhealthy and `termination == OnUnhealthy`.
+    ///    - `Terminated` if unhealthy and `termination == OnUnhealthy`, or if
+    ///      any element of the observation is non-finite, in either
+    ///      termination mode (ADR 0106). That step's reward is `0.0`.
     ///    - `Truncated` if `steps >= max_steps`.
     ///    - `Running` otherwise.
     ///
@@ -289,7 +317,7 @@ impl Environment for InvertedPendulum {
     /// # Errors
     ///
     /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has already ended (the pole
-    /// fell, or `max_steps` was reached); call [`reset`](Environment::reset) first. Returns
+    /// fell, the step diverged, or `max_steps` was reached); call [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if the action value is non-finite (`NaN` or
     /// `$\pm\infty$`).
     fn step(
@@ -329,22 +357,8 @@ impl Environment for InvertedPendulum {
         let obs = self.observe();
         self.state.last_obs = obs;
 
-        let healthy = self.config.healthy.is_healthy(
-            /* torso_z (unused) */ 0.0,
-            obs.pole_angle(),
-            &obs.0,
-        );
-        let alive_bonus = if healthy { 1.0 } else { 0.0 };
+        let (alive_bonus, status) = self.judge(&obs);
         let reward = ScalarReward(alive_bonus);
-
-        let status = if !healthy && matches!(self.config.termination, TerminationMode::OnUnhealthy)
-        {
-            EpisodeStatus::Terminated
-        } else if self.steps >= self.config.max_steps {
-            EpisodeStatus::Truncated
-        } else {
-            EpisodeStatus::Running
-        };
 
         let meta = SnapshotMetadata::new().with(METADATA_KEY_ALIVE, alive_bonus);
         // Single exit: exactly one snapshot is built, and the guard is fed that
@@ -421,6 +435,8 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
+    use crate::locomotion::common::Gear;
+    use crate::locomotion::common::TerminationMode;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
 
@@ -877,6 +893,106 @@ mod tests {
             env.step(InvertedPendulumAction::new(0.0)).is_ok(),
             "reset_with_seed must re-open the environment for a new episode"
         );
+    }
+
+    // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
+
+    /// A gear no step survives: the force overflows `f32` inside the solver
+    /// and every read of the world comes back non-finite. The ratio itself is
+    /// finite, so the config validates.
+    const DIVERGING_GEAR: f32 = 1e30;
+
+    /// The step after a diverged one is refused as a step after a
+    /// `Terminated` episode, so the guard recorded the divergence.
+    fn assert_refused_as_terminated<O: std::fmt::Debug>(
+        next: Result<Snapshot<O>, EnvironmentError>,
+    ) {
+        match next {
+            Err(EnvironmentError::StepAfterEpisodeEnd { status }) => {
+                assert_eq!(status, EpisodeStatus::Terminated);
+            }
+            other => panic!("expected StepAfterEpisodeEnd, got {other:?}"),
+        }
+    }
+
+    fn judged_env(termination: TerminationMode) -> InvertedPendulum {
+        let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            termination,
+            reset_noise_scale: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    /// A non-finite cart position, cart velocity or pole angular velocity
+    /// beside a **finite, upright** pole angle ends the episode with no alive
+    /// bonus, in both termination modes. `HealthyCheck` alone sees only the
+    /// angle here, so this is the read it would call healthy.
+    #[test]
+    fn test_judge_terminates_on_a_non_finite_component_beside_a_finite_angle() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let env = judged_env(termination);
+            for slot in [0, 2, 3] {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut obs = InvertedPendulumObservation([0.0; 4]);
+                    obs.0[slot] = bad;
+                    assert_eq!(
+                        env.judge(&obs),
+                        (0.0, EpisodeStatus::Terminated),
+                        "{termination:?}, slot {slot} = {bad}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The finite reads are judged as before: upright earns the bonus and
+    /// runs on; a fallen pole ends the episode only under `OnUnhealthy`.
+    #[test]
+    fn test_judge_leaves_finite_reads_alone() {
+        let upright = InvertedPendulumObservation([5.0, 0.1, -3.0, 2.0]);
+        let fallen = InvertedPendulumObservation([5.0, 0.5, -3.0, 2.0]);
+
+        let env = judged_env(TerminationMode::OnUnhealthy);
+        assert_eq!(env.judge(&upright), (1.0, EpisodeStatus::Running));
+        assert_eq!(env.judge(&fallen), (0.0, EpisodeStatus::Terminated));
+
+        let env = judged_env(TerminationMode::Never);
+        assert_eq!(env.judge(&upright), (1.0, EpisodeStatus::Running));
+        assert_eq!(env.judge(&fallen), (0.0, EpisodeStatus::Running));
+    }
+
+    /// Through `step`, on a simulation that really diverges: the episode ends
+    /// `Terminated` with reward `0.0` in both modes, and under `Never` too,
+    /// where the pole falling ends nothing.
+    #[test]
+    fn test_diverged_step_terminates_in_either_termination_mode() {
+        for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
+            let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+                gear: Gear::new([DIVERGING_GEAR]),
+                termination,
+                reset_noise_scale: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+            env.reset().unwrap();
+
+            let snap = env.step(InvertedPendulumAction([3.0])).unwrap();
+            assert!(
+                !snap.observation.is_finite(),
+                "{termination:?}: the gear must diverge the step, got {:?}",
+                snap.observation
+            );
+            assert_eq!(snap.status, EpisodeStatus::Terminated, "{termination:?}");
+            assert_eq!(snap.reward.0, 0.0, "{termination:?}");
+            assert_eq!(
+                snap.metadata.as_ref().unwrap().components[METADATA_KEY_ALIVE],
+                0.0
+            );
+            assert_refused_as_terminated(env.step(InvertedPendulumAction([0.0])));
+        }
     }
 }
 

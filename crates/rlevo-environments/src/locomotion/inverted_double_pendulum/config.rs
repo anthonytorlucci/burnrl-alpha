@@ -116,6 +116,29 @@ impl Validate for InvertedDoublePendulumConfig {
             f64::from(self.reset_noise_scale),
         )?;
         config::nonzero(C, "max_steps", self.max_steps)?;
+        for ratio in *self.gear.values() {
+            config::in_range(
+                C,
+                "gear",
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::from(ratio),
+            )?;
+        }
+        config::in_range(
+            C,
+            "gravity",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.gravity),
+        )?;
+        config::in_range(
+            C,
+            "y_tip_target",
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::from(self.y_tip_target),
+        )?;
         config::positive(C, "cart_mass", f64::from(self.cart_mass))?;
         config::positive(C, "pole_mass", f64::from(self.pole_mass))?;
         config::positive(C, "pole_length", f64::from(self.pole_length))?;
@@ -171,5 +194,55 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "pole_length");
+    }
+
+    /// A value the simulation multiplies by must be finite (ADR 0060). These
+    /// have no other bound, and a non-finite one makes every step non-finite.
+    #[test]
+    fn rejects_non_finite_unbounded_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cases = vec![(
+                "gear",
+                InvertedDoublePendulumConfig {
+                    gear: Gear::new([bad]),
+                    ..Default::default()
+                },
+            )];
+            cases.push((
+                "gravity",
+                InvertedDoublePendulumConfig {
+                    gravity: bad,
+                    ..Default::default()
+                },
+            ));
+            cases.push((
+                "y_tip_target",
+                InvertedDoublePendulumConfig {
+                    y_tip_target: bad,
+                    ..Default::default()
+                },
+            ));
+            for (field, config) in cases {
+                let err = config.validate().unwrap_err();
+                assert_eq!(err.field, field, "{bad}");
+                assert!(
+                    matches!(err.kind, config::ConstraintKind::NotFinite { .. }),
+                    "{field} = {bad}: {:?}",
+                    err.kind
+                );
+            }
+        }
+    }
+
+    /// Finite and unbounded: a negative or a very large value still validates.
+    #[test]
+    fn accepts_any_finite_gear() {
+        for ratio in [-1e30, -1.0, 0.0, 1e30] {
+            let config = InvertedDoublePendulumConfig {
+                gear: Gear::new([ratio; 1]),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "gear = {ratio}");
+        }
     }
 }

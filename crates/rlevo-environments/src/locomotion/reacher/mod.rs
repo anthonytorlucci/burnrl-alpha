@@ -29,7 +29,8 @@
 //! * Reward: `reward_distance + reward_control` with
 //!   `$\text{reward\_distance} = -\|\text{finger} - \text{target}\|$` and
 //!   `$\text{reward\_control} = -0.1 \cdot \|\text{action}\|^2$`; both components `$\leq 0$`.
-//! * Termination: never (`TerminationMode::Never`).
+//! * Termination: never on health (`TerminationMode::Never`). Only a step
+//!   that diverges terminates: a non-finite observation or reward (ADR 0106).
 //! * Truncation: `max_steps = 50`.
 //!
 //! ## Fingertip convention
