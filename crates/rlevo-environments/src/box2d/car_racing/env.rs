@@ -137,9 +137,10 @@ impl CarRacing {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
-    /// non-positive `track_width`, `lap_complete_percent` outside `(0, 1]`, or
-    /// a non-negative `frame_penalty`).
+    /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g. fewer
+    /// than three `track_n_checkpoints`, a non-positive `track_width`,
+    /// `lap_complete_percent` outside `(0, 1]`, or a non-negative
+    /// `frame_penalty`).
     pub fn with_config(config: CarRacingConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);

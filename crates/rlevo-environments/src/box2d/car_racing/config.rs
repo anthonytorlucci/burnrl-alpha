@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 /// Configuration for [`super::CarRacing`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarRacingConfig {
-    /// Number of Bezier control points for track generation.
+    /// Number of control points the track's spline passes through. At least
+    /// three, the fewest that enclose an area.
     pub track_n_checkpoints: usize,
     /// Track turn rate (curvature control).
     pub track_turn_rate: f32,
-    /// Half-width of the road surface (world units).
+    /// Full width of the road surface, in thirtieths of a world unit: the
+    /// default of 40 is a road 1.33 world units wide.
     pub track_width: f32,
     /// Fraction of track tiles that must be visited to complete a lap.
     pub lap_complete_percent: f32,
@@ -65,7 +67,12 @@ impl Default for CarRacingConfig {
 impl Validate for CarRacingConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         const C: &str = "CarRacingConfig";
-        config::nonzero(C, "track_n_checkpoints", self.track_n_checkpoints)?;
+        config::at_least(
+            C,
+            "track_n_checkpoints",
+            self.track_n_checkpoints,
+            super::track::MIN_CHECKPOINTS,
+        )?;
         config::positive(C, "track_width", f64::from(self.track_width))?;
         config::positive(
             C,
@@ -148,5 +155,37 @@ mod tests {
             };
             assert!(config.validate().is_ok(), "gravity = {gravity}");
         }
+    }
+
+    /// Three control points are the fewest that enclose an area. One gives a
+    /// point and two a line; both used to validate.
+    #[test]
+    fn test_car_racing_config_needs_three_checkpoints() {
+        for checkpoints in [0, 1, 2] {
+            let err = CarRacingConfig {
+                track_n_checkpoints: checkpoints,
+                ..CarRacingConfig::default()
+            }
+            .validate()
+            .expect_err("fewer than three checkpoints is refused");
+            assert_eq!(err.field, "track_n_checkpoints", "{checkpoints}: {err:?}");
+            assert_eq!(
+                err.kind,
+                config::ConstraintKind::TooSmall {
+                    min: 3,
+                    got: checkpoints as u64
+                },
+                "{checkpoints} checkpoints"
+            );
+        }
+        assert!(
+            CarRacingConfig {
+                track_n_checkpoints: 3,
+                ..CarRacingConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "three checkpoints validate"
+        );
     }
 }

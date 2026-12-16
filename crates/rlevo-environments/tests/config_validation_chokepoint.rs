@@ -958,7 +958,7 @@ mod box2d {
             CarRacing::with_config(cfg),
             "CarRacingConfig",
             "track_n_checkpoints",
-            &ConstraintKind::Zero,
+            &ConstraintKind::TooSmall { min: 3, got: 0 },
         );
     }
 
