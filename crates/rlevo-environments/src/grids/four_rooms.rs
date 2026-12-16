@@ -78,6 +78,7 @@
 //!
 //! [`FourRoomsEnv`]: https://minigrid.farama.org/environments/minigrid/FourRoomsEnv/
 
+use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     Visibility,
     action::GridAction,
@@ -277,31 +278,15 @@ impl FromStr for FourRoomsConfig {
     /// config that construction would refuse.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut cfg = Self::default();
-        for (idx, raw) in s.trim().split(',').map(str::trim).enumerate() {
-            if raw.is_empty() {
-                continue;
+        parse_fields(s, &["size", "max_steps", "seed"], |key, value| {
+            match key {
+                "size" => cfg.size = parse_value(key, value)?,
+                "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                "seed" => cfg.seed = parse_value(key, value)?,
+                other => return Err(format!("unknown key `{other}`")),
             }
-            if let Some((key, value)) = raw.split_once('=') {
-                match key.trim() {
-                    "size" => cfg.size = value.trim().parse().map_err(|e| format!("size: {e}"))?,
-                    "max_steps" => {
-                        cfg.max_steps = value
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("max_steps: {e}"))?;
-                    }
-                    "seed" => cfg.seed = value.trim().parse().map_err(|e| format!("seed: {e}"))?,
-                    other => return Err(format!("unknown key `{other}`")),
-                }
-            } else {
-                match idx {
-                    0 => cfg.size = raw.parse().map_err(|e| format!("size: {e}"))?,
-                    1 => cfg.max_steps = raw.parse().map_err(|e| format!("max_steps: {e}"))?,
-                    2 => cfg.seed = raw.parse().map_err(|e| format!("seed: {e}"))?,
-                    _ => return Err(format!("unexpected positional value `{raw}`")),
-                }
-            }
-        }
+            Ok(())
+        })?;
         cfg.validate()
             .map_err(|e| format!("{e} (got size={})", cfg.size))?;
         Ok(cfg)

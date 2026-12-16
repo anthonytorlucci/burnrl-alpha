@@ -48,6 +48,7 @@
 //!
 //! [`DistShiftEnv`]: https://minigrid.farama.org/environments/minigrid/DistShiftEnv/
 
+use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     Visibility,
     action::GridAction,
@@ -189,33 +190,26 @@ impl Validate for DistShiftConfig {
 impl FromStr for DistShiftConfig {
     type Err = String;
 
+    /// Parses `"variant=one,max_steps=100,seed=0"` (keys in any order) or the
+    /// positional form `"one,100,0"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending key/value, or the [`Validate`] rejection — the same
+    /// guard [`DistShiftEnv::with_config`] applies, so this parser cannot admit a
+    /// config that construction would refuse.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut cfg = Self::default();
-        for (idx, raw) in s.trim().split(',').map(str::trim).enumerate() {
-            if raw.is_empty() {
-                continue;
+        parse_fields(s, &["variant", "max_steps", "seed"], |key, value| {
+            match key {
+                "variant" => cfg.variant = parse_value(key, value)?,
+                "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                "seed" => cfg.seed = parse_value(key, value)?,
+                other => return Err(format!("unknown key `{other}`")),
             }
-            if let Some((key, value)) = raw.split_once('=') {
-                match key.trim() {
-                    "variant" => cfg.variant = value.trim().parse()?,
-                    "max_steps" => {
-                        cfg.max_steps = value
-                            .trim()
-                            .parse()
-                            .map_err(|e| format!("max_steps: {e}"))?;
-                    }
-                    "seed" => cfg.seed = value.trim().parse().map_err(|e| format!("seed: {e}"))?,
-                    other => return Err(format!("unknown key `{other}`")),
-                }
-            } else {
-                match idx {
-                    0 => cfg.variant = raw.parse()?,
-                    1 => cfg.max_steps = raw.parse().map_err(|e| format!("max_steps: {e}"))?,
-                    2 => cfg.seed = raw.parse().map_err(|e| format!("seed: {e}"))?,
-                    _ => return Err(format!("unexpected positional value `{raw}`")),
-                }
-            }
-        }
+            Ok(())
+        })?;
+        cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
     }
 }
