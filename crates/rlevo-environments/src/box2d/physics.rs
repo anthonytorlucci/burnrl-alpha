@@ -222,16 +222,24 @@ impl RapierWorld {
     // ─── Ray casting ─────────────────────────────────────────────────────────
 
     /// Cast a ray from `origin` in `dir`, returning the distance to the
-    /// first hit collider, or `None` if no hit within `max_toi`.
+    /// first collider `filter` lets it hit, or `None` if there is none within
+    /// `max_toi`.
+    ///
+    /// The ray is solid: one that starts inside a collider it may hit reports
+    /// that collider at distance zero. A sensor mounted on a body therefore
+    /// passes a filter that leaves that body out, or it reads nothing else.
     #[must_use]
-    pub fn cast_ray(&self, origin: Vector, dir: Vector, max_toi: f32) -> Option<f32> {
+    pub fn cast_ray(
+        &self,
+        origin: Vector,
+        dir: Vector,
+        max_toi: f32,
+        filter: QueryFilter<'_>,
+    ) -> Option<f32> {
         let dispatcher = DefaultQueryDispatcher;
-        let qp = self.broad_phase.as_query_pipeline(
-            &dispatcher,
-            &self.bodies,
-            &self.colliders,
-            QueryFilter::default(),
-        );
+        let qp =
+            self.broad_phase
+                .as_query_pipeline(&dispatcher, &self.bodies, &self.colliders, filter);
         let ray = Ray::new(origin, dir);
         qp.cast_ray(&ray, max_toi, true).map(|(_, toi)| toi)
     }
@@ -441,6 +449,55 @@ mod tests {
                 "a finite gravity of {gravity} builds a world"
             );
         }
+    }
+
+    /// A ray is solid, so one that starts inside a body reads that body at
+    /// zero unless the filter leaves it out. This is what a sensor mounted
+    /// on a body has to do to read anything else.
+    #[test]
+    fn test_cast_ray_reads_what_its_filter_lets_it_hit() {
+        let mut world = make_world();
+        let ground = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(
+            ColliderBuilder::cuboid(10.0, 0.5).translation(Vector::new(0.0, -0.5)),
+            ground,
+        );
+        let sensor = world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 3.0)));
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), sensor);
+        world.step();
+        let origin = world.bodies().get(sensor).unwrap().translation();
+        let down = Vector::new(0.0, -1.0);
+
+        let any = world.cast_ray(origin, down, 100.0, QueryFilter::default());
+        assert_eq!(
+            any,
+            Some(0.0),
+            "the ray starts inside the sensor's own body"
+        );
+
+        let terrain = world
+            .cast_ray(origin, down, 100.0, QueryFilter::only_fixed())
+            .expect("the ground is below the sensor");
+        assert!(
+            (terrain - origin.y).abs() < 1e-4,
+            "the ground's surface is at y = 0, {} below the sensor; read {terrain}",
+            origin.y
+        );
+        assert_eq!(
+            world.cast_ray(origin, down, 1.0, QueryFilter::only_fixed()),
+            None,
+            "the ground is out of a range of 1"
+        );
+        assert_eq!(
+            world.cast_ray(
+                origin,
+                Vector::new(0.0, 1.0),
+                100.0,
+                QueryFilter::only_fixed()
+            ),
+            None,
+            "nothing fixed is above the sensor"
+        );
     }
 
     /// A fixed body is not read: the solver never moves it, so a value there

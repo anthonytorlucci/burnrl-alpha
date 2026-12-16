@@ -125,22 +125,27 @@ validates.
 ### 5. A world that diverges as it is built is refused
 
 `BipedalWalker` builds its world with one warm-start step, in its constructor
-and again in every `reset`. A finite gravity can diverge that step: `reset`
-then returned a non-finite observation as `Running` in a release build and
-failed a `debug_assert!` in a debug build. `reset` has no status to report a
-divergence with, so the rule for a step does not reach it.
+and again in every `reset`. That step could diverge: under a finite gravity of
+`1e28`, or of `1e35` and beyond, `reset` returned a non-finite observation as
+`Running` in a release build and failed a `debug_assert!` in a debug build.
+`reset` has no status to report a divergence with, so the rule for a step does
+not reach it.
 
-The world build now checks `motion_is_finite` after the warm-start step and
-returns a `ConfigError` naming `gravity`. The constructor returns it as it
-is, and `reset` as `EnvironmentError::Config`, the variant it already returns
-when a terrain generator breaks its contract. As on that path, the episode
-guard stays latched: a finished episode is not re-opened over a world that
-never came up.
+The cause was the walker and not the gravity. It was built with its legs 1.2
+units inside the ground and its two legs colliding with each other, and a
+large gravity threw it out. The walker is now built clear of the ground, and
+its parts collide with the terrain alone. Every finite gravity then builds a
+world whose reset reads finite, and no config is known that diverges the
+warm-start step.
 
-It is a check on the built world and not a bound in `validate`, because there
-is no bound to write. Measured at the default config, a gravity of `1e28`
-diverges the warm-start step, `1e30` does not, and `1e35` does again.
-Whenever the built world was finite, so was the observation read from it.
+The check stays, as the step's guard against a cause not yet found: the world
+build reads `motion_is_finite` after the warm-start step and returns a
+`ConfigError` naming `gravity`. The constructor returns it as it is, and
+`reset` as `EnvironmentError::Config`, the variant it already returns when a
+terrain generator breaks its contract. As on that path, the episode guard
+stays latched: a finished episode is not re-opened over a world that never
+came up. With no config to reach it, its test corrupts a body and takes the
+step again.
 
 `LunarLander` and `CarRacing` take no step as they build, and need no such
 check.
@@ -158,10 +163,10 @@ check.
   non-finite on the same step as the world, so the tests there pin the rule,
   and `LunarLander`'s reward clause on its own, and not each clause apart. The
   world clause is pinned by `CarRacing`, where it is the only one.
-- `BipedalWalker::with_config` and `with_terrain` can refuse a config that
-  validates, and `reset` can fail on one. The error names `gravity`, the one
-  value found to diverge the warm-start step, and would name it for any other
-  cause of the same thing.
+- `BipedalWalker::with_config`, `with_terrain` and `reset` can return an
+  error for a world that diverges as it is built. No config is known to do
+  it. The error names `gravity`, the value that did before the walker was
+  built clear of the ground, and would name it for any other cause.
 - The cost is a pass over the world's bodies after every step. A fixed body
   is skipped after one test, which matters for `BipedalWalker`: its terrain is
   one fixed body per segment.

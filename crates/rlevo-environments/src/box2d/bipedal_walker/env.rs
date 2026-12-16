@@ -49,6 +49,20 @@ const LOWER_H: f32 = 34.0 / 2.0;
 const SCALE: f32 = 30.0;
 /// Ground y-level (world units).
 const GROUND_Y: f32 = -1.0;
+/// Half the thickness of a terrain segment's collider, in world units. A
+/// segment is centred on the terrain line, so the surface the walker stands
+/// on is this far above it.
+const TERRAIN_HALF_THICKNESS: f32 = 0.05;
+/// The gap between the walker's feet and the spawn pad as the world is built,
+/// in world units: enough that no part of it starts inside the ground.
+const SPAWN_CLEARANCE: f32 = 0.05;
+/// The collision groups of every part of the walker: it is in a group of its
+/// own and collides with the first group only. Terrain keeps the default
+/// groups, which are every group, so the walker meets the terrain and no part
+/// of the walker meets another. Its two legs are built on top of one another
+/// and would otherwise push each other apart and hold both contact flags set.
+const WALKER_GROUPS: InteractionGroups =
+    InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And);
 
 /// `BipedalWalker` reinforcement learning environment.
 ///
@@ -109,8 +123,7 @@ impl BipedalWalker {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
     /// non-positive `motors_torque`, `dt`, or `max_steps == 0`), or if the
-    /// world diverges in its warm-start step (ADR 0107), which a finite
-    /// `gravity` can do when it is large enough.
+    /// world diverges in its warm-start step (ADR 0107).
     pub fn with_config(config: BipedalWalkerConfig) -> Result<Self, ConfigError> {
         let terrain: Box<dyn TerrainGenerator> = match config.terrain {
             BipedalTerrain::Flat => Box::new(FlatTerrain),
@@ -182,8 +195,7 @@ impl BipedalWalker {
     /// invariant before any collider is built.
     ///
     /// Returns a [`ConfigError`] naming `gravity` if the warm-start step
-    /// leaves a body non-finite (ADR 0107). A config can validate, every
-    /// value finite, and still be more than the solver survives.
+    /// leaves a body non-finite (ADR 0107).
     fn rebuild_world(&mut self) -> Result<(), ConfigError> {
         self.world = RapierWorld::new(Vector::new(0.0, self.config.gravity), self.config.dt);
         let pts: Vec<[f32; 2]> = self.terrain.generate(&mut self.rng);
@@ -205,13 +217,25 @@ impl BipedalWalker {
         }
         self.build_ground(&pts);
         self.build_walker();
-        // Warm-start: one step so joints settle
+        self.warm_start()
+    }
+
+    /// Takes the one step that lets the joints settle, and refuses a world
+    /// that step has diverged.
+    ///
+    /// A diverged world cannot open an episode: `reset` has no status to say
+    /// so with, and stepping it on panics in the broad phase (ADR 0107). No
+    /// config is known to reach this. The one that did, a large gravity, did
+    /// it by throwing the walker out of the ground it was then built inside.
+    /// `gravity` is still the field the error names, as the likeliest cause
+    /// of another.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] naming `gravity` if a body is non-finite
+    /// after the step.
+    fn warm_start(&mut self) -> Result<(), ConfigError> {
         self.world.step();
-        // That step can diverge, and a world that has cannot open an episode:
-        // `reset` has no status to say so with, and stepping it on panics in
-        // the broad phase (ADR 0107). `gravity` is the field named because it
-        // is the one value found to do it. There is no threshold to validate
-        // against: `1e28` diverges this step and `1e30` does not.
         if !self.world.motion_is_finite() {
             return Err(ConfigError {
                 config: "BipedalWalker",
@@ -248,7 +272,7 @@ impl BipedalWalker {
             let angle = dy.atan2(dx);
             let seg_rb = self.world.add_body(RigidBodyBuilder::fixed());
             self.world.add_collider(
-                ColliderBuilder::cuboid(len, 0.05)
+                ColliderBuilder::cuboid(len, TERRAIN_HALF_THICKNESS)
                     .rotation(angle)
                     .translation(Vector::new(mx, my + GROUND_Y))
                     .friction(self.config.hull_friction),
@@ -259,7 +283,14 @@ impl BipedalWalker {
 
     fn build_walker(&mut self) {
         let spawn_x = 0.0;
-        let spawn_y = GROUND_Y + HULL_H / SCALE + LEG_H * 2.0 / SCALE + 0.05;
+        // The hull's centre, with both segments of a leg hanging straight
+        // below it and the feet just clear of the spawn pad's surface.
+        let spawn_y = GROUND_Y
+            + TERRAIN_HALF_THICKNESS
+            + SPAWN_CLEARANCE
+            + LOWER_H * 2.0 / SCALE
+            + LEG_H * 2.0 / SCALE
+            + HULL_H / SCALE;
 
         // Hull
         let hull_rb = self.world.add_body(
@@ -271,7 +302,8 @@ impl BipedalWalker {
         self.world.add_collider(
             ColliderBuilder::cuboid(HULL_W / SCALE, HULL_H / SCALE)
                 .density(5.0)
-                .friction(self.config.hull_friction),
+                .friction(self.config.hull_friction)
+                .collision_groups(WALKER_GROUPS),
             hull_rb,
         );
         self.state.hull_handle = hull_rb;
@@ -347,7 +379,8 @@ impl BipedalWalker {
         self.world.add_collider(
             ColliderBuilder::cuboid(hw, hh)
                 .density(1.0)
-                .friction(self.config.leg_friction),
+                .friction(self.config.leg_friction)
+                .collision_groups(WALKER_GROUPS),
             rb,
         );
         rb
@@ -446,10 +479,15 @@ impl BipedalWalker {
             let origin = hull.translation();
             for (i, reading) in readings.iter_mut().enumerate() {
                 let dir = lidar_direction(i);
+                // The rays start inside the hull, and they are solid, so
+                // they are cast at the terrain alone: its bodies are the
+                // fixed ones. Any filter that let the walker in would read
+                // the hull at distance zero on every ray.
                 if let Some(toi) = self.world.cast_ray(
                     Vector::new(origin.x, origin.y),
                     dir,
                     self.config.lidar_range,
+                    QueryFilter::only_fixed(),
                 ) {
                     *reading = (toi / self.config.lidar_range).clamp(0.0, 1.0);
                 }
@@ -1515,43 +1553,49 @@ mod diverged_step_tests {
         }
     }
 
-    /// A world that diverges in its warm-start step is refused where it is
-    /// built. The gravity validates, being finite, and is more than the
-    /// solver survives; before this the environment was built and its
-    /// `reset` returned a non-finite observation as `Running`.
+    /// A world that diverges in its warm-start step is refused. No config
+    /// is known to diverge it, so a body is corrupted before the step is
+    /// taken again.
     #[test]
-    fn test_bipedal_walker_refuses_a_world_that_diverges_as_it_is_built() {
-        for gravity in [-1e38, -1e30, -1e28, 1e28, 1e38] {
+    fn test_bipedal_walker_warm_start_refuses_a_diverged_world() {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).unwrap();
+        assert!(
+            env.warm_start().is_ok(),
+            "a second warm-start step on a sound world is accepted"
+        );
+        let hull = env.state.hull_handle;
+        env.world
+            .bodies_mut()
+            .get_mut(hull)
+            .unwrap()
+            .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), true);
+        let err = env
+            .warm_start()
+            .expect_err("a non-finite body after the step is refused");
+        assert_eq!(err.field, "gravity", "the refusal names a field: {err:?}");
+        assert!(
+            matches!(err.kind, ConstraintKind::Custom(_)),
+            "it is no range or sign rule that was broken: {:?}",
+            err.kind
+        );
+    }
+
+    /// Every finite gravity builds a walker whose reset reads finite. Before
+    /// the walker was built clear of the ground, gravities of `1e28` and of
+    /// `1e35` and beyond threw it out of the ground it started inside, and
+    /// its reset read `NaN`.
+    #[test]
+    fn test_bipedal_walker_builds_and_resets_finite_under_any_finite_gravity() {
+        for gravity in [
+            -1e38, -1e35, -1e30, -1e28, -1e20, -1e6, -9.8, 0.0, 9.8, 1e28, 1e38,
+        ] {
             let config = BipedalWalkerConfig {
                 gravity,
                 ..BipedalWalkerConfig::default()
             };
-            assert!(
-                config.validate().is_ok(),
-                "gravity = {gravity} is finite and validates"
-            );
-            let err = BipedalWalker::with_config(config)
-                .err()
-                .unwrap_or_else(|| panic!("gravity = {gravity} must not build an environment"));
-            assert_eq!(err.field, "gravity", "gravity = {gravity}: {err:?}");
-            assert!(
-                matches!(err.kind, ConstraintKind::Custom(_)),
-                "gravity = {gravity}: {:?}",
-                err.kind
-            );
-        }
-    }
-
-    /// A large gravity the solver does survive still builds, and its reset
-    /// reads finite: the refusal is for a diverged world, not a large number.
-    #[test]
-    fn test_bipedal_walker_builds_under_a_large_gravity_it_survives() {
-        for gravity in [-1e20, -1e6, 0.0, 9.8] {
-            let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
-                gravity,
-                ..BipedalWalkerConfig::default()
-            })
-            .unwrap_or_else(|err| panic!("gravity = {gravity} must build: {err:?}"));
+            assert!(config.validate().is_ok(), "gravity = {gravity} validates");
+            let mut env = BipedalWalker::with_config(config)
+                .unwrap_or_else(|err| panic!("gravity = {gravity} must build: {err:?}"));
             let reset = env.reset().unwrap();
             assert!(
                 reset.observation.is_finite(),
@@ -1560,35 +1604,251 @@ mod diverged_step_tests {
             );
         }
     }
+}
 
-    /// `reset` rebuilds the world, so it meets the same refusal, as
-    /// `EnvironmentError::Config`. A finished episode stays finished: the
-    /// guard is not re-opened over a world that never came up.
+#[cfg(test)]
+mod spawn_and_lidar_tests {
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use super::{
+        BipedalWalker, GROUND_Y, SCALE, TERRAIN_HALF_THICKNESS, WALKER_GROUPS, lidar_direction,
+    };
+    use crate::box2d::bipedal_walker::{BipedalTerrain, BipedalWalkerAction, BipedalWalkerConfig};
+
+    /// The height of the surface the walker stands on at its spawn point.
+    const SURFACE_Y: f32 = GROUND_Y + TERRAIN_HALF_THICKNESS;
+    const IDLE: BipedalWalkerAction = BipedalWalkerAction([0.0; 4]);
+    const TERRAINS: [BipedalTerrain; 3] = [
+        BipedalTerrain::Flat,
+        BipedalTerrain::Rough,
+        BipedalTerrain::Hardcore,
+    ];
+
+    fn walker(terrain: BipedalTerrain) -> BipedalWalker {
+        BipedalWalker::with_config(BipedalWalkerConfig {
+            terrain,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// The lowest point of each of the walker's five colliders.
+    fn lowest_points(env: &BipedalWalker) -> [f32; 5] {
+        let s = &env.state;
+        [
+            s.hull_handle,
+            s.leg1_upper_handle,
+            s.leg1_lower_handle,
+            s.leg2_upper_handle,
+            s.leg2_lower_handle,
+        ]
+        .map(|body| {
+            let collider = env.world.bodies().get(body).unwrap().colliders()[0];
+            env.world
+                .colliders()
+                .get(collider)
+                .unwrap()
+                .compute_aabb()
+                .mins
+                .y
+        })
+    }
+
+    /// Every part of the walker is in the walker's collision groups, the hull
+    /// with the legs: a hull left out would meet a lower leg as a knee bends,
+    /// and a hull that touches anything ends the episode as a fall.
     #[test]
-    fn test_bipedal_walker_reset_refuses_a_world_that_diverges_as_it_is_rebuilt() {
-        let mut env = diverging();
-        env.reset().unwrap();
-        let ended = env.step(FULL).unwrap();
-        assert_eq!(
-            ended.status,
-            EpisodeStatus::Terminated,
-            "the motors end the episode on its first step"
-        );
-
-        env.config.gravity = -1e30;
-        match env.reset() {
-            Err(EnvironmentError::Config(err)) => {
-                assert_eq!(err.field, "gravity", "the refusal names the field: {err:?}");
-            }
-            other => panic!("expected a config error from reset, got {other:?}"),
+    fn test_bipedal_walker_parts_collide_with_the_terrain_alone() {
+        let env = walker(BipedalTerrain::Flat);
+        let s = &env.state;
+        for (part, body) in [
+            ("hull", s.hull_handle),
+            ("leg 1 upper", s.leg1_upper_handle),
+            ("leg 1 lower", s.leg1_lower_handle),
+            ("leg 2 upper", s.leg2_upper_handle),
+            ("leg 2 lower", s.leg2_lower_handle),
+        ] {
+            let collider = env.world.bodies().get(body).unwrap().colliders()[0];
+            let groups = env
+                .world
+                .colliders()
+                .get(collider)
+                .unwrap()
+                .collision_groups();
+            assert_eq!(
+                groups, WALKER_GROUPS,
+                "the {part} is in the walker's groups"
+            );
+            assert!(
+                !groups.test(WALKER_GROUPS),
+                "the {part} does not collide with another part of the walker"
+            );
         }
-        assert_refused_as_terminated(env.step(FULL));
-
-        env.config.gravity = BipedalWalkerConfig::default().gravity;
-        let reset = env.reset().unwrap();
+        let ground = env.world.colliders().get(env.ground_handle).unwrap();
         assert!(
-            reset.observation.is_finite(),
-            "a reset under a gravity the solver survives opens an episode again"
+            ground.collision_groups().test(WALKER_GROUPS),
+            "the ground collides with the walker"
         );
+    }
+
+    /// No part of the walker starts inside the ground, and its feet start
+    /// close above it. The lower legs used to reach 1.2 units below the
+    /// surface.
+    #[test]
+    fn test_bipedal_walker_spawns_with_its_feet_above_the_ground() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            let lowest = lowest_points(&env);
+            for (part, y) in lowest.iter().enumerate() {
+                assert!(
+                    *y > SURFACE_Y,
+                    "{terrain:?}: part {part} reaches {y}, the surface is at {SURFACE_Y}"
+                );
+            }
+            for foot in [lowest[2], lowest[4]] {
+                assert!(
+                    foot - SURFACE_Y < 0.1,
+                    "{terrain:?}: a foot starts {} above the surface, which is a drop",
+                    foot - SURFACE_Y
+                );
+            }
+        }
+    }
+
+    /// The contact flags say whether a foot is on the ground. A walker in
+    /// the air reads neither, and one that has landed reads both. While its
+    /// legs collided with each other, both flags were set from the first
+    /// step whatever the ground did.
+    #[test]
+    fn test_bipedal_walker_contact_flags_follow_the_ground() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            let reset = env.reset().unwrap();
+            assert_eq!(
+                (reset.observation.values[8], reset.observation.values[13]),
+                (0.0, 0.0),
+                "{terrain:?}: no foot touches at reset"
+            );
+            let first = env.step(IDLE).unwrap();
+            assert_eq!(
+                (first.observation.values[8], first.observation.values[13]),
+                (0.0, 0.0),
+                "{terrain:?}: one step on, the walker is still in the air"
+            );
+            let mut landed = first;
+            for _ in 0..20 {
+                landed = env.step(IDLE).unwrap();
+            }
+            assert_eq!(
+                (landed.observation.values[8], landed.observation.values[13]),
+                (1.0, 1.0),
+                "{terrain:?}: both feet are on the ground once it has landed"
+            );
+        }
+    }
+
+    /// An idle walker lands and stands: its feet rest on the surface, its
+    /// hull stays level and clear of the ground, and the episode runs on.
+    /// Its legs used to hang through the ground slab.
+    #[test]
+    fn test_bipedal_walker_stands_on_the_ground_after_it_lands() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            let mut snap = env.step(IDLE).unwrap();
+            for _ in 0..59 {
+                snap = env.step(IDLE).unwrap();
+            }
+            assert_eq!(
+                snap.status,
+                EpisodeStatus::Running,
+                "{terrain:?}: standing does not end the episode"
+            );
+            assert!(
+                snap.observation.values[0].abs() < 0.05,
+                "{terrain:?}: the hull is level, angle {}",
+                snap.observation.values[0]
+            );
+            assert!(
+                !env.hull_touching_ground(),
+                "{terrain:?}: the hull touches nothing while the walker stands"
+            );
+            let lowest = lowest_points(&env);
+            for foot in [lowest[2], lowest[4]] {
+                assert!(
+                    (foot - SURFACE_Y).abs() < 0.02,
+                    "{terrain:?}: a foot rests at {foot}, the surface is at {SURFACE_Y}"
+                );
+            }
+        }
+    }
+
+    /// The lidar reads the terrain and not the walker. Its rays start inside
+    /// the hull, and every one of them used to read the hull at zero.
+    ///
+    /// On flat ground at reset the hull is level, so the rays that point
+    /// below the horizon meet the ground at the distance geometry gives, and
+    /// the rays that point above it meet nothing. The terrain is a strip that
+    /// ends at x = 190 / `SCALE`; a ray shallow enough to pass its end lands
+    /// on the slab under it, which is lower by the strip's half thickness.
+    #[test]
+    fn test_bipedal_walker_lidar_reads_the_terrain_and_not_the_walker() {
+        let mut env = walker(BipedalTerrain::Flat);
+        let reset = env.reset().unwrap();
+        let lidar = &reset.observation.values[14..24];
+        let hull = env.world.bodies().get(env.state.hull_handle).unwrap();
+        let height = hull.translation().y - SURFACE_Y;
+        assert!(height > 2.0, "the hull is a leg's length up, got {height}");
+
+        for (ray, reading) in lidar.iter().enumerate() {
+            let direction = lidar_direction(ray);
+            let down = -direction.y;
+            if down > 0.0 {
+                let on_strip = height / down;
+                let lands_on_strip = hull.translation().x + direction.x * on_strip < 190.0 / SCALE;
+                let distance = if lands_on_strip {
+                    on_strip
+                } else {
+                    (height + TERRAIN_HALF_THICKNESS) / down
+                };
+                let expected = distance / env.config.lidar_range;
+                assert!(
+                    (reading - expected).abs() < 1e-4,
+                    "ray {ray} points down and meets the surface at {expected}, read {reading}"
+                );
+                assert!(
+                    *reading > 0.0 && *reading < 1.0,
+                    "ray {ray} reads a hit within range, got {reading}"
+                );
+            } else {
+                assert!(
+                    (reading - 1.0).abs() < f32::EPSILON,
+                    "ray {ray} points up and meets nothing, read {reading}"
+                );
+            }
+        }
+        assert!(
+            lidar.iter().filter(|r| **r < 1.0).count() == 5,
+            "five rays point below the horizon: {lidar:?}"
+        );
+    }
+
+    /// The readings stay the terrain's while the walker moves: a ray that
+    /// read the hull or a leg would read zero.
+    #[test]
+    fn test_bipedal_walker_lidar_never_reads_zero_while_it_stands() {
+        for terrain in TERRAINS {
+            let mut env = walker(terrain);
+            env.reset().unwrap();
+            for step in 0..60 {
+                let snap = env.step(IDLE).unwrap();
+                let lidar = &snap.observation.values[14..24];
+                assert!(
+                    lidar.iter().all(|r| *r > 0.0),
+                    "{terrain:?}, step {step}: a ray read the walker: {lidar:?}"
+                );
+            }
+        }
     }
 }
