@@ -257,65 +257,61 @@ impl CarRacing {
             .wheel_handles
             .iter()
             .zip(WHEEL_MOUNTS)
-            .filter_map(|(handle, [mx, my])| {
-                let wheel = self.world.bodies().get(*handle)?;
+            .map(|(handle, [mx, my])| {
+                let wheel = self.world.body(*handle);
                 let m = wheel.mass();
                 let own = wheel.mass_properties().local_mprops.principal_inertia();
-                Some((m, own + m * (mx * mx + my * my)))
+                (m, own + m * (mx * mx + my * my))
             })
             .collect();
-        if let Some(car) = self.world.bodies_mut().get_mut(self.state.car_handle) {
-            let mass = car.mass() + wheels.iter().map(|(m, _)| m).sum::<f32>();
-            let inertia = car.mass_properties().local_mprops.principal_inertia()
-                + wheels.iter().map(|(_, i)| i).sum::<f32>();
-            let angle = car.rotation().angle();
-            let forward = Vector::new(-angle.sin(), angle.cos());
-            let right = Vector::new(angle.cos(), angle.sin());
-            // The fraction of a velocity a decay at gain `gain` removes over
-            // the step, as a negative factor.
-            let removed = |gain: f32| {
-                if mass > 0.0 {
-                    (-(gain / mass) * dt).exp() - 1.0
-                } else {
-                    0.0
-                }
-            };
+        let car = self.world.body_mut(self.state.car_handle);
+        let mass = car.mass() + wheels.iter().map(|(m, _)| m).sum::<f32>();
+        let inertia = car.mass_properties().local_mprops.principal_inertia()
+            + wheels.iter().map(|(_, i)| i).sum::<f32>();
+        let angle = car.rotation().angle();
+        let forward = Vector::new(-angle.sin(), angle.cos());
+        let right = Vector::new(angle.cos(), angle.sin());
+        // The fraction of a velocity a decay at gain `gain` removes over
+        // the step, as a negative factor.
+        let removed = |gain: f32| {
+            if mass > 0.0 {
+                (-(gain / mass) * dt).exp() - 1.0
+            } else {
+                0.0
+            }
+        };
 
-            // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
-            // the damping that balances it acts on the body alone, so the
-            // thrust is sized by the body's mass, not the assembly's.
-            car.add_force(
-                forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
-                true,
-            );
+        // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
+        // the damping that balances it acts on the body alone, so the
+        // thrust is sized by the body's mass, not the assembly's.
+        car.add_force(
+            forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
+            true,
+        );
 
-            // Brake → opposing velocity
-            let vel = car.linvel();
-            car.apply_impulse(
-                vel * (removed(action.brake() * 200.0 * density) * mass),
-                true,
-            );
+        // Brake → opposing velocity
+        let vel = car.linvel();
+        car.apply_impulse(
+            vel * (removed(action.brake() * 200.0 * density) * mass),
+            true,
+        );
 
-            // Steer → turn rate, set for the step: the angular impulse that
-            // takes the car from its turn rate to the one steering asks for.
-            let target = action.steer() * vel.dot(forward) / MIN_TURN_RADIUS;
-            car.apply_torque_impulse(inertia * (target - car.angvel()), true);
+        // Steer → turn rate, set for the step: the angular impulse that
+        // takes the car from its turn rate to the one steering asks for.
+        let target = action.steer() * vel.dot(forward) / MIN_TURN_RADIUS;
+        car.apply_torque_impulse(inertia * (target - car.angvel()), true);
 
-            // Lateral grip (prevent drifting), on the velocity the brake left
-            let lateral_vel = car.linvel().dot(right);
-            car.apply_impulse(
-                right * (lateral_vel * removed(300.0 * density) * mass),
-                true,
-            );
-        }
+        // Lateral grip (prevent drifting), on the velocity the brake left
+        let lateral_vel = car.linvel().dot(right);
+        car.apply_impulse(
+            right * (lateral_vel * removed(300.0 * density) * mass),
+            true,
+        );
     }
 
     fn update_tile_visits(&mut self) -> f32 {
-        let pos = self
-            .world
-            .bodies()
-            .get(self.state.car_handle)
-            .map_or([0.0; 2], |b| [b.translation().x, b.translation().y]);
+        let at = self.world.body(self.state.car_handle).translation();
+        let pos = [at.x, at.y];
 
         let Some(nearest) = self.track.nearest_tile(pos) else {
             return 0.0;
@@ -362,16 +358,9 @@ impl CarRacing {
     /// buffer out into the observation. It is recomputed on demand each
     /// `reset()` / `step()`, not cached on the state.
     fn render_frame(&self, state: &CarRacingState) -> CarRacingObservation {
-        let car_pos = self
-            .world
-            .bodies()
-            .get(state.car_handle)
-            .map_or([0.0; 2], |b| [b.translation().x, b.translation().y]);
-        let car_angle = self
-            .world
-            .bodies()
-            .get(state.car_handle)
-            .map_or(0.0, |b| b.rotation().angle());
+        let car = self.world.body(state.car_handle);
+        let car_pos = [car.translation().x, car.translation().y];
+        let car_angle = car.rotation().angle();
 
         // The rasterizer is a per-frame scratch buffer, so it lives as a local
         // here rather than as env state — this keeps the sensor `&self`.
@@ -510,6 +499,12 @@ impl Environment for CarRacing {
     ///   [`reset`](Environment::reset) first.
     /// - [`EnvironmentError::InvalidAction`] if `action` violates the asymmetric
     ///   bounds `$\text{steer} \in [-1, 1]$`, `$\text{gas} \in [0, 1]$`, `$\text{brake} \in [0, 1]$`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: CarRacingAction,
@@ -1458,6 +1453,92 @@ mod diverged_step_tests {
             snap.reward.0 != 0.0,
             "an ordinary step pays: {}",
             snap.reward.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_handle_tests {
+    //! A handle the environment holds that names nothing is a bug in the
+    //! function that built the world, and the step panics on it (ADR 0108).
+    //! It used to read as a zero, as no contact, or as nothing to do.
+    //!
+    //! The handle each test plants is a stale one, not `invalid()`: the
+    //! state's own `debug_assert!` sees `invalid()`, and only in a debug
+    //! build.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::CarRacing;
+    use crate::box2d::car_racing::CarRacingAction;
+
+    /// A car that was not in the world used to be drawn, and scored, at the
+    /// origin.
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_car_racing_step_panics_on_a_car_that_is_not_in_the_world() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        env.state.car_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(CarRacingAction::new(0.0, 0.0, 0.0));
+    }
+
+    /// A wheel that was not in the world used to be left out of the mass the
+    /// controls move.
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_car_racing_step_panics_on_a_wheel_that_is_not_in_the_world() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        env.state.wheel_handles[3] = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(CarRacingAction::new(0.0, 0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod which_body_tests {
+    //! The frame is drawn from the car's pose and from no wheel's.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::CarRacing;
+    use crate::box2d::car_racing::CarRacingAction;
+
+    /// Moving a wheel alone leaves the frame as it was, and moving the car
+    /// changes it. No step is taken in between, so the joints move nothing.
+    #[test]
+    fn test_car_racing_frame_follows_the_car_and_no_wheel() {
+        let mut env = CarRacing::default();
+        env.reset().expect("reset");
+        for _ in 0..20 {
+            env.step(CarRacingAction::new(0.5, 1.0, 0.0)).expect("step");
+        }
+        let before = env.observe();
+
+        for wheel in env.state.wheel_handles {
+            let body = env
+                .world
+                .bodies_mut()
+                .get_mut(wheel)
+                .expect("the wheel is in the world");
+            body.set_translation(body.translation() + Vector::new(7.0, -5.0), true);
+            body.set_rotation(Rotation::new(1.0), true);
+        }
+        assert!(
+            env.observe().pixels == before.pixels,
+            "moving the wheels alone leaves the frame as it was"
+        );
+
+        let car = env.state.car_handle;
+        let body = env
+            .world
+            .bodies_mut()
+            .get_mut(car)
+            .expect("the car is in the world");
+        body.set_translation(body.translation() + Vector::new(7.0, -5.0), true);
+        assert!(
+            env.observe().pixels != before.pixels,
+            "moving the car changes the frame"
         );
     }
 }

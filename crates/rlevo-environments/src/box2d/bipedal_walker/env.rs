@@ -439,11 +439,11 @@ impl BipedalWalker {
             (self.state.hip2_joint, h2, speed_hip),
             (self.state.knee2_joint, k2, speed_knee),
         ] {
-            if let Some(joint) = self.world.joints_mut().get_mut(handle, true) {
-                joint
-                    .data
-                    .set_motor_velocity(JointAxis::AngX, target * speed, MOTOR_GAIN);
-            }
+            self.world.joint_mut(handle).data.set_motor_velocity(
+                JointAxis::AngX,
+                target * speed,
+                MOTOR_GAIN,
+            );
         }
     }
 
@@ -455,16 +455,13 @@ impl BipedalWalker {
     /// physics geometry via [`cast_lidar`](Self::cast_lidar). It is not cached on
     /// the state; it is recomputed on demand each `reset()` / `step()`.
     fn compute_observation(&self, state: &BipedalWalkerState) -> BipedalWalkerObservation {
-        let bodies = self.world.bodies();
-        let joints_set = self.world.joints();
         let mut v = [0.0f32; 24];
 
-        if let Some(hull) = bodies.get(state.hull_handle) {
-            v[0] = hull.rotation().angle();
-            v[1] = hull.angvel();
-            v[2] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
-            v[3] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
-        }
+        let hull = self.world.body(state.hull_handle);
+        v[0] = hull.rotation().angle();
+        v[1] = hull.angvel();
+        v[2] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
+        v[3] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
 
         // Joint observations: relative angle and speed-normalized relative
         // angular velocity between each joint's parent (body1) and child (body2).
@@ -479,12 +476,10 @@ impl BipedalWalker {
             (state.knee2_joint, 11, self.config.speed_knee),
         ];
         for (jhandle, base, speed) in joints {
-            if let Some(j) = joints_set.get(jhandle)
-                && let (Some(p), Some(c)) = (bodies.get(j.body1), bodies.get(j.body2))
-            {
-                v[base] = c.rotation().angle() - p.rotation().angle();
-                v[base + 1] = (c.angvel() - p.angvel()) / speed;
-            }
+            let joint = self.world.joint(jhandle);
+            let (p, c) = (self.world.body(joint.body1), self.world.body(joint.body2));
+            v[base] = c.rotation().angle() - p.rotation().angle();
+            v[base + 1] = (c.angvel() - p.angvel()) / speed;
         }
         v[8] = f32::from(state.leg1_contact);
         v[13] = f32::from(state.leg2_contact);
@@ -498,48 +493,32 @@ impl BipedalWalker {
 
     fn cast_lidar(&self, state: &BipedalWalkerState) -> [f32; 10] {
         let mut readings = [1.0f32; 10];
-        if let Some(hull) = self.world.bodies().get(state.hull_handle) {
-            let origin = hull.translation();
-            for (i, reading) in readings.iter_mut().enumerate() {
-                let dir = lidar_direction(i);
-                // The rays start inside the hull, and they are solid, so
-                // they are cast at the terrain alone: its bodies are the
-                // fixed ones. Any filter that let the walker in would read
-                // the hull at distance zero on every ray.
-                if let Some(toi) = self.world.cast_ray(
-                    Vector::new(origin.x, origin.y),
-                    dir,
-                    self.config.lidar_range,
-                    QueryFilter::only_fixed(),
-                ) {
-                    *reading = (toi / self.config.lidar_range).clamp(0.0, 1.0);
-                }
+        let origin = self.world.body(state.hull_handle).translation();
+        for (i, reading) in readings.iter_mut().enumerate() {
+            let dir = lidar_direction(i);
+            // The rays start inside the hull, and they are solid, so they
+            // are cast at the terrain alone: its bodies are the fixed ones.
+            // Any filter that let the walker in would read the hull at
+            // distance zero on every ray.
+            if let Some(toi) = self.world.cast_ray(
+                Vector::new(origin.x, origin.y),
+                dir,
+                self.config.lidar_range,
+                QueryFilter::only_fixed(),
+            ) {
+                *reading = (toi / self.config.lidar_range).clamp(0.0, 1.0);
             }
         }
         readings
     }
 
     fn update_contact_flags(&mut self) {
-        let lower1 = self
-            .world
-            .bodies()
-            .get(self.state.leg1_lower_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        let lower2 = self
-            .world
-            .bodies()
-            .get(self.state.leg2_lower_handle)
-            .and_then(|b| b.colliders().iter().next().copied());
-        self.state.leg1_contact = lower1.is_some_and(|c| self.world.is_in_contact(c));
-        self.state.leg2_contact = lower2.is_some_and(|c| self.world.is_in_contact(c));
+        self.state.leg1_contact = self.world.body_is_in_contact(self.state.leg1_lower_handle);
+        self.state.leg2_contact = self.world.body_is_in_contact(self.state.leg2_lower_handle);
     }
 
     fn hull_touching_ground(&self) -> bool {
-        self.world
-            .bodies()
-            .get(self.state.hull_handle)
-            .and_then(|b| b.colliders().iter().next().copied())
-            .is_some_and(|c| self.world.is_in_contact(c))
+        self.world.body_is_in_contact(self.state.hull_handle)
     }
 
     /// Compute the per-step reward.
@@ -568,12 +547,9 @@ impl BipedalWalker {
         progress - ctrl_cost
     }
 
-    /// The hull's forward position, or zero if the hull is not in the world.
+    /// The hull's forward position.
     fn hull_x(&self) -> f32 {
-        self.world
-            .bodies()
-            .get(self.state.hull_handle)
-            .map_or(0.0, |hull| hull.translation().x)
+        self.world.body(self.state.hull_handle).translation().x
     }
 
     /// Borrow the internal physics state for in-crate invariant tests.
@@ -657,6 +633,12 @@ impl Environment for BipedalWalker {
     /// already ended; call [`reset`](Environment::reset) first. Returns
     /// [`EnvironmentError::InvalidAction`] if any component of `action` is
     /// outside `[-1, 1]` or is non-finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle the environment holds names nothing in its world.
+    /// Only a bug in the function that builds the world can cause that
+    /// (ADR 0108).
     fn step(
         &mut self,
         action: Self::ActionType,
@@ -790,19 +772,15 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .flat_map(|leg| cuboid_outlines(world, leg))
         .collect();
         let hull = cuboid_outlines(world, s.hull_handle);
-        let lidar: Vec<[Point2; 2]> = world
-            .bodies()
-            .get(s.hull_handle)
-            .map(|hull| {
-                let origin = Point2::new(hull.translation().x, hull.translation().y);
-                let range = self.config.lidar_range;
-                self.cast_lidar(s)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &reading)| lidar_ray(origin, i, reading, range))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let hull_at = world.body(s.hull_handle).translation();
+        let origin = Point2::new(hull_at.x, hull_at.y);
+        let range = self.config.lidar_range;
+        let lidar: Vec<[Point2; 2]> = self
+            .cast_lidar(s)
+            .iter()
+            .enumerate()
+            .map(|(i, &reading)| lidar_ray(origin, i, reading, range))
+            .collect();
         let foot = (0.0, -LOWER_H / SCALE);
         let contacts = [
             (s.leg1_contact, s.leg1_lower_handle),
@@ -811,10 +789,7 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .into_iter()
         .filter(|(touching, _)| *touching)
         .filter_map(|(_, leg)| body_point(world, leg, foot));
-        let hull_x = world
-            .bodies()
-            .get(s.hull_handle)
-            .map_or(0.0, |b| b.translation().x);
+        let hull_x = hull_at.x;
         let lowest = hull
             .iter()
             .chain(&legs)
@@ -2097,5 +2072,169 @@ mod motor_and_reward_tests {
             }
         }
         panic!("an idle walker falls within {STEP_CAP} steps");
+    }
+}
+
+#[cfg(test)]
+mod missing_handle_tests {
+    //! A handle the environment holds that names nothing is a bug in the
+    //! function that built the world, and the step panics on it (ADR 0108).
+    //! It used to read as a zero, as no contact, or as nothing to do.
+    //!
+    //! The handle each test plants is a stale one, not `invalid()`: the
+    //! state's own `debug_assert!` sees `invalid()`, and only in a debug
+    //! build.
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::Environment;
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::BipedalWalkerAction;
+
+    const IDLE: [f32; 4] = [0.0; 4];
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_step_panics_on_a_hull_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.hull_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_step_panics_on_a_leg_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.leg2_lower_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_bipedal_walker_step_panics_on_a_joint_that_is_not_in_the_world() {
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.knee2_joint = ImpulseJointHandle::from_raw_parts(9_999, 0);
+        let _ = env.step(BipedalWalkerAction(IDLE));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_bipedal_walker_scene_panics_on_a_hull_that_is_not_in_the_world() {
+        use rlevo_core::render::SceneSource;
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        env.state.hull_handle = RigidBodyHandle::from_raw_parts(9_999, 0);
+        let _ = env.scene();
+    }
+}
+
+#[cfg(test)]
+mod which_body_tests {
+    //! Each read of the world uses the body it is about. The tests read the
+    //! same quantity straight from the body, by its handle, and compare; each
+    //! also shows that another body would have given a different answer, so
+    //! that a read moved to the wrong handle fails here.
+    // Exact comparison is intentional throughout this test module: each
+    // expected value is the same arithmetic on the same `f32`s the
+    // environment used, so it is reproduced bit for bit, and a tolerance
+    // would let a read from a nearby body pass.
+    #![allow(clippy::float_cmp)]
+
+    use rapier2d::prelude::*;
+    use rlevo_core::environment::{Environment, EpisodeStatus};
+
+    use crate::box2d::physics::RapierWorld;
+
+    /// Whether the one collider of `body` touches anything, asked of the
+    /// world directly.
+    fn touching(world: &RapierWorld, body: RigidBodyHandle) -> bool {
+        let rb = world.bodies().get(body).expect("the body is in the world");
+        world.is_in_contact(rb.colliders()[0])
+    }
+
+    fn at(world: &RapierWorld, body: RigidBodyHandle) -> Vector {
+        world
+            .bodies()
+            .get(body)
+            .expect("the body is in the world")
+            .translation()
+    }
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::BipedalWalkerAction;
+
+    const STEP_CAP: usize = 400;
+
+    /// Each leg's contact flag is that leg's own lower segment touching the
+    /// ground, on steps where the two legs differ.
+    #[test]
+    fn test_bipedal_walker_contact_flags_are_each_legs_own() {
+        let mut differed = 0;
+        for action in [[0.0; 4], [1.0, -1.0, -1.0, 1.0], [1.0, 1.0, -1.0, -1.0]] {
+            let mut env = BipedalWalker::default();
+            env.reset().expect("reset");
+            for step in 1..=STEP_CAP {
+                let snap = env.step(BipedalWalkerAction(action)).expect("step");
+                let leg1 = touching(&env.world, env.state.leg1_lower_handle);
+                let leg2 = touching(&env.world, env.state.leg2_lower_handle);
+                assert_eq!(
+                    snap.observation.values[8],
+                    f32::from(leg1),
+                    "{action:?} step {step}: leg 1's flag is leg 1's contact"
+                );
+                assert_eq!(
+                    snap.observation.values[13],
+                    f32::from(leg2),
+                    "{action:?} step {step}: leg 2's flag is leg 2's contact"
+                );
+                differed += usize::from(leg1 != leg2);
+                if snap.status != EpisodeStatus::Running {
+                    break;
+                }
+            }
+        }
+        assert!(
+            differed > 0,
+            "one leg must touch without the other on some step, or this tests nothing"
+        );
+    }
+
+    /// The reward's progress is the hull's displacement, and not a leg's.
+    #[test]
+    fn test_bipedal_walker_reward_measures_the_hull() {
+        let drive = [1.0_f32, -1.0, -1.0, 1.0];
+        let control = 0.3 * drive.iter().map(|a| a * a).sum::<f32>();
+        let mut env = BipedalWalker::default();
+        env.reset().expect("reset");
+        let dt = env.config.dt;
+        let mut widest_gap = 0.0_f32;
+        let mut checked = 0;
+        for step in 1..=STEP_CAP {
+            let hull_before = at(&env.world, env.state.hull_handle).x;
+            let leg_before = at(&env.world, env.state.leg1_lower_handle).x;
+            let snap = env.step(BipedalWalkerAction(drive)).expect("step");
+            if snap.status != EpisodeStatus::Running {
+                break;
+            }
+            let hull_moved = (at(&env.world, env.state.hull_handle).x - hull_before) / dt;
+            let leg_moved = (at(&env.world, env.state.leg1_lower_handle).x - leg_before) / dt;
+            assert_eq!(
+                snap.reward.0,
+                hull_moved - control,
+                "step {step}: the hull's displacement over dt, less the control cost"
+            );
+            widest_gap = widest_gap.max((hull_moved - leg_moved).abs());
+            checked += 1;
+        }
+        assert!(
+            checked > 10,
+            "the driven walker runs for a while: {checked}"
+        );
+        assert!(
+            widest_gap > 0.1,
+            "a leg must move differently from the hull somewhere: {widest_gap}"
+        );
     }
 }

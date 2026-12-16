@@ -209,6 +209,72 @@ impl RapierWorld {
         &mut self.impulse_joints
     }
 
+    // ─── Lookups by a handle the environment holds ────────────────────────────
+    //
+    // An environment builds its bodies and joints in one function and keeps
+    // their handles, and nothing removes one before the next rebuild. A handle
+    // that names nothing is therefore a bug in that function, and these say so
+    // (ADR 0108). They replace lookups that returned a zero, a `false` or
+    // nothing at all, each of which reads as a state the simulation can be in.
+
+    /// The body `handle` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle.
+    #[must_use]
+    pub(crate) fn body(&self, handle: RigidBodyHandle) -> &RigidBody {
+        self.bodies.get(handle).expect(MISSING_BODY)
+    }
+
+    /// The body `handle` names, to apply a force or an impulse to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle.
+    pub(crate) fn body_mut(&mut self, handle: RigidBodyHandle) -> &mut RigidBody {
+        self.bodies.get_mut(handle).expect(MISSING_BODY)
+    }
+
+    /// The joint `handle` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no joint in this world has that handle.
+    #[must_use]
+    pub(crate) fn joint(&self, handle: ImpulseJointHandle) -> &ImpulseJoint {
+        self.impulse_joints.get(handle).expect(MISSING_JOINT)
+    }
+
+    /// The joint `handle` names, to set its motor. Wakes the bodies it joins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no joint in this world has that handle.
+    pub(crate) fn joint_mut(&mut self, handle: ImpulseJointHandle) -> &mut ImpulseJoint {
+        self.impulse_joints
+            .get_mut(handle, true)
+            .expect(MISSING_JOINT)
+    }
+
+    /// Whether the first collider of the body `handle` names is in contact
+    /// with any other collider. Each body these environments ask about has
+    /// one collider.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no body in this world has that handle, or if the body has no
+    /// collider.
+    #[must_use]
+    pub(crate) fn body_is_in_contact(&self, handle: RigidBodyHandle) -> bool {
+        let collider = *self
+            .body(handle)
+            .colliders()
+            .first()
+            .expect("a body an environment asks about for contact has a collider");
+        self.is_in_contact(collider)
+    }
+
     // ─── Contact queries ──────────────────────────────────────────────────────
 
     /// Returns `true` if `collider` is currently in contact with any other collider.
@@ -518,6 +584,12 @@ mod tests {
     }
 }
 
+/// What [`RapierWorld::body`] and [`RapierWorld::body_mut`] panic with.
+const MISSING_BODY: &str = "a body handle an environment holds names a body in its world";
+
+/// What [`RapierWorld::joint`] and [`RapierWorld::joint_mut`] panic with.
+const MISSING_JOINT: &str = "a joint handle an environment holds names a joint in its world";
+
 /// The outline of every cuboid collider attached to `body`, in world
 /// coordinates, `+y` up: each a closed line strip of five points (the first
 /// repeated), in the collider's own pose, so a rotated body is drawn rotated.
@@ -610,5 +682,107 @@ mod outline_tests {
             (tip.x - 3.0).abs() < 1e-5 && (tip.y - 6.0).abs() < 1e-5,
             "{tip:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod handle_lookup_tests {
+    //! The lookups by a handle an environment holds (ADR 0108).
+    use rapier2d::prelude::*;
+
+    use super::RapierWorld;
+
+    /// A handle no body or joint in a small world has.
+    const STALE: u32 = 9_999;
+
+    fn world() -> RapierWorld {
+        RapierWorld::new(Vector::new(0.0, -9.8), 1.0 / 60.0)
+    }
+
+    #[test]
+    fn test_rapier_world_body_returns_the_body_its_handle_names() {
+        let mut world = world();
+        let _other = world.add_body(RigidBodyBuilder::dynamic());
+        let body = world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(3.0, 4.0)));
+        assert!(
+            (world.body(body).translation().x - 3.0).abs() < f32::EPSILON,
+            "the body read is the one the handle names"
+        );
+        world.body_mut(body).set_linvel(Vector::new(2.0, 0.0), true);
+        assert!(
+            (world.body(body).linvel().x - 2.0).abs() < f32::EPSILON,
+            "the body written is the one the handle names"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_rapier_world_body_panics_on_a_handle_that_names_nothing() {
+        let _ = world().body(RigidBodyHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle an environment holds names a body in its world")]
+    fn test_rapier_world_body_mut_panics_on_a_handle_that_names_nothing() {
+        let _ = world().body_mut(RigidBodyHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_rapier_world_joint_panics_on_a_handle_that_names_nothing() {
+        let _ = world().joint(ImpulseJointHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a joint handle an environment holds names a joint in its world")]
+    fn test_rapier_world_joint_mut_panics_on_a_handle_that_names_nothing() {
+        let _ = world().joint_mut(ImpulseJointHandle::from_raw_parts(STALE, 0));
+    }
+
+    #[test]
+    fn test_rapier_world_joint_returns_the_joint_its_handle_names() {
+        let mut world = world();
+        let a = world.add_body(RigidBodyBuilder::dynamic());
+        let b = world.add_body(RigidBodyBuilder::dynamic());
+        let joint = world.add_joint(RevoluteJointBuilder::new(), a, b, true);
+        assert_eq!(world.joint(joint).body1, a, "the joint's first body");
+        assert_eq!(world.joint_mut(joint).body2, b, "the joint's second body");
+    }
+
+    /// A box resting on the ground is in contact and one far above it is
+    /// not, each asked by its body.
+    #[test]
+    fn test_rapier_world_body_is_in_contact_follows_the_body_asked_about() {
+        let mut world = world();
+        let ground = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(ColliderBuilder::cuboid(10.0, 0.5), ground);
+        let resting =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 1.0)));
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), resting);
+        let aloft = world.add_body(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(5.0, 500.0))
+                .gravity_scale(0.0),
+        );
+        world.add_collider(ColliderBuilder::cuboid(0.5, 0.5), aloft);
+        for _ in 0..30 {
+            world.step();
+        }
+        assert!(
+            world.body_is_in_contact(resting),
+            "the resting box touches the ground"
+        );
+        assert!(
+            !world.body_is_in_contact(aloft),
+            "the box held aloft touches nothing"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a body an environment asks about for contact has a collider")]
+    fn test_rapier_world_body_is_in_contact_panics_on_a_body_with_no_collider() {
+        let mut world = world();
+        let bare = world.add_body(RigidBodyBuilder::dynamic());
+        let _ = world.body_is_in_contact(bare);
     }
 }
