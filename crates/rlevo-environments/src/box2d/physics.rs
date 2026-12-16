@@ -43,8 +43,28 @@ impl RapierWorld {
     /// Create a new world with the given gravity vector and physics timestep.
     ///
     /// Typical gravity for a 2D side-view: `Vector::new(0.0, -9.8)`.
+    ///
+    /// `gravity` must be finite, and `dt` finite and positive. Neither is
+    /// checked in a release build: a non-finite value there leaves every
+    /// dynamic body non-finite after its first step, a `dt` of zero gives a
+    /// world that never moves, and a negative one a world that runs
+    /// backwards. The three environments validate both in their configs
+    /// before they build a world.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if `gravity` is not finite or `dt` is not finite
+    /// and positive.
     #[must_use]
     pub fn new(gravity: Vector, dt: f32) -> Self {
+        debug_assert!(
+            gravity.is_finite(),
+            "gravity must be finite, got {gravity:?}"
+        );
+        debug_assert!(
+            dt.is_finite() && dt > 0.0,
+            "dt must be finite and positive, got {dt}"
+        );
         let params = IntegrationParameters {
             dt,
             ..IntegrationParameters::default()
@@ -390,6 +410,36 @@ mod tests {
                 corrupt(world.bodies_mut().get_mut(handle).unwrap(), bad);
                 assert!(!world.motion_is_finite(), "{name} = {bad}");
             }
+        }
+    }
+
+    /// `new` refuses a gravity or a timestep no world can be stepped with.
+    /// The refusal is a `debug_assert!`, so this test exists in a debug build
+    /// only; each case is caught on its own so that one panic cannot stand in
+    /// for the rest.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_rapier_world_new_refuses_a_bad_gravity_or_dt_in_debug() {
+        const DT: f32 = 1.0 / 60.0;
+        let refused = |gravity: Vector, dt: f32| {
+            std::panic::catch_unwind(|| {
+                let _ = RapierWorld::new(gravity, dt);
+            })
+            .is_err()
+        };
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(refused(Vector::new(0.0, bad), DT), "gravity.y = {bad}");
+            assert!(refused(Vector::new(bad, 0.0), DT), "gravity.x = {bad}");
+            assert!(refused(Vector::new(0.0, -9.8), bad), "dt = {bad}");
+        }
+        for bad in [0.0, -0.02] {
+            assert!(refused(Vector::new(0.0, -9.8), bad), "dt = {bad}");
+        }
+        for gravity in [0.0, -9.8, 9.8, -1e30] {
+            assert!(
+                !refused(Vector::new(0.0, gravity), DT),
+                "a finite gravity of {gravity} builds a world"
+            );
         }
     }
 
