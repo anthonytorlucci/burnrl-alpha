@@ -203,29 +203,43 @@ impl BipedalWalker {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if the active [`TerrainGenerator`] violates its
-    /// output contract (ADR 0040): fewer than two points, or a decreasing x
-    /// step. This is the single chokepoint that enforces the terrain-output
-    /// invariant before any collider is built.
+    /// output contract (ADR 0040): fewer than two points, a point that is not
+    /// finite, or a decreasing x step. The error's message says which. This is
+    /// the single chokepoint that enforces the terrain-output invariant before
+    /// any collider is built.
     ///
     /// Returns a [`ConfigError`] naming `gravity` if the warm-start step
     /// leaves a body non-finite (ADR 0107).
     fn rebuild_world(&mut self) -> Result<(), ConfigError> {
         self.world = RapierWorld::new(Vector::new(0.0, self.config.gravity), self.config.dt);
         let pts: Vec<[f32; 2]> = self.terrain.generate(&mut self.rng);
-        // Validate the generator output contract (ADR 0040): at least two
-        // points, x non-decreasing left-to-right. Hardcore terrain generation
-        // can backtrack its final point for some seeds, producing a
-        // non-monotonic x-sequence; building a ground collider straight from
-        // those points would yield a backwards or zero-length segment. This
-        // check is the chokepoint that catches that before any collider is
-        // built.
-        if pts.len() < 2 || pts.windows(2).any(|w| w[0][0] > w[1][0]) {
+        // Validate the generator output contract (ADR 0040), one rule at a
+        // time so that the refusal says which was broken: at least two
+        // points, every coordinate finite, x non-decreasing left-to-right.
+        // Hardcore terrain generation can backtrack its final point for some
+        // seeds, producing a non-monotonic x-sequence; building a ground
+        // collider straight from those points would yield a backwards or
+        // zero-length segment. This check is the chokepoint that catches that
+        // before any collider is built.
+        //
+        // Finiteness is checked before order. No comparison with a `NaN` is
+        // true, so a `NaN` x passes the order check, and a non-finite point
+        // would become a ground collider that `motion_is_finite` does not
+        // read, a fixed body being one it skips.
+        let broken = if pts.len() < 2 {
+            Some("terrain generator produced fewer than 2 points")
+        } else if pts.iter().flatten().any(|c| !c.is_finite()) {
+            Some("terrain generator produced a point that is not finite")
+        } else if pts.windows(2).any(|w| w[0][0] > w[1][0]) {
+            Some("terrain generator produced a point whose x decreases from the one before")
+        } else {
+            None
+        };
+        if let Some(rule) = broken {
             return Err(ConfigError {
                 config: "BipedalWalker",
                 field: "terrain",
-                kind: ConstraintKind::Custom(
-                    "terrain generator produced fewer than 2 non-decreasing points",
-                ),
+                kind: ConstraintKind::Custom(rule),
             });
         }
         self.build_ground(&pts);
@@ -1083,6 +1097,66 @@ mod tests {
                 vec![[-10.0, 0.0], [5.0, 0.0], [1.0, 0.0]]
             }
         }
+    }
+
+    /// Test-only generator: every point but one is sound, and that one has
+    /// the given x and y.
+    #[derive(Debug)]
+    struct OneBadPointTerrain([f32; 2]);
+
+    impl TerrainGenerator for OneBadPointTerrain {
+        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+            vec![[-10.0, 0.0], self.0, [190.0, 0.0]]
+        }
+    }
+
+    /// The message of the `Custom` kind a terrain refusal carries.
+    fn terrain_refusal(terrain: Box<dyn TerrainGenerator>) -> &'static str {
+        let err = BipedalWalker::with_terrain(BipedalWalkerConfig::default(), terrain)
+            .expect_err("the terrain breaks its output contract");
+        assert_eq!(
+            err.field, "terrain",
+            "the refusal names the terrain: {err:?}"
+        );
+        match err.kind {
+            ConstraintKind::Custom(message) => message,
+            other => panic!("a terrain refusal is a Custom kind, got {other:?}"),
+        }
+    }
+
+    /// Each way a generator can break its contract is refused with a message
+    /// of its own. One message used to stand for both.
+    #[test]
+    fn test_rebuild_world_says_which_terrain_rule_was_broken() {
+        let too_few = terrain_refusal(Box::new(TooFewPointsTerrain));
+        let backwards = terrain_refusal(Box::new(DecreasingXTerrain));
+        assert!(too_few.contains("fewer than 2"), "got: {too_few}");
+        assert!(backwards.contains("decreases"), "got: {backwards}");
+        assert_ne!(too_few, backwards, "the two refusals read differently");
+    }
+
+    /// A point with a `NaN` or an infinite coordinate is refused. A `NaN` x
+    /// used to pass, since no comparison with it is true, and the ground was
+    /// then built from it.
+    #[test]
+    fn test_rebuild_world_rejects_a_non_finite_terrain_point() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for point in [[bad, 0.0], [50.0, bad]] {
+                let message = terrain_refusal(Box::new(OneBadPointTerrain(point)));
+                assert!(
+                    message.contains("not finite"),
+                    "{point:?} is refused as non-finite, got: {message}"
+                );
+            }
+        }
+        assert!(
+            BipedalWalker::with_terrain(
+                BipedalWalkerConfig::default(),
+                Box::new(OneBadPointTerrain([50.0, 3.0]))
+            )
+            .is_ok(),
+            "the same terrain with a finite point builds"
+        );
     }
 
     #[test]

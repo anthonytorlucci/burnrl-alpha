@@ -50,9 +50,16 @@ impl BipedalWalkerObservation {
 }
 
 impl Default for BipedalWalkerObservation {
-    /// Returns a zero-filled observation, used as a neutral placeholder value.
+    /// Returns a placeholder observation of a walker at rest with nothing in
+    /// range: the kinematics and contact flags are zero and every lidar ray
+    /// reads `1.0`, the value of a ray that meets nothing.
+    ///
+    /// It is not all zeros. A lidar reading of zero is an obstacle touching
+    /// the hull on every ray, which is the opposite of an empty scene.
     fn default() -> Self {
-        Self { values: [0.0; 24] }
+        let mut values = [0.0; 24];
+        values[14..24].fill(1.0);
+        Self { values }
     }
 }
 
@@ -78,6 +85,31 @@ mod tests {
     #[test]
     fn test_default_is_finite() {
         assert!(BipedalWalkerObservation::default().is_finite());
+    }
+
+    /// The default reads as an empty scene: no motion, no contact, and no
+    /// lidar ray meeting anything. Its lidar block used to be zero, an
+    /// obstacle against the hull on every ray.
+    #[test]
+    fn test_default_is_a_walker_at_rest_with_nothing_in_range() {
+        let default = BipedalWalkerObservation::default();
+        assert!(
+            default.values[..14].iter().all(|v| *v == 0.0),
+            "kinematics and contact flags are zero: {:?}",
+            &default.values[..14]
+        );
+        assert!(
+            default.values[14..]
+                .iter()
+                .all(|v| (*v - 1.0).abs() < f32::EPSILON),
+            "every lidar ray reads no hit: {:?}",
+            &default.values[14..]
+        );
+        assert_eq!(
+            default.values[14..].len(),
+            10,
+            "the lidar block is ten rays"
+        );
     }
 
     /// The row is the 24 stored values in order, leg-contact flags at 8 and 13
