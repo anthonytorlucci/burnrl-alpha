@@ -267,10 +267,28 @@ impl Swimmer {
     /// forces/torques each step, not to re-tuning actuator gains. Re-tuning
     /// `gear` toward the canonical Swimmer-v5 value (`gear [150, 150]`) is
     /// deferred to a separate follow-up issue.
-    fn control_torques(&self, action: SwimmerAction) -> [f32; 2] {
-        let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
+    fn control_torques(&self, clipped: [f32; 2]) -> [f32; 2] {
         self.config.gear.apply(&clipped)
+    }
+
+    /// `action` clipped to `config.action_clip`. The torques and the control
+    /// cost are both computed from this one value.
+    fn clipped(&self, action: SwimmerAction) -> [f32; 2] {
+        let (lo, hi): (f32, f32) = self.config.action_clip.into();
+        [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)]
+    }
+
+    /// The front segment's position along world-x.
+    fn front_x(&self) -> f32 {
+        Rapier3DBackend::get_pose(&self.world, self.state.segment0).position[0]
+    }
+
+    /// The time one `step` advances the world by: `dt` times `frame_skip`.
+    // Justified: `frame_skip` is a small substep count, far below the 2^24 an
+    // `f32` holds exactly.
+    #[allow(clippy::cast_precision_loss)]
+    fn step_duration(&self) -> f32 {
+        self.config.dt * self.config.frame_skip as f32
     }
 
     /// Run the `frame_skip` physics substeps, re-applying the constant actuator
@@ -414,18 +432,22 @@ impl Environment for Swimmer {
             )));
         }
 
-        let torques = self.control_torques(action);
+        let clipped = self.clipped(action);
+        let torques = self.control_torques(clipped);
+        let x_before = self.front_x();
         self.step_physics(torques);
         self.steps += 1;
 
         let obs = self.observe();
         self.state.last_obs = obs;
 
-        let forward = self.config.forward_reward_weight * obs.vx_com();
-        // Clip to the bound-enforced action before computing ctrl cost so that
-        // out-of-bound inputs can't inflate the cost beyond the Gymnasium convention.
-        let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
+        // Forward progress is the distance the front segment covered over
+        // the step, per unit time, as Gymnasium measures it. The velocity at
+        // the step's end is a different number while the chain undulates.
+        let forward =
+            self.config.forward_reward_weight * (self.front_x() - x_before) / self.step_duration();
+        // The cost is of the clipped action, the one the torques came from,
+        // so an out-of-range input cannot inflate it.
         let ctrl = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
         // A diverged step (a non-finite observation or reward term) earns
@@ -799,8 +821,8 @@ mod tests {
         assert!(obs.body_angle().abs() < 1e-5);
         assert!(obs.joint1_angle().abs() < 1e-5);
         assert!(obs.joint2_angle().abs() < 1e-5);
-        assert!(obs.vx_com().abs() < 1e-5);
-        assert!(obs.vy_com().abs() < 1e-5);
+        assert!(obs.vx_front().abs() < 1e-5);
+        assert!(obs.vy_front().abs() < 1e-5);
         assert!(obs.omega_body().abs() < 1e-5);
         assert!(obs.joint1_dot().abs() < 1e-5);
         assert!(obs.joint2_dot().abs() < 1e-5);
@@ -1007,8 +1029,8 @@ mod tests {
         assert!(obs.joint1_angle().abs() < 1e-5);
         assert!(obs.joint2_angle().abs() < 1e-5);
         // Linear velocities: also zero.
-        assert!(obs.vx_com().abs() < 1e-5);
-        assert!(obs.vy_com().abs() < 1e-5);
+        assert!(obs.vx_front().abs() < 1e-5);
+        assert!(obs.vy_front().abs() < 1e-5);
         // Angular velocities: `$\omega_{\text{body}}$` = segment0,
         // `$\text{joint1\_dot} = \omega_1 - \omega_0 = 0.5$`,
         // `$\text{joint2\_dot} = \omega_2 - \omega_1 = -0.3$`.
@@ -1020,7 +1042,7 @@ mod tests {
     #[test]
     fn drag_damps_passive_motion() {
         // Drive the chain forward with a short sinusoidal stroke, snapshot the
-        // peak vx_com, then cut the actuator and verify the velocity magnitude
+        // peak vx_front, then cut the actuator and verify the velocity magnitude
         // decays over the next 100 no-action env steps. (We build up motion
         // through actuation rather than `set_linvel` because Rapier's
         // multibody solver tracks the chain's state in reduced coordinates
@@ -1033,7 +1055,7 @@ mod tests {
             let t = i as f32 * TAU / 10.0;
             let a = SwimmerAction::new(t.sin(), (t - std::f32::consts::FRAC_PI_2).sin());
             let snap = env.step(a).unwrap();
-            peak_vx_mag = peak_vx_mag.max(snap.observation.vx_com().abs());
+            peak_vx_mag = peak_vx_mag.max(snap.observation.vx_front().abs());
         }
         assert!(
             peak_vx_mag > 0.1,
@@ -1043,7 +1065,7 @@ mod tests {
         let mut final_vx_mag = 0.0f32;
         for _ in 0..100 {
             let snap = env.step(SwimmerAction::new(0.0, 0.0)).unwrap();
-            final_vx_mag = snap.observation.vx_com().abs();
+            final_vx_mag = snap.observation.vx_front().abs();
             if final_vx_mag < 0.5 * peak_vx_mag {
                 decayed = true;
                 break;
@@ -1198,5 +1220,77 @@ mod tests {
         let components = &snap.metadata.as_ref().unwrap().components;
         assert!(components.values().all(|v| *v == 0.0), "{components:?}");
         assert_refused_as_terminated(env.step(SwimmerAction([0.0, 0.0])));
+    }
+
+    // ── the forward reward ───────────────────────────────────────────────────
+
+    /// The canonical gait of `forward_reward_positive_for_forward_motion`.
+    fn stroke(i: u16) -> SwimmerAction {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let t = f32::from(i) * TAU / 10.0;
+        SwimmerAction::new(t.sin(), (t - FRAC_PI_2).sin())
+    }
+
+    /// Forward progress is the distance the front segment covered along x
+    /// over the step, divided by the step's 0.04 s, times the weight: what
+    /// Gymnasium computes from `qpos[0]` before and after. The front
+    /// segment's velocity at the step's end is a different number while the
+    /// chain undulates.
+    #[test]
+    fn test_step_forward_reward_is_front_displacement_per_unit_time() {
+        const WEIGHT: f32 = 2.0;
+        let mut env = Swimmer::with_config(SwimmerConfig {
+            forward_reward_weight: WEIGHT,
+            ..deterministic_cfg()
+        })
+        .expect("valid config");
+        env.reset().unwrap();
+        let start = env.front_x();
+        let (mut paid, mut largest_gap) = (0.0f32, 0.0f32);
+        for i in 0..100 {
+            let before = env.front_x();
+            let snap = env.step(stroke(i)).unwrap();
+            let forward = snap.metadata.as_ref().unwrap().components[METADATA_KEY_FORWARD];
+            let expected = WEIGHT * (env.front_x() - before) / 0.04;
+            assert!(
+                (forward - expected).abs() < 1e-5,
+                "step {i}: forward {forward}, displacement over the step gives {expected}"
+            );
+            paid += forward;
+            largest_gap = largest_gap.max((forward - WEIGHT * snap.observation.vx_front()).abs());
+        }
+        // Summed over the rollout, the reward is the distance covered.
+        let covered = env.front_x() - start;
+        assert!(
+            (paid * 0.04 / WEIGHT - covered).abs() < 1e-4,
+            "paid {paid} over 100 steps, front segment covered {covered}"
+        );
+        assert!(
+            largest_gap > 1e-2,
+            "the gait must separate the step's mean velocity from its last, \
+             or this test cannot tell them apart (largest gap {largest_gap})"
+        );
+    }
+
+    /// The cost is of the action the torques came from: an input outside
+    /// `action_clip` is charged as the clipped action is.
+    #[test]
+    fn test_step_control_cost_charges_the_clipped_action() {
+        let ctrl_of = |action: SwimmerAction| {
+            let mut env = Swimmer::with_config(deterministic_cfg()).expect("valid config");
+            env.reset().unwrap();
+            let snap = env.step(action).unwrap();
+            snap.metadata.as_ref().unwrap().components[METADATA_KEY_CTRL]
+        };
+        let outside = ctrl_of(SwimmerAction::new(3.0, -4.0));
+        assert_eq!(
+            outside,
+            ctrl_of(SwimmerAction::new(1.0, -1.0)),
+            "an out-of-range action costs what its clipped form costs"
+        );
+        assert!(
+            (outside + 2e-4).abs() < 1e-9,
+            "1e-4 * (1^2 + 1^2), got {outside}"
+        );
     }
 }

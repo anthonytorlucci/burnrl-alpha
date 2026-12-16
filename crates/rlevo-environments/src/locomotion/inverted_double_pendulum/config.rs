@@ -64,10 +64,11 @@ pub struct InvertedDoublePendulumConfig {
     /// Target height for the pole tip along world-z (Gymnasium's `y_tip`
     /// target). Default `2.0`.
     pub y_tip_target: f32,
-    /// Coefficient of the `$|\omega_1|$` angular-velocity penalty for pole1.
+    /// Coefficient of the `$\omega_1^2$` angular-velocity penalty for pole1.
     /// Default `1e-3`.
     pub omega1_weight: f32,
-    /// Coefficient of the `$|\omega_2|$` angular-velocity penalty for pole2.
+    /// Coefficient of the `$\omega_2^2$` penalty on the rate of the angle
+    /// between the poles.
     /// Default `5e-3`.
     pub omega2_weight: f32,
 }

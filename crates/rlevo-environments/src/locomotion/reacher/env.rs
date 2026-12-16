@@ -26,7 +26,8 @@ use super::state::ReacherState;
 
 /// Reward-component key: `$-\|\text{finger} - \text{target}\|$` (`$\leq 0$`).
 pub const METADATA_KEY_REWARD_DISTANCE: &str = "reward_distance";
-/// Reward-component key: `$-0.1 \cdot \|\text{action}\|^2$` (`$\leq 0$`).
+/// Reward-component key: `$-w \cdot \|\text{action}\|^2$` (`$\leq 0$`), `$w$` being
+/// `ctrl_cost_weight`, 1 by default.
 pub const METADATA_KEY_REWARD_CONTROL: &str = "reward_control";
 
 /// Reacher — a 2-link planar arm whose fingertip must reach a randomly
@@ -251,13 +252,11 @@ impl Reacher {
         ])
     }
 
-    /// Compute the two joint torques for `action` (clip → gear). Pure: the
-    /// torques are *applied* inside the `step_actuated` closure so they are
-    /// re-applied fresh each substep (ADR 0037 force-lifetime contract).
-    fn control_torques(&self, action: ReacherAction) -> [f32; 2] {
+    /// `action` clipped to `config.action_clip`. The torques and the control
+    /// cost are both computed from this one value.
+    fn clipped(&self, action: ReacherAction) -> [f32; 2] {
         let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
-        self.config.gear.apply(&clipped)
+        [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)]
     }
 }
 
@@ -377,7 +376,10 @@ impl Environment for Reacher {
         // `$\Rightarrow$` counterclockwise, unchanged. The env owns and constructed both joints as
         // `+Z` revolute impulse joints, so a non-revolute/stale-handle error would be a programming
         // error (docs/rules.md §4) — hence `expect`.
-        let torques = self.control_torques(action);
+        // The torques are *applied* inside the `step_actuated` closure so they
+        // are re-applied fresh each substep (ADR 0037 force-lifetime contract).
+        let clipped = self.clipped(action);
+        let torques = self.config.gear.apply(&clipped);
         let shoulder: Rapier3DJointHandle = self.state.shoulder.into();
         let elbow: Rapier3DJointHandle = self.state.elbow.into();
         self.world.step_actuated(|w| {
@@ -393,10 +395,8 @@ impl Environment for Reacher {
 
         let [dx, dy] = obs.finger_minus_target_xy();
         let reward_distance: f32 = -(dx * dx + dy * dy).sqrt();
-        // Clip to the bound-enforced action before computing ctrl cost so that
-        // unclipped inputs don't inflate the cost.
-        let (lo, hi): (f32, f32) = self.config.action_clip.into();
-        let clipped = [action.0[0].clamp(lo, hi), action.0[1].clamp(lo, hi)];
+        // The cost is of the clipped action, the one the torques came from, so
+        // an out-of-range input cannot inflate it.
         let reward_control: f32 = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
         // A diverged step (a non-finite observation or reward term) earns
@@ -1063,5 +1063,48 @@ mod tests {
         let components = &snap.metadata.as_ref().unwrap().components;
         assert!(components.values().all(|v| *v == 0.0), "{components:?}");
         assert_refused_as_terminated(env.step(ReacherAction([0.0, 0.0])));
+    }
+
+    // ── the control cost ─────────────────────────────────────────────────────
+
+    /// Gymnasium's `Reacher-v5` weighs the control cost by 1
+    /// (`reward_control_weight`), so a unit-norm action costs exactly 1.
+    #[test]
+    fn test_step_control_cost_uses_the_gymnasium_weight_by_default() {
+        assert_eq!(
+            ReacherConfig::default().ctrl_cost_weight,
+            1.0,
+            "the default weight is Gymnasium's reward_control_weight"
+        );
+        let mut env = Reacher::with_config(cfg(3)).expect("valid config");
+        env.reset().unwrap();
+        let snap = env.step(ReacherAction::new(0.6, -0.8)).unwrap();
+        let control = snap.metadata.as_ref().unwrap().components[METADATA_KEY_REWARD_CONTROL];
+        assert!(
+            (control + 1.0).abs() < 1e-6,
+            "0.6^2 + 0.8^2 = 1 at weight 1, got {control}"
+        );
+    }
+
+    /// The cost is of the action the torques came from: an input outside
+    /// `action_clip` is charged as the clipped action is.
+    #[test]
+    fn test_step_control_cost_charges_the_clipped_action() {
+        let control_of = |action: ReacherAction| {
+            let mut env = Reacher::with_config(cfg(3)).expect("valid config");
+            env.reset().unwrap();
+            let snap = env.step(action).unwrap();
+            snap.metadata.as_ref().unwrap().components[METADATA_KEY_REWARD_CONTROL]
+        };
+        let outside = control_of(ReacherAction::new(3.0, -4.0));
+        assert_eq!(
+            outside,
+            control_of(ReacherAction::new(1.0, -1.0)),
+            "an out-of-range action costs what its clipped form costs"
+        );
+        assert!(
+            (outside + 2.0).abs() < 1e-6,
+            "1^2 + 1^2 = 2 at weight 1, got {outside}"
+        );
     }
 }

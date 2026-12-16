@@ -23,7 +23,9 @@ use super::state::InvertedDoublePendulumState;
 pub const METADATA_KEY_ALIVE: &str = "alive";
 /// Reward-component key: tip-distance penalty `$-0.01 \cdot x_{\text{tip}}^2 - (y_{\text{tip}} - 2)^2$`.
 pub const METADATA_KEY_DISTANCE: &str = "distance";
-/// Reward-component key: angular-velocity penalty `$-1\text{e-}3 \cdot |\omega_1| - 5\text{e-}3 \cdot |\omega_2|$`.
+/// Reward-component key: angular-velocity penalty `$-1\text{e-}3 \cdot \omega_1^2 - 5\text{e-}3 \cdot \omega_2^2$`,
+/// `$\omega_1$` being pole1's rate and `$\omega_2$` the rate of the angle between
+/// the poles.
 pub const METADATA_KEY_VELOCITY: &str = "velocity";
 
 /// Cart-pole-pole balance task backed by a pluggable physics engine.
@@ -263,7 +265,9 @@ impl InvertedDoublePendulum {
             theta2.cos(),
             cart_vel.linear[0],
             pole1_vel.angular[1],
-            pole2_vel.angular[1],
+            // The rate of the relative elbow angle above, as `MuJoCo`'s
+            // `qvel` gives a hinge: pole2's rate less pole1's.
+            pole2_vel.angular[1] - pole1_vel.angular[1],
             cfrc_ext[0],
         ])
     }
@@ -463,9 +467,9 @@ impl InvertedDoublePendulum {
 
         let distance =
             -self.config.x_tip_weight * x_tip * x_tip - (y_tip - self.config.y_tip_target).powi(2);
-        let omega1 = obs.theta1_dot().abs();
-        let omega2 = obs.theta2_dot().abs();
-        let velocity = -self.config.omega1_weight * omega1 - self.config.omega2_weight * omega2;
+        let (omega1, omega2) = (obs.theta1_dot(), obs.theta2_dot());
+        let velocity = -self.config.omega1_weight * omega1 * omega1
+            - self.config.omega2_weight * omega2 * omega2;
 
         let diverged = !(obs.is_finite() && distance.is_finite() && velocity.is_finite());
         // Healthy check: gate on tip-z (Gymnasium's y_tip). Reuse HealthyCheck's
@@ -1249,5 +1253,77 @@ mod tests {
             assert!(components.values().all(|v| *v == 0.0), "{components:?}");
             assert_refused_as_terminated(env.step(InvertedDoublePendulumAction([0.0])));
         }
+    }
+
+    // ── the second hinge's rate, and the velocity penalty ────────────────────
+
+    /// `obs[7]` is the rate of the angle `obs[2]` and `obs[4]` describe:
+    /// pole2's angular velocity less pole1's. The absolute rate of pole2 is a
+    /// different number whenever pole1 turns.
+    #[test]
+    fn test_observation_theta2_dot_is_the_rate_between_the_poles() {
+        let mut env = InvertedDoublePendulum::with_config(InvertedDoublePendulumConfig {
+            seed: 5,
+            termination: TerminationMode::Never,
+            ..Default::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        let mut pole1_turned = false;
+        for step in 0..20 {
+            let snap = env.step(InvertedDoublePendulumAction([0.5])).unwrap();
+            let omega1 = Rapier3DBackend::get_vel(&env.world, env.state.pole1).angular[1];
+            let omega2 = Rapier3DBackend::get_vel(&env.world, env.state.pole2).angular[1];
+            assert_eq!(
+                snap.observation.theta1_dot(),
+                omega1,
+                "step {step}: obs[6] is pole1's rate"
+            );
+            assert_eq!(
+                snap.observation.theta2_dot(),
+                omega2 - omega1,
+                "step {step}: obs[7] is pole2's rate less pole1's"
+            );
+            pole1_turned |= omega1.abs() > 1e-2;
+        }
+        assert!(
+            pole1_turned,
+            "pole1 must turn, or the relative and absolute rates agree"
+        );
+    }
+
+    /// The penalty is `$w_1 \omega_1^2 + w_2 \omega_2^2$`, as Gymnasium's
+    /// `1e-3 * v1**2 + 5e-3 * v2**2`: squared, so the sign of a rate does not
+    /// matter.
+    #[test]
+    fn test_judge_velocity_penalty_squares_both_rates() {
+        let env = judged_env(TerminationMode::Never);
+        let tip = env.tip_position();
+        let velocity_at = |omega1: f32, omega2: f32| {
+            let mut obs = env.observe();
+            obs.0[6] = omega1;
+            obs.0[7] = omega2;
+            env.judge(&obs, tip).velocity
+        };
+        // 1e-3 * 3^2 + 5e-3 * 2^2 = 0.029; the linear form gave 0.013.
+        let penalty = velocity_at(3.0, -2.0);
+        assert!(
+            (penalty + 0.029).abs() < 1e-7,
+            "expected -0.029, got {penalty}"
+        );
+        assert_eq!(
+            velocity_at(-3.0, 2.0),
+            penalty,
+            "the penalty ignores the sign of each rate"
+        );
+        // Each rate alone, so neither weight can stand in for the other.
+        assert!(
+            (velocity_at(3.0, 0.0) + 0.009).abs() < 1e-7,
+            "pole1 alone: 1e-3 * 9"
+        );
+        assert!(
+            (velocity_at(0.0, 2.0) + 0.020).abs() < 1e-7,
+            "the hinge alone: 5e-3 * 4"
+        );
     }
 }

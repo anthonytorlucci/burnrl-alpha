@@ -46,8 +46,10 @@ impl InvertedDoublePendulumObservation {
     pub const fn theta1_dot(&self) -> f32 {
         self.0[6]
     }
-    /// `obs[7]` — world-frame angular velocity of pole2 about world-y (`$\dot{\theta}_2$`,
-    /// absolute, not relative to pole1) in rad/s.
+    /// `obs[7]` — rate of the angle between the two poles (`$\dot{\theta}_2$`) in
+    /// rad/s: pole2's angular velocity about world-y less pole1's. It is the
+    /// rate of the relative angle `obs[2]` and `obs[4]` are the sine and
+    /// cosine of.
     #[must_use]
     pub const fn theta2_dot(&self) -> f32 {
         self.0[7]

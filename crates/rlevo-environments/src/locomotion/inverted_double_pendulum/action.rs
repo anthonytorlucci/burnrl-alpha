@@ -34,7 +34,47 @@ impl ContinuousAction for InvertedDoublePendulumAction {
         &self.0
     }
 
+    /// Construct from a slice of exactly `COMPONENTS` values, the one force.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values.len() != Self::COMPONENTS`.
     fn from_slice(values: &[f32]) -> Self {
+        assert_eq!(
+            values.len(),
+            Self::COMPONENTS,
+            "InvertedDoublePendulumAction needs exactly {} component, got {}",
+            Self::COMPONENTS,
+            values.len(),
+        );
         Self([values[0]])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_slice_round_trips_as_slice() {
+        let action = InvertedDoublePendulumAction::new(0.25);
+        assert_eq!(
+            InvertedDoublePendulumAction::from_slice(action.as_slice()),
+            action,
+            "from_slice must invert as_slice"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "needs exactly 1 component, got 0")]
+    fn test_from_slice_panics_on_an_empty_slice() {
+        let _ = InvertedDoublePendulumAction::from_slice(&[]);
+    }
+
+    /// A longer slice was once cut to its first value without a word.
+    #[test]
+    #[should_panic(expected = "needs exactly 1 component, got 2")]
+    fn test_from_slice_panics_on_an_over_long_slice() {
+        let _ = InvertedDoublePendulumAction::from_slice(&[0.1, 0.2]);
     }
 }

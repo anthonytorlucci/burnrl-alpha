@@ -50,9 +50,9 @@
 //!   analogue (read the cart slider joint's constraint impulse from Rapier,
 //!   divide by substep `dt`, clip to `$\pm 10$`), or explicitly document the
 //!   deviation as deliberate.
-//! * `$\omega_2$` is reported as world-frame angular velocity (not relative to pole1),
-//!   matching `MuJoCo`'s `qvel` for the second hinge — i.e. it is the body's
-//!   absolute rate, not the rate of the relative joint angle.
+//! * `$\omega_2$` is the rate of the angle between the two poles, pole2's
+//!   angular velocity less pole1's, as `MuJoCo`'s `qvel` gives the second
+//!   hinge. The velocity penalty squares it and `$\omega_1$`.
 
 pub mod action;
 pub mod config;
