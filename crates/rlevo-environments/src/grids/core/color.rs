@@ -39,19 +39,6 @@ impl Color {
             Self::Grey => 6,
         }
     }
-
-    /// Single-letter label for ASCII rendering.
-    #[must_use]
-    pub const fn ascii(self) -> char {
-        match self {
-            Self::Red => 'R',
-            Self::Green => 'G',
-            Self::Blue => 'B',
-            Self::Purple => 'P',
-            Self::Yellow => 'Y',
-            Self::Grey => 'W',
-        }
-    }
 }
 
 #[cfg(test)]

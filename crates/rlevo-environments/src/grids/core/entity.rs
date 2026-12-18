@@ -76,7 +76,14 @@ impl Entity {
     /// [`Pickup`]: super::action::GridAction::Pickup
     #[must_use]
     pub const fn is_pickable(self) -> bool {
-        matches!(self, Self::Key(_) | Self::Ball(_) | Self::Box(_))
+        // Every variant is named, here and in the two encoders below, so that
+        // a new one is a compile error at each site and not a silent default.
+        match self {
+            Self::Key(_) | Self::Ball(_) | Self::Box(_) => true,
+            Self::Empty | Self::Wall | Self::Floor | Self::Goal | Self::Lava | Self::Door(_, _) => {
+                false
+            }
+        }
     }
 
     /// Whether the agent's line of sight passes *through* this cell.
@@ -212,7 +219,7 @@ impl Entity {
     pub const fn color_u8(self) -> u8 {
         match self {
             Self::Door(c, _) | Self::Key(c) | Self::Ball(c) | Self::Box(c) => c.to_u8(),
-            _ => 0,
+            Self::Empty | Self::Wall | Self::Floor | Self::Goal | Self::Lava => 0,
         }
     }
 
@@ -222,7 +229,14 @@ impl Entity {
     pub const fn state_u8(self) -> u8 {
         match self {
             Self::Door(_, s) => s.to_u8(),
-            _ => 0,
+            Self::Empty
+            | Self::Wall
+            | Self::Floor
+            | Self::Goal
+            | Self::Lava
+            | Self::Key(_)
+            | Self::Ball(_)
+            | Self::Box(_) => 0,
         }
     }
 }
