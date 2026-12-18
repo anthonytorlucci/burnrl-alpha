@@ -171,6 +171,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`Pendulum` and `MountainCarContinuous` reject an invalid action, and
+  their action range is no longer configurable (ADR 0110).** `step` returns
+  `EnvironmentError::InvalidAction` for a torque or force that is non-finite
+  or outside the action type's range, and leaves the environment as it was.
+  Before, an action built with `ContinuousAction::from_slice` was trusted: a
+  `NaN` poisoned the state for the rest of the episode, and in
+  `MountainCarContinuous` a very large force returned a reward of `-inf`.
+  `PendulumConfig::max_torque` and `MountainCarContinuousConfig::action_bounds`
+  are removed; the ranges are `[-2, 2]` and `[-1, 1]`, as in Gymnasium, and
+  are what `BoundedAction::low`/`high` report. A policy that relied on the
+  environment to clip must clip itself. Serialized configs that carry the
+  removed keys still load.
 - **`rlevo-metrics-registry` is removed from the workspace, and
   `rlevo_harness::metrics_registry` is deleted, with no successor.**
   `rlevo-metrics-registry` stays published at `0.6.1` on crates.io, unyanked,
