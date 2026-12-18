@@ -10,6 +10,12 @@ use rlevo_core::episode::EpisodeGuard;
 /// to `Truncated`. This matches the Gymnasium `TimeLimit` wrapper
 /// semantics.
 ///
+/// When the inner environment terminates on the very step that reaches the
+/// cap, the episode is `Terminated`: an environment's own ending is never
+/// overwritten. Gymnasium reports that step as both terminated and truncated;
+/// a [`Snapshot`] carries one status, and an agent must not bootstrap through
+/// a real termination.
+///
 /// Construct a `TimeLimit` with [`TimeLimit::new`], passing an already-built
 /// inner environment and the step budget. Call [`reset`](TimeLimit::reset)
 /// before the first [`step`](TimeLimit::step); the step counter resets to
@@ -43,7 +49,17 @@ pub struct TimeLimit<E> {
 
 impl<E> TimeLimit<E> {
     /// Wrap `env` with a hard step cap of `max_steps`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_steps` is `0`. An episode cannot be cut before its first
+    /// step, since [`reset`](Environment::reset) returns a running snapshot, so
+    /// a cap of zero has no meaning; Gymnasium's `TimeLimit` refuses it too.
     pub fn new(env: E, max_steps: usize) -> Self {
+        assert!(
+            max_steps > 0,
+            "TimeLimit::new: max_steps must be at least 1, got 0"
+        );
         Self {
             inner: env,
             max_steps,
@@ -117,7 +133,11 @@ where
         self.guard.check()?;
 
         let mut snap = self.inner.step(action)?;
-        self.steps += 1;
+        // While the guard is open `steps < max_steps`: the step that reaches
+        // the cap truncates and closes it. So this add cannot overflow, and it
+        // saturates so that the claim does not rest on a reader checking it: a
+        // count pinned at `usize::MAX` still truncates.
+        self.steps = self.steps.saturating_add(1);
         if snap.status == EpisodeStatus::Running && self.steps >= self.max_steps {
             snap.status = EpisodeStatus::Truncated;
         }
@@ -291,6 +311,91 @@ mod tests {
         assert!(s3.status.is_truncated());
         assert!(!s3.status.is_terminated());
         assert!(s3.status.is_done());
+    }
+
+    /// The inner env terminates on the very step that reaches the cap. Its
+    /// ending wins: a `Truncated` here would have every agent bootstrap
+    /// through a real termination.
+    #[test]
+    fn termination_wins_when_it_lands_on_the_cap() {
+        let mut timed = TimeLimit::new(StubEnv::new_at_goal(3), 3);
+        timed.reset().unwrap();
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Running
+        );
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Running
+        );
+
+        let last = timed.step(StubAction).unwrap();
+        assert_eq!(
+            timed.steps(),
+            3,
+            "the step that terminates is the capped one"
+        );
+        assert_eq!(last.status, EpisodeStatus::Terminated);
+        assert!(!last.status.is_truncated());
+    }
+
+    /// The same tie at the smallest cap there is.
+    #[test]
+    fn termination_wins_on_the_cap_of_one() {
+        let mut timed = TimeLimit::new(StubEnv::new_at_goal(1), 1);
+        timed.reset().unwrap();
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Terminated
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "max_steps must be at least 1")]
+    fn a_cap_of_zero_is_refused() {
+        let _ = TimeLimit::new(StubEnv::default(), 0);
+    }
+
+    /// At the largest cap the count reaches `usize::MAX` on the step that
+    /// truncates, and the guard then refuses the step that would overflow it.
+    #[test]
+    fn the_largest_cap_truncates_without_overflow() {
+        let mut timed = TimeLimit::new(StubEnv::default(), usize::MAX);
+        timed.reset().unwrap();
+        // No run takes `usize::MAX` steps, so start two short of the cap.
+        timed.steps = usize::MAX - 2;
+
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Running
+        );
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Truncated
+        );
+        assert_eq!(timed.steps(), usize::MAX);
+        assert!(matches!(
+            timed.step(StubAction),
+            Err(EnvironmentError::StepAfterEpisodeEnd { .. })
+        ));
+        assert_eq!(timed.steps(), usize::MAX);
+    }
+
+    /// The count saturates. `step` cannot bring an open guard to a full count,
+    /// so the state is forced by hand: with a plain `+= 1` this step panics in
+    /// a debug build and, in a release build, wraps the count to `0` and
+    /// returns `Running`.
+    #[test]
+    fn a_full_step_count_saturates_and_truncates() {
+        let mut timed = TimeLimit::new(StubEnv::default(), usize::MAX);
+        timed.reset().unwrap();
+        timed.steps = usize::MAX;
+
+        assert_eq!(
+            timed.step(StubAction).unwrap().status,
+            EpisodeStatus::Truncated
+        );
+        assert_eq!(timed.steps(), usize::MAX);
     }
 
     #[test]

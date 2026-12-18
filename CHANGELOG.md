@@ -171,6 +171,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`TimeLimit::new` panics on a cap of zero.** `TimeLimit::new(env, 0)` used
+  to behave as a cap of one: one step reached the wrapped environment and
+  came back `Truncated`. A cap of zero has no meaning, since `reset` returns
+  a running snapshot, and Gymnasium's `TimeLimit` refuses it. The step count
+  also saturates instead of overflowing, which no run could reach, and the
+  rule that a termination landing on the capped step stays `Terminated` is
+  now tested.
 - **`Pendulum` and `MountainCarContinuous` reject an invalid action, and
   their action range is no longer configurable (ADR 0110).** `step` returns
   `EnvironmentError::InvalidAction` for a torque or force that is non-finite
