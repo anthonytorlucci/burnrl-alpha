@@ -38,6 +38,10 @@ use burn::tensor::Tensor;
 ///
 /// See [`compute_target_quantiles`] for the rank-2 sibling used by
 /// distributional algorithms that back up a whole quantile vector per sample.
+///
+/// # Panics
+///
+/// Panics if the three tensors do not share one batch length.
 #[must_use]
 pub fn compute_target_q_values(
     rewards: Tensor<1>,
@@ -45,6 +49,16 @@ pub fn compute_target_q_values(
     terminated: Tensor<1>,
     gamma: f32,
 ) -> Tensor<1> {
+    // A length-1 tensor broadcasts against the batch without a word, and any
+    // other mismatch is a bare shape error from the backend.
+    let [batch] = rewards.dims();
+    assert!(
+        next_q_max.dims() == [batch] && terminated.dims() == [batch],
+        "compute_target_q_values: rewards, next_q_max and terminated must share one batch \
+         length, got {batch}, {} and {}",
+        next_q_max.dims()[0],
+        terminated.dims()[0]
+    );
     let is_terminal = terminated.equal_elem(1.0);
     let bootstrap = next_q_max.mul_scalar(gamma).mask_fill(is_terminal, 0.0);
     rewards + bootstrap
@@ -105,6 +119,11 @@ pub fn compute_target_q_values(
 /// asserted so — never a network output. It therefore has no poison to
 /// propagate, and its result feeds a clamp-and-project step that this signature
 /// does not model. Do not fold that call site into this helper.
+///
+/// # Panics
+///
+/// Panics if `rewards` or `terminated` is not `(B, 1)` for the `B` of
+/// `next_quantiles`.
 #[must_use]
 pub fn compute_target_quantiles(
     rewards: Tensor<2>,        // (B, 1)
@@ -112,7 +131,14 @@ pub fn compute_target_quantiles(
     terminated: Tensor<2>,     // (B, 1)
     gamma: f32,
 ) -> Tensor<2> {
-    let [_, num_quantiles] = next_quantiles.dims();
+    let [batch, num_quantiles] = next_quantiles.dims();
+    assert!(
+        rewards.dims() == [batch, 1] && terminated.dims() == [batch, 1],
+        "compute_target_quantiles: rewards and terminated must be ({batch}, 1) to match \
+         next_quantiles ({batch}, {num_quantiles}), got {:?} and {:?}",
+        rewards.dims(),
+        terminated.dims()
+    );
     // The `repeat_dim` is deliberate insurance, not a correctness requirement
     // on the backends this repo tests. Burn 0.21's `mask_fill` DOES broadcast a
     // (B, 1) mask over a (B, N) tensor — measured correct on both `Flex` (CPU)
@@ -290,6 +316,75 @@ mod tests {
     use burn::tensor::Device;
 
     use approx::assert_abs_diff_eq;
+
+    fn q_targets(rewards: usize, next_q_max: usize, terminated: usize) -> Tensor<1> {
+        let d = Device::flex();
+        compute_target_q_values(
+            Tensor::ones([rewards], &d),
+            Tensor::ones([next_q_max], &d),
+            Tensor::zeros([terminated], &d),
+            0.5,
+        )
+    }
+
+    fn quantile_targets(rewards: [usize; 2], terminated: [usize; 2]) -> Tensor<2> {
+        let d = Device::flex();
+        compute_target_quantiles(
+            Tensor::ones(rewards, &d),
+            Tensor::ones([4, 3], &d),
+            Tensor::zeros(terminated, &d),
+            0.5,
+        )
+    }
+
+    /// A length-1 `next_q_max` used to broadcast against the batch and
+    /// return a full-length target.
+    #[test]
+    #[should_panic(expected = "must share one batch length, got 4, 1 and 4")]
+    fn test_compute_target_q_values_refuses_a_broadcast_next_q_max() {
+        let _ = q_targets(4, 1, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "must share one batch length, got 4, 4 and 1")]
+    fn test_compute_target_q_values_refuses_a_broadcast_terminated() {
+        let _ = q_targets(4, 4, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "must share one batch length, got 1, 4 and 4")]
+    fn test_compute_target_q_values_refuses_a_broadcast_reward() {
+        let _ = q_targets(1, 4, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "must share one batch length, got 4, 3 and 4")]
+    fn test_compute_target_q_values_names_a_short_batch() {
+        let _ = q_targets(4, 3, 4);
+    }
+
+    #[test]
+    fn test_compute_target_q_values_accepts_one_batch_length() {
+        assert_eq!(q_targets(4, 4, 4).dims(), [4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "rewards and terminated must be (4, 1)")]
+    fn test_compute_target_quantiles_refuses_a_broadcast_reward() {
+        let _ = quantile_targets([1, 1], [4, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "rewards and terminated must be (4, 1)")]
+    fn test_compute_target_quantiles_refuses_a_broadcast_terminated() {
+        let _ = quantile_targets([4, 1], [1, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "rewards and terminated must be (4, 1)")]
+    fn test_compute_target_quantiles_refuses_a_full_width_reward() {
+        let _ = quantile_targets([4, 3], [4, 1]);
+    }
 
     /// Tolerance for the exact-arithmetic assertions. Every expected value in
     /// this module is representable in binary floating point (the taus are
