@@ -136,3 +136,42 @@ fn shipped_landscapes_serialize() {
     let sphere_8 = to_json("Sphere(8)", &Sphere::new(8).unwrap());
     assert_ne!(sphere_4, sphere_8);
 }
+
+/// `PendulumConfig::max_torque` and
+/// `MountainCarContinuousConfig::action_bounds` were removed (ADR 0110). A
+/// document written while they existed carries the key, and must still load
+/// as the config it describes without it.
+#[test]
+fn configs_written_with_a_removed_action_range_still_load() {
+    fn with_key<C: Serialize>(config: &C, key: &str, value: serde_json::Value) -> String {
+        let mut doc = serde_json::to_value(config).unwrap();
+        let fields = doc.as_object_mut().expect("a config is a JSON object");
+        assert!(!fields.contains_key(key), "{key} is still a field");
+        fields.insert(key.to_owned(), value);
+        doc.to_string()
+    }
+
+    let pendulum = PendulumConfig {
+        seed: 7,
+        ..PendulumConfig::default()
+    };
+    let old = with_key(&pendulum, "max_torque", serde_json::json!(2.0));
+    let back: PendulumConfig = serde_json::from_str(&old).expect("an old Pendulum config loads");
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::to_value(&pendulum).unwrap()
+    );
+
+    let car = MountainCarContinuousConfig {
+        seed: 7,
+        ..MountainCarContinuousConfig::default()
+    };
+    let bounds = serde_json::to_value(car.pos_bounds).unwrap();
+    let old = with_key(&car, "action_bounds", bounds);
+    let back: MountainCarContinuousConfig =
+        serde_json::from_str(&old).expect("an old MountainCarContinuous config loads");
+    assert_eq!(
+        serde_json::to_value(&back).unwrap(),
+        serde_json::to_value(&car).unwrap()
+    );
+}
