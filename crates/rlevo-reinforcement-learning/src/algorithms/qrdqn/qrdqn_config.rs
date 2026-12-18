@@ -74,10 +74,6 @@ pub struct QrDqnTrainingConfig {
     /// [`QrDqnAgent::learn_step`]: crate::algorithms::qrdqn::qrdqn_agent::QrDqnAgent::learn_step
     pub target_update: TargetUpdate,
 
-    /// Upper bound on steps allowed per episode (for bookkeeping only —
-    /// environments are responsible for enforcing their own step limits).
-    pub steps_per_episode: usize,
-
     /// Maximum number of transitions retained in the replay buffer.
     ///
     /// Must be non-zero and at most
@@ -219,7 +215,6 @@ impl Default for QrDqnTrainingConfig {
             epsilon_end: 0.01,
             epsilon_decay: 0.995,
             target_update: TargetUpdate::polyak(0.005, 1),
-            steps_per_episode: 1000,
             replay_buffer_capacity: 10_000,
             learning_starts: 1_000,
             train_frequency: 4,
@@ -239,7 +234,9 @@ impl Validate for QrDqnTrainingConfig {
         config::in_range(C, "gamma", 0.0, 1.0, self.gamma)?;
         config::positive(C, "learning_rate", self.learning_rate)?;
         config::in_range(C, "epsilon_start", 0.0, 1.0, self.epsilon_start)?;
-        config::in_range(C, "epsilon_end", 0.0, 1.0, self.epsilon_end)?;
+        // The schedule decays from `epsilon_start` down to `epsilon_end`, so
+        // the end is bounded above by the start, not by 1.
+        config::in_range(C, "epsilon_end", 0.0, self.epsilon_start, self.epsilon_end)?;
         config::in_range(C, "epsilon_decay", 0.0, 1.0, self.epsilon_decay)?;
         // `replay_buffer_capacity` carries no `config::` lines of its own: the
         // floor-and-ceiling predicate is single-sourced in
@@ -257,8 +254,16 @@ impl Validate for QrDqnTrainingConfig {
             field: "replay_buffer_capacity",
             ..e
         })?;
+        // A batch is sampled without replacement from what the buffer holds,
+        // so a batch larger than the buffer can never be drawn: `can_learn`
+        // stays false and the run finishes without one gradient update.
+        config::at_most(
+            C,
+            "batch_size",
+            self.batch_size,
+            self.replay_buffer_capacity,
+        )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
-        config::nonzero(C, "steps_per_episode", self.steps_per_episode)?;
         config::nonzero(C, "num_quantiles", self.num_quantiles)?;
         // `$\kappa$` is the *divisor* of Dabney et al. (2018) Eq. (10), so the whole open interval
         // is required — not the closed `$[0, \infty]$` an `in_range` would accept. `$\kappa = 0$`
@@ -579,5 +584,56 @@ mod tests {
         for (got, want) in v.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
         }
+    }
+
+    /// A batch larger than the buffer can never be sampled, so the agent
+    /// would run to the end without one update. Equal sizes are legal.
+    #[test]
+    fn rejects_a_batch_larger_than_the_replay_buffer() {
+        let err = QrDqnTrainingConfig {
+            batch_size: 64,
+            replay_buffer_capacity: 32,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.field, "batch_size");
+        assert!(matches!(
+            err.kind,
+            rlevo_core::config::ConstraintKind::TooLarge { max: 32, got: 64 }
+        ));
+        assert!(
+            QrDqnTrainingConfig {
+                batch_size: 32,
+                replay_buffer_capacity: 32,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    /// `epsilon_end` above `epsilon_start` pins epsilon at the end value from
+    /// the first decay: fully random for the whole run. Equal values are the
+    /// constant schedule and stay legal.
+    #[test]
+    fn rejects_an_epsilon_end_above_epsilon_start() {
+        let err = QrDqnTrainingConfig {
+            epsilon_start: 0.05,
+            epsilon_end: 1.0,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.field, "epsilon_end");
+        assert!(
+            QrDqnTrainingConfig {
+                epsilon_start: 0.3,
+                epsilon_end: 0.3,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }

@@ -89,9 +89,6 @@ pub struct DqnTrainingConfig {
     /// [`DqnAgent::learn_step`]: crate::algorithms::dqn::dqn_agent::DqnAgent::learn_step
     pub target_update: TargetUpdate,
 
-    /// The maximum number of steps allowed per episode.
-    pub steps_per_episode: usize,
-
     /// The maximum number of transitions to store in the replay buffer.
     ///
     /// Must be non-zero and at most
@@ -178,7 +175,6 @@ impl Default for DqnTrainingConfig {
             epsilon_end: 0.01,
             epsilon_decay: 0.995,
             target_update: TargetUpdate::polyak(0.005, 1),
-            steps_per_episode: 1000,
             replay_buffer_capacity: 10000,
             learning_starts: 1000,
             train_frequency: 4,
@@ -197,7 +193,9 @@ impl Validate for DqnTrainingConfig {
         config::in_range(C, "gamma", 0.0, 1.0, self.gamma)?;
         config::positive(C, "learning_rate", self.learning_rate)?;
         config::in_range(C, "epsilon_start", 0.0, 1.0, self.epsilon_start)?;
-        config::in_range(C, "epsilon_end", 0.0, 1.0, self.epsilon_end)?;
+        // The schedule decays from `epsilon_start` down to `epsilon_end`, so
+        // the end is bounded above by the start, not by 1.
+        config::in_range(C, "epsilon_end", 0.0, self.epsilon_start, self.epsilon_end)?;
         config::in_range(C, "epsilon_decay", 0.0, 1.0, self.epsilon_decay)?;
         // `replay_buffer_capacity` carries no `config::` lines of its own: the
         // floor-and-ceiling predicate is single-sourced in
@@ -215,8 +213,16 @@ impl Validate for DqnTrainingConfig {
             field: "replay_buffer_capacity",
             ..e
         })?;
+        // A batch is sampled without replacement from what the buffer holds,
+        // so a batch larger than the buffer can never be drawn: `can_learn`
+        // stays false and the run finishes without one gradient update.
+        config::at_most(
+            C,
+            "batch_size",
+            self.batch_size,
+            self.replay_buffer_capacity,
+        )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
-        config::nonzero(C, "steps_per_episode", self.steps_per_episode)?;
         if let Some(per) = &self.prioritized_replay {
             per.validate()?;
         }
@@ -356,5 +362,56 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    /// A batch larger than the buffer can never be sampled, so the agent
+    /// would run to the end without one update. Equal sizes are legal.
+    #[test]
+    fn rejects_a_batch_larger_than_the_replay_buffer() {
+        let err = DqnTrainingConfig {
+            batch_size: 64,
+            replay_buffer_capacity: 32,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.field, "batch_size");
+        assert!(matches!(
+            err.kind,
+            rlevo_core::config::ConstraintKind::TooLarge { max: 32, got: 64 }
+        ));
+        assert!(
+            DqnTrainingConfig {
+                batch_size: 32,
+                replay_buffer_capacity: 32,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    /// `epsilon_end` above `epsilon_start` pins epsilon at the end value from
+    /// the first decay: fully random for the whole run. Equal values are the
+    /// constant schedule and stay legal.
+    #[test]
+    fn rejects_an_epsilon_end_above_epsilon_start() {
+        let err = DqnTrainingConfig {
+            epsilon_start: 0.05,
+            epsilon_end: 1.0,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.field, "epsilon_end");
+        assert!(
+            DqnTrainingConfig {
+                epsilon_start: 0.3,
+                epsilon_end: 0.3,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }
