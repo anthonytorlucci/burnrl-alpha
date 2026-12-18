@@ -306,6 +306,26 @@ where
         self.policy_net.get()
     }
 
+    /// Checks a network output's atom axis against the config.
+    ///
+    /// The model and the config each state the atom count and nothing ties
+    /// them, so a mismatch would otherwise surface as a tensor shape error
+    /// from whichever operation first meets the support.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `logits` is not `(batch, actions, num_atoms)`.
+    fn assert_atom_count(&self, logits: &Tensor<3>) {
+        let [_, _, model_atoms] = logits.dims();
+        let num_atoms = self.config.num_atoms;
+        assert!(
+            model_atoms == num_atoms,
+            "C51Agent: the model outputs {model_atoms} atoms per action, but \
+             C51TrainingConfig::num_atoms is {num_atoms}; build the model with the config's \
+             atom count"
+        );
+    }
+
     /// Builds a fresh support tensor `[z_0, z_1, …, z_{N-1}]` on the
     /// requested backend and device. Small (N=51 default), so we prefer
     /// allocating on demand over storing a cached copy per backend flavour.
@@ -411,6 +431,7 @@ where
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
         let batched: Tensor<BS> = upload_one::<O, BS>(obs, &self.device);
         let logits: Tensor<3> = self.policy().forward(batched); // (1, A, N)
+        self.assert_atom_count(&logits);
         let probs: Tensor<3> = activation::softmax(logits, 2);
         let support: Tensor<1> = self.build_support(&self.device);
         let support_3d: Tensor<3> = support.unsqueeze::<3>(); // (1, 1, N)
@@ -456,6 +477,11 @@ where
     ///
     /// Counted and warned about, never substituted — see
     /// `act_greedy`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `net`'s output is not `(1, actions, num_atoms)` for the
+    /// config's `num_atoms`. The message names both counts.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24
@@ -469,6 +495,7 @@ where
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
         let batched: Tensor<BS> = upload_one::<O, BS>(obs, &self.plain_device);
         let logits: Tensor<3> = net.forward(batched); // (1, A, N)
+        self.assert_atom_count(&logits);
         let probs: Tensor<3> = activation::softmax(logits, 2);
         let support_3d: Tensor<3> = support.clone().unsqueeze::<3>(); // (1, 1, N)
         let q: Tensor<2> = (probs * support_3d).sum_dim(2).squeeze_dim::<2>(2); // (1, A)
@@ -711,6 +738,9 @@ where
     /// network, so a panic in any of them (a shape mismatch, a device error, a
     /// failed host read) leaves the agent fully usable.
     ///
+    /// Panics if the model's output is not `(batch, actions, num_atoms)` for
+    /// the config's `num_atoms`. The message names both counts.
+    ///
     /// # Errors
     ///
     /// Returns a [`PolyakError`] if the target soft-update finds a
@@ -786,6 +816,7 @@ where
         // --- Target (plain device, no autodiff) ---
         let support_inner: Tensor<1> = self.build_support(&plain);
         let next_logits_inner: Tensor<3> = self.target_net.forward(next_tensor_inner);
+        self.assert_atom_count(&next_logits_inner);
         let next_probs_all: Tensor<3> = activation::softmax(next_logits_inner, 2);
 
         let support_3d_inner: Tensor<3> = support_inner.clone().unsqueeze::<3>();
@@ -1192,6 +1223,61 @@ mod tests {
 
     /// The KL-priority feedback edge: a learn step rewrites the sampled
     /// transitions' priorities off the running-max seed, moving the total mass.
+    /// An agent whose config asks for three atoms more than `TestNet` emits.
+    #[allow(clippy::cast_precision_loss)]
+    fn agent_with_a_mismatched_atom_count() -> TestAgent {
+        let device = Device::flex();
+        let config = C51TrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            num_atoms: TEST_ATOMS + 3,
+            v_min: -1.0,
+            v_max: 1.0,
+            ..Default::default()
+        };
+        let mut agent: TestAgent =
+            C51Agent::new(TestNet::init(&device), config, device).expect("agent constructs");
+        for i in 0..4 {
+            let x = i as f32;
+            agent.remember(
+                TestObs([x, -x]),
+                &TestAction(i % TEST_ACTIONS),
+                1.0,
+                TestObs([x + 1.0, -x]),
+                EpisodeStatus::Running,
+            );
+        }
+        agent
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the model outputs 5 atoms per action, but C51TrainingConfig::num_atoms is 8"
+    )]
+    fn test_c51_learn_step_names_a_model_and_config_atom_mismatch() {
+        let mut agent = agent_with_a_mismatched_atom_count();
+        let _ = agent.learn_step(&mut StdRng::seed_from_u64(7));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the model outputs 5 atoms per action, but C51TrainingConfig::num_atoms is 8"
+    )]
+    fn test_c51_act_greedy_names_a_model_and_config_atom_mismatch() {
+        let agent = agent_with_a_mismatched_atom_count();
+        let _ = agent.act_greedy(&TestObs([0.0, 0.0]));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the model outputs 5 atoms per action, but C51TrainingConfig::num_atoms is 8"
+    )]
+    fn test_c51_act_greedy_with_names_a_model_and_config_atom_mismatch() {
+        let agent = agent_with_a_mismatched_atom_count();
+        let (net, support) = (agent.inference_net(), agent.inference_support());
+        let _ = agent.act_greedy_with(&net, &support, &TestObs([0.0, 0.0]));
+    }
+
     #[test]
     fn test_c51_priority_writeback_runs_after_learn_step() {
         let mut agent = primed_prioritized_agent();
