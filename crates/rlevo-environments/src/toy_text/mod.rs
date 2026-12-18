@@ -32,6 +32,9 @@ pub enum MapError {
     /// A tile character is not one of `'S'`, `'F'`, `'H'`, `'G'`.
     #[error("invalid tile {ch:?} at ({row}, {col})")]
     InvalidTile { row: usize, col: usize, ch: char },
+    /// The map has more cells than the observation's fixed shape can index.
+    #[error("map has {cells} cells, more than the {max} an observation can index")]
+    MapTooLarge { cells: usize, max: usize },
     /// Random map generation failed to produce a solvable map within the retry budget.
     #[error("failed to generate solvable random map within retry limit")]
     MaxRetriesExceeded,
