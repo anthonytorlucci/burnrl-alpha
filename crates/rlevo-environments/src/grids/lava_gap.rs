@@ -93,7 +93,7 @@ use super::core::{
 // `Rng` is the object-safe core trait in rand 0.10; the `random_range` sugar
 // lives on the blanket-implemented `RngExt`. The public bound stays
 // `R: Rng + ?Sized` per `rules.md` §8.
-use super::core::config_str::{parse_fields, parse_value};
+use crate::config_str::{parse_fields, parse_value};
 use rand::{Rng, RngExt as _, SeedableRng, rngs::StdRng};
 use rlevo_core::config::{self, ConfigError, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};

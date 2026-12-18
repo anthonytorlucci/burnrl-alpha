@@ -78,7 +78,6 @@
 //!
 //! [`FourRoomsEnv`]: https://minigrid.farama.org/environments/minigrid/FourRoomsEnv/
 
-use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     Visibility,
     action::GridAction,
@@ -93,6 +92,7 @@ use super::core::{
     reward::success_reward,
     state::GridState,
 };
+use crate::config_str::{parse_fields, parse_value};
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt as _, SeedableRng};
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};

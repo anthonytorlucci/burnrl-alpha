@@ -39,6 +39,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use crate::config_str::{parse_fields, parse_value};
+
 use rlevo_core::episode::EpisodeGuard;
 
 // ---------------------------------------------------------------------------
@@ -219,11 +221,15 @@ impl FromStr for KArmedBanditConfig {
     /// - `"500"` — a bare integer sets `max_steps`; other fields keep their defaults.
     /// - `"max_steps=500"` / `"seed=7"` — single key-value.
     /// - `"max_steps=500,seed=7"` — comma-separated key-value pairs.
+    /// - `"500,seed=7"` — the two forms mixed; only `max_steps` may be bare.
+    ///
+    /// An empty string is the default config.
     ///
     /// # Errors
     ///
-    /// Returns an error if the input matches none of the above, or if a
-    /// numeric value fails to parse.
+    /// Returns an error for a key other than `max_steps` or `seed`, a value
+    /// that does not parse, a second bare value, or a field given twice,
+    /// which would otherwise overwrite the first silently.
     ///
     /// # Examples
     ///
@@ -238,57 +244,20 @@ impl FromStr for KArmedBanditConfig {
     /// assert_eq!(c.seed, 7);
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-
-        // Bare integer → max_steps.
-        if let Ok(max_steps) = trimmed.parse::<usize>() {
-            return Ok(Self {
-                max_steps,
-                ..Self::default()
-            });
-        }
-
         let mut cfg = Self::default();
-        let mut saw_key = false;
-        for pair in trimmed.split(',') {
-            let pair = pair.trim();
-            if pair.is_empty() {
-                continue;
-            }
-            let Some(eq_pos) = pair.find('=') else {
-                return Err(format!(
-                    "Invalid KArmedBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-                ));
-            };
-            let key = pair[..eq_pos].trim();
-            let value_str = pair[eq_pos + 1..].trim();
+        parse_fields(s, &["max_steps"], |key, value| {
             match key {
-                "max_steps" => {
-                    cfg.max_steps = value_str
-                        .parse::<usize>()
-                        .map_err(|e| format!("Failed to parse max_steps value: {e}"))?;
-                }
-                "seed" => {
-                    cfg.seed = value_str
-                        .parse::<u64>()
-                        .map_err(|e| format!("Failed to parse seed value: {e}"))?;
-                }
+                "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                "seed" => cfg.seed = parse_value(key, value)?,
                 other => {
                     return Err(format!(
-                        "Unknown KArmedBanditConfig key {other:?} (expected max_steps or seed)"
+                        "unknown key `{other}` (expected max_steps or seed)"
                     ));
                 }
             }
-            saw_key = true;
-        }
-
-        if saw_key {
-            Ok(cfg)
-        } else {
-            Err(format!(
-                "Invalid KArmedBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-            ))
-        }
+            Ok(())
+        })?;
+        Ok(cfg)
     }
 }
 
@@ -354,7 +323,25 @@ impl<const K: usize> KArmedBandit<K> {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`]
     /// (`max_steps == 0`).
+    ///
+    /// # Build errors
+    ///
+    /// `K` must be at least 1. A bandit with no arm has no action to take,
+    /// so one is an error when the crate is built, naming the instantiation;
+    /// `cargo check` does not report it:
+    ///
+    /// ```compile_fail,E0080
+    /// use rlevo_environments::classic::bandit::{KArmedBandit, KArmedBanditConfig};
+    ///
+    /// let _ = KArmedBandit::<0>::with_config(KArmedBanditConfig::default());
+    /// ```
     pub fn with_config(config: KArmedBanditConfig) -> Result<Self, ConfigError> {
+        const {
+            assert!(
+                K > 0,
+                "a bandit needs at least one arm: K must be at least 1"
+            );
+        };
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let arm_means = sample_arm_means::<K>(&mut rng);
@@ -365,27 +352,6 @@ impl<const K: usize> KArmedBandit<K> {
             rng,
             arm_means,
         })
-    }
-
-    /// Inherent reset — clears episode state only.
-    ///
-    /// The fixed arm means (the bandit problem) are sampled once at
-    /// construction and **preserved** across resets, and the persistent RNG is
-    /// **not** re-seeded, so successive episodes draw independent reward
-    /// realisations from the same problem (per the host-RNG seeding convention,
-    /// `docs/rules.md` §8). For a reproducible problem, construct a fresh bandit
-    /// with the same seed.
-    ///
-    /// It is a non-trait entry point and returns no snapshot. Prefer the
-    /// [`Environment::reset`] trait method for new code — it returns a
-    /// [`Snapshot`] for composition with wrappers, and it is the method
-    /// generic code, the evaluation harness included, calls.
-    ///
-    /// The episode guard is re-opened here, so both reset lanes (this one and
-    /// [`Environment::reset`], which delegates to it) agree.
-    pub fn reset(&mut self) {
-        self.guard.reset();
-        self.steps = 0;
     }
 
     /// Pull `arm` and return a sampled reward from `N(q*(arm), 1)`.
@@ -467,8 +433,15 @@ impl<const K: usize> Environment for KArmedBandit<K> {
     type ObservationType = KArmedBanditObservation;
     type ActionType = KArmedBanditAction<K>;
 
+    /// Starts a new episode on the same problem.
+    ///
+    /// The arm means are sampled once, at construction, and kept across
+    /// resets, and the RNG is not re-seeded, so successive episodes draw
+    /// independent rewards from one problem. For a reproducible problem,
+    /// construct a fresh bandit with the same seed.
     fn reset(&mut self) -> Result<Snapshot<KArmedBanditObservation>, EnvironmentError> {
-        KArmedBandit::reset(self);
+        self.guard.reset();
+        self.steps = 0;
         Ok(Snapshot::running(
             KArmedBanditObservation,
             ScalarReward::default(),
@@ -871,29 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn inherent_reset_reopens_an_ended_episode() {
-        // `KArmedBandit::reset` is the inherent, non-trait reset; it must clear
-        // the guard too, or the two reset paths disagree.
-        let mut env = guard_env();
-        drive_to_end(&mut env);
-
-        KArmedBandit::reset(&mut env);
-        assert_eq!(
-            env.guard.status(),
-            EpisodeStatus::Running,
-            "the inherent reset must re-open the guard as well"
-        );
-        assert!(
-            <KArmedBandit<K> as Environment>::step(
-                &mut env,
-                KArmedBanditAction::<K>::from_index(0)
-            )
-            .is_ok(),
-            "the inherent reset must leave the environment steppable"
-        );
-    }
-
-    #[test]
     fn pull_records_the_same_status_the_trait_step_would() {
         // `pull` is unguarded on entry but shares `advance`, so it closes the
         // episode at exactly the same step count the trait `step` does.
@@ -1059,8 +1009,9 @@ mod tests {
 
     #[test]
     fn fromstr_invalid_format_errors() {
+        // A bare value is `max_steps`, so the error names that field.
         let err: String = "invalid".parse::<KArmedBanditConfig>().unwrap_err();
-        assert!(err.contains("Invalid KArmedBanditConfig format"));
+        assert!(err.starts_with("max_steps: "), "{err}");
     }
 
     #[test]
@@ -1074,13 +1025,40 @@ mod tests {
         let err: String = "max_steps=invalid"
             .parse::<KArmedBanditConfig>()
             .unwrap_err();
-        assert!(err.contains("Failed to parse max_steps value"));
+        assert!(err.starts_with("max_steps: "), "{err}");
     }
 
     #[test]
     fn fromstr_unknown_key_errors() {
         let err: String = "wrong_key=500".parse::<KArmedBanditConfig>().unwrap_err();
-        assert!(err.contains("Unknown KArmedBanditConfig key"));
+        assert!(err.contains("unknown key `wrong_key`"), "{err}");
+    }
+
+    #[test]
+    fn fromstr_refuses_a_field_given_twice() {
+        for s in [
+            "max_steps=1,max_steps=2",
+            "seed=1,seed=2,seed=3",
+            "5,max_steps=6",
+        ] {
+            let err: String = s.parse::<KArmedBanditConfig>().unwrap_err();
+            assert!(err.contains("given twice"), "{s:?} gave {err}");
+        }
+    }
+
+    #[test]
+    fn fromstr_takes_only_max_steps_by_position() {
+        let c: KArmedBanditConfig = "500,seed=7".parse().unwrap();
+        assert_eq!((c.max_steps, c.seed), (500, 7));
+        let err: String = "500,7".parse::<KArmedBanditConfig>().unwrap_err();
+        assert!(err.contains("unexpected positional value `7`"), "{err}");
+    }
+
+    #[test]
+    fn fromstr_reads_an_empty_string_as_the_default() {
+        let c: KArmedBanditConfig = "".parse().unwrap();
+        let default = KArmedBanditConfig::default();
+        assert_eq!((c.max_steps, c.seed), (default.max_steps, default.seed));
     }
 
     #[test]

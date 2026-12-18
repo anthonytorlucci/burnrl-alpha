@@ -106,7 +106,7 @@ use rand::seq::SliceRandom;
 // `Rng` is the trait bound (rules.md §8); `RngExt` carries `random_range`,
 // which rand 0.10 moved out of `Rng` into a blanket extension implemented for
 // every `R: Rng + ?Sized`. Imported anonymously — only its methods are wanted.
-use super::core::config_str::{parse_fields, parse_value};
+use crate::config_str::{parse_fields, parse_value};
 use rand::{Rng, RngExt as _, SeedableRng};
 use rlevo_core::config::{self, ConfigError, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};

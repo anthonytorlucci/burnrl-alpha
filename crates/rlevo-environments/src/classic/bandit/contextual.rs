@@ -43,6 +43,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use crate::config_str::{parse_fields, parse_value};
+
 use super::k_armed::KArmedBanditAction;
 use rlevo_core::episode::EpisodeGuard;
 
@@ -247,63 +249,27 @@ impl Validate for ContextualBanditConfig {
 ///
 /// # Errors
 ///
-/// Returns a `String` error if the input is neither a bare integer nor a
-/// comma-separated list of `key=value` pairs with keys `max_steps` and
-/// `seed`, or if any numeric value fails to parse.
+/// Returns a `String` error for a key other than `max_steps` or `seed`, a
+/// value that does not parse, a second bare value, or a field given twice,
+/// which would otherwise overwrite the first silently.
 impl FromStr for ContextualBanditConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-
-        if let Ok(max_steps) = trimmed.parse::<usize>() {
-            return Ok(Self {
-                max_steps,
-                ..Self::default()
-            });
-        }
-
         let mut cfg = Self::default();
-        let mut saw_key = false;
-        for pair in trimmed.split(',') {
-            let pair = pair.trim();
-            if pair.is_empty() {
-                continue;
-            }
-            let Some(eq_pos) = pair.find('=') else {
-                return Err(format!(
-                    "Invalid ContextualBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-                ));
-            };
-            let key = pair[..eq_pos].trim();
-            let value_str = pair[eq_pos + 1..].trim();
+        parse_fields(s, &["max_steps"], |key, value| {
             match key {
-                "max_steps" => {
-                    cfg.max_steps = value_str
-                        .parse::<usize>()
-                        .map_err(|e| format!("Failed to parse max_steps value: {e}"))?;
-                }
-                "seed" => {
-                    cfg.seed = value_str
-                        .parse::<u64>()
-                        .map_err(|e| format!("Failed to parse seed value: {e}"))?;
-                }
+                "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                "seed" => cfg.seed = parse_value(key, value)?,
                 other => {
                     return Err(format!(
-                        "Unknown ContextualBanditConfig key {other:?} (expected max_steps or seed)"
+                        "unknown key `{other}` (expected max_steps or seed)"
                     ));
                 }
             }
-            saw_key = true;
-        }
-
-        if saw_key {
-            Ok(cfg)
-        } else {
-            Err(format!(
-                "Invalid ContextualBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-            ))
-        }
+            Ok(())
+        })?;
+        Ok(cfg)
     }
 }
 
@@ -370,7 +336,39 @@ impl<const C: usize, const K: usize> ContextualBandit<C, K> {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`]
     /// (`max_steps == 0`).
+    ///
+    /// # Build errors
+    ///
+    /// `C`, the number of contexts, and `K`, the number of arms, must each be
+    /// at least 1. A bandit with no context has none to observe, and one
+    /// with no arm has no action to take, so either is an error when the
+    /// crate is built, naming the instantiation; `cargo check` does not
+    /// report it:
+    ///
+    /// ```compile_fail,E0080
+    /// use rlevo_environments::classic::bandit::{ContextualBandit, ContextualBanditConfig};
+    ///
+    /// let _ = ContextualBandit::<0, 3>::with_config(ContextualBanditConfig::default());
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use rlevo_environments::classic::bandit::{ContextualBandit, ContextualBanditConfig};
+    ///
+    /// let _ = ContextualBandit::<3, 0>::with_config(ContextualBanditConfig::default());
+    /// ```
     pub fn with_config(config: ContextualBanditConfig) -> Result<Self, ConfigError> {
+        const {
+            assert!(
+                K > 0,
+                "a bandit needs at least one arm: K must be at least 1"
+            );
+        };
+        const {
+            assert!(
+                C > 0,
+                "a contextual bandit needs at least one context: C must be at least 1"
+            );
+        };
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let arm_means = sample_arm_means::<C, K>(&mut rng);
@@ -932,7 +930,15 @@ mod tests {
     #[test]
     fn fromstr_unknown_key_errors() {
         let err: String = "wrong=1".parse::<ContextualBanditConfig>().unwrap_err();
-        assert!(err.contains("Unknown ContextualBanditConfig key"));
+        assert!(err.contains("unknown key `wrong`"), "{err}");
+    }
+
+    #[test]
+    fn fromstr_refuses_a_field_given_twice() {
+        for s in ["max_steps=1,max_steps=2", "seed=1,seed=2"] {
+            let err: String = s.parse::<ContextualBanditConfig>().unwrap_err();
+            assert!(err.contains("given twice"), "{s:?} gave {err}");
+        }
     }
 }
 
