@@ -13,8 +13,8 @@
 //! `$g$` ([`PendulumConfig::g`]). The angle `$\theta$` is measured from the
 //! **upward** vertical, so `$\theta = 0$` is upright (the unstable equilibrium
 //! to balance at) and `$\theta = \pm\pi$` hangs straight down. A continuous
-//! torque `$u \in [-u_\text{max}, u_\text{max}]$` ([`PendulumConfig::max_torque`])
-//! is applied at the pivot. The state is the 2-vector
+//! torque `$u \in [-u_\text{max}, u_\text{max}]$` is applied at the pivot, with
+//! `$u_\text{max} = 2$` fixed, as in Gymnasium. The state is the 2-vector
 //!
 //! ```math
 //! \mathbf{s} = \left(\theta,\; \frac{d\theta}{dt}\right).
@@ -29,8 +29,7 @@
 //! \frac{d^2\theta}{dt^2} = \frac{3 g}{2 l}\sin\theta + \frac{3}{m l^2}\,u,
 //! ```
 //!
-//! where `$u$` is the applied torque after clipping to
-//! `$[-u_\text{max}, u_\text{max}]$`. The `$\tfrac{3}{m l^2}$` factor is the
+//! where `$u$` is the applied torque. The `$\tfrac{3}{m l^2}$` factor is the
 //! reciprocal of the rod's moment of inertia about the pivot,
 //! `$I = \tfrac{1}{3} m l^2$`, and the gravitational term carries the matching
 //! `$\tfrac{3}{2}$`. This is evaluated each step in `Pendulum::step_dynamics`.
@@ -71,6 +70,15 @@
 //! The minimum per-step reward is `$-(\pi^2 + 0.1\,\omega_\text{max}^2 + 0.001\,u_\text{max}^2) \approx -16.27$`
 //! (hanging down, max speed, max torque); the maximum is `$0$` (perfectly
 //! upright, stationary, no torque).
+//!
+//! ## Invalid actions
+//!
+//! [`Pendulum::step`](Environment::step) returns
+//! [`EnvironmentError::InvalidAction`] for a torque that is non-finite or
+//! outside `$[-u_\text{max}, u_\text{max}]$`, and leaves the environment as it
+//! was. Gymnasium clips such a torque and carries on; here the range belongs
+//! to [`PendulumAction`] alone, and a `NaN` torque, which no clip removes,
+//! cannot reach the state.
 //!
 //! ## References
 //!
@@ -114,6 +122,9 @@ use serde::{Deserialize, Serialize};
 /// All defaults match Gymnasium `Pendulum-v1`. Override individual fields with
 /// struct update syntax or construct the whole struct directly.
 ///
+/// The torque range is not configurable: it is `[-2, 2]`, the range of
+/// [`PendulumAction`].
+///
 /// # Examples
 ///
 /// ```
@@ -127,8 +138,6 @@ use serde::{Deserialize, Serialize};
 pub struct PendulumConfig {
     /// Maximum angular velocity (rad/s). Default: `8.0`.
     pub max_speed: f32,
-    /// Maximum torque magnitude (`$\text{N}\cdot\text{m}$`). Default: `2.0`.
-    pub max_torque: f32,
     /// Integration time step (s). Default: `0.05`.
     pub dt: f32,
     /// Gravitational acceleration (`$\text{m/s}^2$`). Default: `10.0` (Gymnasium default).
@@ -145,7 +154,6 @@ impl Default for PendulumConfig {
     fn default() -> Self {
         Self {
             max_speed: 8.0,
-            max_torque: 2.0,
             dt: 0.05,
             g: 10.0,
             m: 1.0,
@@ -159,7 +167,6 @@ impl Validate for PendulumConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         const C: &str = "PendulumConfig";
         config::positive(C, "max_speed", f64::from(self.max_speed))?;
-        config::positive(C, "max_torque", f64::from(self.max_torque))?;
         config::positive(C, "dt", f64::from(self.dt))?;
         config::positive(C, "m", f64::from(self.m))?;
         config::positive(C, "l", f64::from(self.l))?;
@@ -171,25 +178,27 @@ impl Validate for PendulumConfig {
 // Action (newtype with invariant — spec B2)
 // ---------------------------------------------------------------------------
 
+/// Largest torque magnitude (`$\text{N}\cdot\text{m}$`) a [`PendulumAction`] may carry.
+const MAX_TORQUE: f32 = 2.0;
+
 /// Continuous torque action for [`Pendulum`].
 ///
-/// Construct via [`PendulumAction::new`] to enforce the `[-2, 2]` invariant.
-/// The environment additionally clips the torque to `[-max_torque, max_torque]`.
+/// A valid torque is finite and within `[-2, 2]`. [`PendulumAction::new`]
+/// checks that; [`ContinuousAction::from_slice`] does not, so
+/// [`Pendulum::step`](Environment::step) checks it again and rejects an
+/// invalid action.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PendulumAction(f32);
 
 impl PendulumAction {
     /// Construct, returning an error if `torque` is outside `[-2, 2]` or non-finite.
     ///
-    /// The bound `2.0` matches the default `max_torque`; environments with a
-    /// non-default `max_torque` will further clip the torque in `step`.
-    ///
     /// # Errors
     ///
     /// Returns [`InvalidActionError`] if `torque` is non-finite or its magnitude
     /// exceeds `2.0`.
     pub fn new(torque: f32) -> Result<Self, InvalidActionError> {
-        if torque.is_finite() && torque.abs() <= 2.0 {
+        if torque.is_finite() && torque.abs() <= MAX_TORQUE {
             Ok(Self(torque))
         } else {
             Err(InvalidActionError {
@@ -211,7 +220,7 @@ impl PendulumAction {
 
 impl Action for PendulumAction {
     fn is_valid(&self) -> bool {
-        self.0.is_finite() && self.0.abs() <= 2.0
+        self.0.is_finite() && self.0.abs() <= MAX_TORQUE
     }
 }
 
@@ -224,6 +233,10 @@ impl ContinuousAction for PendulumAction {
 
     /// Constructs a [`PendulumAction`] from a one-element slice.
     ///
+    /// The value is not checked: the result may fail
+    /// [`is_valid`](Action::is_valid), and [`Pendulum::step`](Environment::step)
+    /// rejects it if it does.
+    ///
     /// # Panics
     ///
     /// Panics if `values.len() != 1`.
@@ -235,11 +248,11 @@ impl ContinuousAction for PendulumAction {
 
 impl BoundedAction for PendulumAction {
     fn low() -> &'static [f32] {
-        &[-2.0]
+        &[-MAX_TORQUE]
     }
 
     fn high() -> &'static [f32] {
-        &[2.0]
+        &[MAX_TORQUE]
     }
 }
 
@@ -329,7 +342,7 @@ impl Pendulum {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
-    /// non-positive `max_speed`, `max_torque`, `dt`, mass, or length).
+    /// non-positive `max_speed`, `dt`, mass, or length).
     pub fn with_config(config: PendulumConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let rng = StdRng::seed_from_u64(config.seed);
@@ -373,12 +386,9 @@ impl Pendulum {
         PendulumState { theta, theta_dot }
     }
 
-    fn step_dynamics(
-        state: PendulumState,
-        torque: f32,
-        cfg: &PendulumConfig,
-    ) -> (PendulumState, f32) {
-        let u = torque.clamp(-cfg.max_torque, cfg.max_torque);
+    /// One step of the dynamics for a torque `u` that is already known to be
+    /// valid: nothing here clips it.
+    fn step_dynamics(state: PendulumState, u: f32, cfg: &PendulumConfig) -> (PendulumState, f32) {
         let theta_ddot =
             (3.0 * cfg.g / (2.0 * cfg.l)) * state.theta.sin() + (3.0 / (cfg.m * cfg.l * cfg.l)) * u;
 
@@ -459,18 +469,21 @@ impl Environment for Pendulum {
 
     /// Advances the simulation by one time step and returns the resulting snapshot.
     ///
-    /// Clips the torque to `[-max_torque, max_torque]`, integrates the equations
-    /// of motion with semi-implicit (symplectic) Euler, and clamps angular velocity to
-    /// `[-max_speed, max_speed]`. The episode never terminates; the snapshot is
-    /// always `Running`.
+    /// Integrates the equations of motion with semi-implicit (symplectic)
+    /// Euler and clamps angular velocity to `[-max_speed, max_speed]`. The
+    /// episode never terminates; the snapshot is always `Running`.
     ///
     /// # Errors
     ///
-    /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has
-    /// already ended — unreachable today, since Pendulum has no terminal
-    /// condition and the [`EpisodeGuard`] therefore never closes. The variant is
-    /// documented because it is the family-wide contract a future termination
-    /// rule would activate without touching this signature.
+    /// - [`EnvironmentError::InvalidAction`] if the torque is non-finite or
+    ///   outside `[-2, 2]`, which only an action built with
+    ///   [`ContinuousAction::from_slice`] can be. The environment is left as
+    ///   it was.
+    /// - [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has already
+    ///   ended — unreachable today, since Pendulum has no terminal condition
+    ///   and the [`EpisodeGuard`] therefore never closes. The variant is
+    ///   documented because it is the family-wide contract a future
+    ///   termination rule would activate without touching this signature.
     fn step(
         &mut self,
         action: PendulumAction,
@@ -480,6 +493,16 @@ impl Environment for Pendulum {
         // the check ahead of every mutation is what makes a rejected call a true
         // no-op on both the state and the RNG stream (ADR 0029).
         self.guard.check()?;
+
+        // The range is the action type's alone. `from_slice` checks nothing, and
+        // a `NaN` torque would pass through any clamp into the state for good,
+        // so an invalid action stops here, before anything changes.
+        if !action.is_valid() {
+            return Err(EnvironmentError::InvalidAction(format!(
+                "Pendulum torque must be finite and in [-{MAX_TORQUE}, {MAX_TORQUE}], got {}",
+                action.torque()
+            )));
+        }
 
         let (next_state, reward_f) = Self::step_dynamics(self.state, action.torque(), &self.config);
         self.state = next_state;
@@ -589,7 +612,7 @@ mod tests {
             theta: std::f32::consts::PI,
             theta_dot: cfg.max_speed,
         };
-        let (_, reward) = Pendulum::step_dynamics(state, cfg.max_torque, &cfg);
+        let (_, reward) = Pendulum::step_dynamics(state, MAX_TORQUE, &cfg);
         assert!(reward < -15.0, "expected ≈ -16.27, got {reward}");
     }
 
@@ -683,6 +706,72 @@ mod tests {
         assert!(
             env.step(action).is_ok(),
             "stepping after reset must still succeed"
+        );
+    }
+
+    /// `from_slice` checks nothing, so `step` is where an invalid torque
+    /// stops. Each of these poisoned or mis-scaled the step before.
+    #[test]
+    fn step_rejects_an_invalid_torque() {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.000_000_2,
+            -2.000_000_2,
+            1e30,
+        ] {
+            let mut env = default_env();
+            env.reset().unwrap();
+            let action = PendulumAction::from_slice(&[bad]);
+            assert!(!action.is_valid(), "{bad} must not be a valid torque");
+            match env.step(action) {
+                Err(EnvironmentError::InvalidAction(message)) => {
+                    assert!(message.contains("Pendulum"), "{message}");
+                }
+                other => panic!("torque {bad}: expected InvalidAction, got {other:?}"),
+            }
+        }
+    }
+
+    /// The bounds `BoundedAction` reports are themselves valid actions, so an
+    /// agent that scales its output to `low()..=high()` is never rejected.
+    #[test]
+    fn step_accepts_the_reported_bounds() {
+        for bound in [PendulumAction::low(), PendulumAction::high()] {
+            let mut env = default_env();
+            env.reset().unwrap();
+            let snap = env
+                .step(PendulumAction::from_slice(bound))
+                .expect("a bound is a valid torque");
+            assert!(snap.reward.value().is_finite());
+        }
+    }
+
+    /// A rejected step changes nothing: the step after it is the step a twin
+    /// that never saw the bad action takes, and so is the reset after that,
+    /// which draws from the RNG stream.
+    #[test]
+    fn a_rejected_step_leaves_the_environment_untouched() {
+        let mut env = default_env();
+        let mut twin = default_env();
+        env.reset().unwrap();
+        twin.reset().unwrap();
+        let action = PendulumAction::new(0.5).unwrap();
+        env.step(action).unwrap();
+        twin.step(action).unwrap();
+
+        assert!(env.step(PendulumAction::from_slice(&[f32::NAN])).is_err());
+        assert_eq!(env.state, twin.state);
+        assert_eq!(env.steps, twin.steps);
+
+        let after = env.step(action).unwrap();
+        let expected = twin.step(action).unwrap();
+        assert_eq!(after.observation, expected.observation);
+        assert_eq!(after.reward.value(), expected.reward.value());
+        assert_eq!(
+            env.reset().unwrap().observation,
+            twin.reset().unwrap().observation
         );
     }
 

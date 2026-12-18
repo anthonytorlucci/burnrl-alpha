@@ -22,9 +22,9 @@
 //! ```
 //!
 //! the car's position and velocity. Unlike the discrete variant, the agent
-//! supplies a **continuous** force `$a \in [-1, 1]$` (the action bounds
-//! [`MountainCarContinuousConfig::action_bounds`]) scaled by a power coefficient
-//! `$P$` ([`MountainCarContinuousConfig::power`]).
+//! supplies a **continuous** force `$a \in [-1, 1]$` (a fixed range, as in
+//! Gymnasium, and the range of [`MountainCarContinuousAction`]) scaled by a
+//! power coefficient `$P$` ([`MountainCarContinuousConfig::power`]).
 //!
 //! ## Equations of motion
 //!
@@ -36,7 +36,7 @@
 //! ```math
 //! \begin{aligned}
 //! v_{t+1} &= \operatorname{clip}\!\Big(
-//!            v_t + P\,\operatorname{clip}(a, -1, 1) - g\cos(3 x_t),\;
+//!            v_t + P\,a - g\cos(3 x_t),\;
 //!            -v_{\max},\; v_{\max} \Big), \\[4pt]
 //! x_{t+1} &= \operatorname{clip}\!\big( x_t + v_{t+1},\; x_{\min},\; x_{\max} \big).
 //! \end{aligned}
@@ -62,8 +62,8 @@
 //! ```
 //!
 //! where `$[\cdot]$` is the Iverson bracket (`$1$` if the goal condition holds,
-//! else `$0$`) and `$a$` is the **raw** action (squared *before* clipping, as in
-//! Gymnasium). So a non-terminal step scores `$-0.1\,a^2 \le 0$` and the
+//! else `$0$`) and `$a$` is the action. So a non-terminal step scores
+//! `$-0.1\,a^2 \in [-0.1, 0]$` and the
 //! terminal step adds `$+100$`. A zero-force policy scores `$0$` every step; the
 //! agent must accept temporary control cost to earn the goal bonus. The two
 //! components are also exposed by the keys [`REWARD_CTRL`] and [`REWARD_GOAL`].
@@ -71,6 +71,16 @@
 //! Termination ends the episode: a further [`Environment::step`] returns
 //! [`EnvironmentError::StepAfterEpisodeEnd`] rather than paying the `$+100$`
 //! bonus a second time — call [`Environment::reset`] first.
+//!
+//! ## Invalid actions
+//!
+//! [`Environment::step`] returns [`EnvironmentError::InvalidAction`] for a
+//! force that is non-finite or outside `$[-1, 1]$`, and leaves the environment
+//! as it was. Gymnasium clips such a force for the physics and charges the
+//! control cost on the unclipped value; here the range belongs to
+//! [`MountainCarContinuousAction`] alone, so the force that moves the car is
+//! the force that is charged, and a `NaN` force, which no clip removes, cannot
+//! reach the state.
 //!
 //! ## Step limit
 //!
@@ -142,9 +152,7 @@ pub const REWARD_GOAL: &str = "goal";
 /// ```
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MountainCarContinuousConfig {
-    /// Inclusive valid action bounds `[min, max]`. Default: `[-1.0, 1.0]`.
-    pub action_bounds: Bounds,
-    /// Power multiplier applied to the clamped force. Default: `0.0015`.
+    /// Power multiplier applied to the force. Default: `0.0015`.
     pub power: f32,
     /// Goal position (m). Default: `0.45`.
     pub goal_position: f32,
@@ -161,7 +169,6 @@ pub struct MountainCarContinuousConfig {
 impl Default for MountainCarContinuousConfig {
     fn default() -> Self {
         Self {
-            action_bounds: Bounds::new(-1.0, 1.0),
             power: 0.0015,
             goal_position: 0.45,
             goal_velocity: 0.0,
@@ -192,11 +199,16 @@ impl Validate for MountainCarContinuousConfig {
 // Action (newtype with invariant — spec B2)
 // ---------------------------------------------------------------------------
 
+/// Largest force magnitude a [`MountainCarContinuousAction`] may carry.
+const MAX_FORCE: f32 = 1.0;
+
 /// Continuous action for [`MountainCarContinuous`].
 ///
-/// Construct via [`MountainCarContinuousAction::new`] to enforce the
-/// `[-1, 1]` invariant at the boundary. The environment additionally
-/// clamps the force before applying it.
+/// A valid force is finite and within `[-1, 1]`.
+/// [`MountainCarContinuousAction::new`] checks that;
+/// [`ContinuousAction::from_slice`] does not, so
+/// [`MountainCarContinuous::step`](Environment::step) checks it again and
+/// rejects an invalid action.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MountainCarContinuousAction(f32);
 
@@ -208,7 +220,7 @@ impl MountainCarContinuousAction {
     /// Returns [`InvalidActionError`] if `force` is outside `[-1.0, 1.0]` or is
     /// `NaN` / infinite.
     pub fn new(force: f32) -> Result<Self, InvalidActionError> {
-        if force.is_finite() && (-1.0..=1.0).contains(&force) {
+        if force.is_finite() && force.abs() <= MAX_FORCE {
             Ok(Self(force))
         } else {
             Err(InvalidActionError {
@@ -223,7 +235,7 @@ impl MountainCarContinuousAction {
         self.0
     }
 
-    /// Unchecked construction for internal use (value already clamped).
+    /// Unchecked construction: the result may fail [`Action::is_valid`].
     fn unchecked(force: f32) -> Self {
         Self(force)
     }
@@ -231,7 +243,7 @@ impl MountainCarContinuousAction {
 
 impl Action for MountainCarContinuousAction {
     fn is_valid(&self) -> bool {
-        self.0.is_finite() && self.0.abs() <= 1.0
+        self.0.is_finite() && self.0.abs() <= MAX_FORCE
     }
 }
 
@@ -243,6 +255,11 @@ impl ContinuousAction for MountainCarContinuousAction {
     }
 
     /// Constructs a [`MountainCarContinuousAction`] from a one-element slice.
+    ///
+    /// The value is not checked: the result may fail
+    /// [`is_valid`](Action::is_valid), and
+    /// [`MountainCarContinuous::step`](Environment::step) rejects it if it
+    /// does.
     ///
     /// # Panics
     ///
@@ -259,11 +276,11 @@ impl ContinuousAction for MountainCarContinuousAction {
 
 impl BoundedAction for MountainCarContinuousAction {
     fn low() -> &'static [f32] {
-        &[-1.0]
+        &[-MAX_FORCE]
     }
 
     fn high() -> &'static [f32] {
-        &[1.0]
+        &[MAX_FORCE]
     }
 }
 
@@ -373,13 +390,14 @@ impl MountainCarContinuous {
         }
     }
 
+    /// One step of the physics for a `force` that is already known to be
+    /// valid: nothing here clips it.
     fn apply_physics(
         state: MountainCarContinuousState,
         force: f32,
         cfg: &MountainCarContinuousConfig,
     ) -> MountainCarContinuousState {
-        let clamped = cfg.action_bounds.clamp(force);
-        let mut vel = state.velocity + clamped * cfg.power - 0.0025 * (3.0 * state.position).cos();
+        let mut vel = state.velocity + force * cfg.power - 0.0025 * (3.0 * state.position).cos();
         vel = vel.clamp(-cfg.max_speed, cfg.max_speed);
         let mut pos = state.position + vel;
         pos = cfg.pos_bounds.clamp(pos);
@@ -456,16 +474,20 @@ impl Environment for MountainCarContinuous {
 
     /// Advances the simulation by one time step and returns the resulting snapshot.
     ///
-    /// Clamps the force to `action_bounds`, integrates physics
+    /// Integrates physics
     /// (velocity → clamp → position → left-wall inelastic collision), then
     /// computes `$\text{reward} = -0.1 \cdot \text{force}^2 + 100 \cdot \text{goal\_reached}$`. The episode
     /// terminates when `$\text{position} \geq \text{goal\_position}$` and `$\text{velocity} \geq \text{goal\_velocity}$`.
     ///
     /// # Errors
     ///
-    /// Returns [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has
-    /// already ended; call [`reset`](Environment::reset) first. The physics
-    /// themselves are infallible.
+    /// - [`EnvironmentError::StepAfterEpisodeEnd`] if the episode has already
+    ///   ended; call [`reset`](Environment::reset) first. It is reported ahead
+    ///   of an invalid action.
+    /// - [`EnvironmentError::InvalidAction`] if the force is non-finite or
+    ///   outside `[-1, 1]`, which only an action built with
+    ///   [`ContinuousAction::from_slice`] can be. The environment is left as
+    ///   it was.
     fn step(
         &mut self,
         action: MountainCarContinuousAction,
@@ -474,6 +496,17 @@ impl Environment for MountainCarContinuous {
         // a rejected call leaves position, velocity, step count and the RNG
         // stream exactly as the terminal step left them (ADR 0029).
         self.guard.check()?;
+
+        // The range is the action type's alone. `from_slice` checks nothing; a
+        // `NaN` force would pass through any clamp into the state for good, and
+        // a large one would overflow the control cost to `-inf`. An invalid
+        // action stops here, before anything changes.
+        if !action.is_valid() {
+            return Err(EnvironmentError::InvalidAction(format!(
+                "MountainCarContinuous force must be finite and in [-{MAX_FORCE}, {MAX_FORCE}], got {}",
+                action.force()
+            )));
+        }
 
         let force = action.force();
         self.state = Self::apply_physics(self.state, force, &self.config);
@@ -667,6 +700,93 @@ mod tests {
             "expected large positive reward, got {}",
             snap.reward.0
         );
+    }
+
+    /// `from_slice` checks nothing, so `step` is where an invalid force
+    /// stops. `NaN` poisoned the state before; `1e30` returned a reward of
+    /// `-inf`; `1.5` moved the car as `1.0` and was charged as `1.5`.
+    #[test]
+    fn step_rejects_an_invalid_force() {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.000_000_1,
+            -1.000_000_1,
+            1.5,
+            1e30,
+        ] {
+            let mut env = default_env();
+            env.reset().unwrap();
+            let action = MountainCarContinuousAction::from_slice(&[bad]);
+            assert!(!action.is_valid(), "{bad} must not be a valid force");
+            match env.step(action) {
+                Err(EnvironmentError::InvalidAction(message)) => {
+                    assert!(message.contains("MountainCarContinuous"), "{message}");
+                }
+                other => panic!("force {bad}: expected InvalidAction, got {other:?}"),
+            }
+        }
+    }
+
+    /// The bounds `BoundedAction` reports are themselves valid actions, so an
+    /// agent that scales its output to `low()..=high()` is never rejected.
+    #[test]
+    fn step_accepts_the_reported_bounds() {
+        for bound in [
+            MountainCarContinuousAction::low(),
+            MountainCarContinuousAction::high(),
+        ] {
+            let mut env = default_env();
+            env.reset().unwrap();
+            let snap = env
+                .step(MountainCarContinuousAction::from_slice(bound))
+                .expect("a bound is a valid force");
+            assert!((snap.reward.0 + 0.1).abs() < 1e-6, "{}", snap.reward.0);
+        }
+    }
+
+    /// A rejected step changes nothing: the step after it is the step a twin
+    /// that never saw the bad action takes, and so is the reset after that,
+    /// which draws from the RNG stream.
+    #[test]
+    fn a_rejected_step_leaves_the_environment_untouched() {
+        let mut env = default_env();
+        let mut twin = default_env();
+        env.reset().unwrap();
+        twin.reset().unwrap();
+        let action = MountainCarContinuousAction::new(0.5).unwrap();
+        env.step(action).unwrap();
+        twin.step(action).unwrap();
+
+        assert!(
+            env.step(MountainCarContinuousAction::from_slice(&[f32::NAN]))
+                .is_err()
+        );
+        assert_eq!(env.state, twin.state);
+        assert_eq!(env.steps, twin.steps);
+
+        let after = env.step(action).unwrap();
+        let expected = twin.step(action).unwrap();
+        assert_eq!(after.observation, expected.observation);
+        assert_eq!(after.reward.0, expected.reward.0);
+        assert_eq!(
+            env.reset().unwrap().observation,
+            twin.reset().unwrap().observation
+        );
+    }
+
+    /// The episode being over is a fact about the call sequence, so it is
+    /// reported ahead of a malformed action.
+    #[test]
+    fn a_finished_episode_is_reported_ahead_of_an_invalid_force() {
+        let mut env = default_env();
+        let terminal = drive_to_goal(&mut env);
+        assert!(terminal.status.is_terminated());
+        assert!(matches!(
+            env.step(MountainCarContinuousAction::from_slice(&[f32::NAN])),
+            Err(EnvironmentError::StepAfterEpisodeEnd { .. })
+        ));
     }
 
     #[test]
