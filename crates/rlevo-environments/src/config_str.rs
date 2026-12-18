@@ -1,12 +1,14 @@
-//! The one parser behind every grid config's [`FromStr`].
+//! The one parser behind the [`FromStr`] of every grid and bandit config.
 //!
-//! A grid config string is a comma-separated list of fields. A field is
+//! A config string is a comma-separated list of fields. A field is
 //! either `key=value` or a bare value, and the two forms may be mixed:
 //! `"9,seed=1,100"` is `size=9`, `seed=1`, `max_steps=100` for a config
 //! whose positional order is `size, max_steps, seed`.
 //!
 //! Each config supplies only its positional order and one function that
-//! applies a named field. Splitting, slot counting and the
+//! applies a named field. A grid config takes every field by position; a
+//! bandit config takes only `max_steps`, so `"500"` and `"500,seed=7"` parse
+//! and `"500,7"` does not. Splitting, slot counting and the
 //! field-given-twice rule live here, once, so they cannot drift apart
 //! between the environments.
 

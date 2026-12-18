@@ -53,6 +53,8 @@ use std::f32::consts::TAU;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use crate::config_str::{parse_fields, parse_value};
+
 use super::k_armed::{KArmedBanditAction, KArmedBanditObservation};
 use rlevo_core::episode::EpisodeGuard;
 
@@ -101,73 +103,29 @@ impl Validate for AdversarialBanditConfig {
 ///
 /// # Errors
 ///
-/// Returns a `String` error if the input is neither a bare integer nor a
-/// comma-separated list of `key=value` pairs with keys `max_steps`, `seed`,
-/// `period`, and `amplitude`, or if any numeric value fails to parse.
+/// Returns a `String` error for a key other than `max_steps`, `seed`, `period` or `amplitude`, a
+/// value that does not parse, a second bare value, or a field given twice,
+/// which would otherwise overwrite the first silently.
 impl FromStr for AdversarialBanditConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-
-        if let Ok(max_steps) = trimmed.parse::<usize>() {
-            return Ok(Self {
-                max_steps,
-                ..Self::default()
-            });
-        }
-
         let mut cfg = Self::default();
-        let mut saw_key = false;
-        for pair in trimmed.split(',') {
-            let pair = pair.trim();
-            if pair.is_empty() {
-                continue;
-            }
-            let Some(eq_pos) = pair.find('=') else {
-                return Err(format!(
-                    "Invalid AdversarialBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-                ));
-            };
-            let key = pair[..eq_pos].trim();
-            let value_str = pair[eq_pos + 1..].trim();
+        parse_fields(s, &["max_steps"], |key, value| {
             match key {
-                "max_steps" => {
-                    cfg.max_steps = value_str
-                        .parse::<usize>()
-                        .map_err(|e| format!("Failed to parse max_steps value: {e}"))?;
-                }
-                "seed" => {
-                    cfg.seed = value_str
-                        .parse::<u64>()
-                        .map_err(|e| format!("Failed to parse seed value: {e}"))?;
-                }
-                "period" => {
-                    cfg.period = value_str
-                        .parse::<usize>()
-                        .map_err(|e| format!("Failed to parse period value: {e}"))?;
-                }
-                "amplitude" => {
-                    cfg.amplitude = value_str
-                        .parse::<f32>()
-                        .map_err(|e| format!("Failed to parse amplitude value: {e}"))?;
-                }
+                "max_steps" => cfg.max_steps = parse_value(key, value)?,
+                "seed" => cfg.seed = parse_value(key, value)?,
+                "period" => cfg.period = parse_value(key, value)?,
+                "amplitude" => cfg.amplitude = parse_value(key, value)?,
                 other => {
                     return Err(format!(
-                        "Unknown AdversarialBanditConfig key {other:?} (expected max_steps, seed, period, or amplitude)"
+                        "unknown key `{other}` (expected max_steps, seed, period, or amplitude)"
                     ));
                 }
             }
-            saw_key = true;
-        }
-
-        if saw_key {
-            Ok(cfg)
-        } else {
-            Err(format!(
-                "Invalid AdversarialBanditConfig format. Expected either a number or 'key=value' pairs, got: {s}"
-            ))
-        }
+            Ok(())
+        })?;
+        Ok(cfg)
     }
 }
 
@@ -242,7 +200,25 @@ impl<const K: usize> AdversarialBandit<K> {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (e.g.
     /// `max_steps == 0`, `period == 0`, or non-positive `amplitude`).
+    ///
+    /// # Build errors
+    ///
+    /// `K` must be at least 1. A bandit with no arm has no action to take,
+    /// so one is an error when the crate is built, naming the instantiation;
+    /// `cargo check` does not report it:
+    ///
+    /// ```compile_fail,E0080
+    /// use rlevo_environments::classic::bandit::{AdversarialBandit, AdversarialBanditConfig};
+    ///
+    /// let _ = AdversarialBandit::<0>::with_config(AdversarialBanditConfig::default());
+    /// ```
     pub fn with_config(config: AdversarialBanditConfig) -> Result<Self, ConfigError> {
+        const {
+            assert!(
+                K > 0,
+                "a bandit needs at least one arm: K must be at least 1"
+            );
+        };
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let phases = sample_phases::<K>(&mut rng, config.period.max(1));
@@ -262,9 +238,16 @@ impl<const K: usize> AdversarialBandit<K> {
     }
 
     /// Compute the deterministic reward for `arm` at step index `t`.
+    ///
+    /// The step is reduced modulo the period as an integer, before any cast.
+    /// An `f32` holds every integer only up to `2^24`, so a cast of the raw
+    /// step loses the fraction of a cycle that the cosine reads, and the
+    /// schedule stops being periodic long before that.
     fn reward_at(&self, arm: usize, t: usize) -> f32 {
-        let period = self.config.period.max(1) as f32;
-        let theta = TAU * ((t + self.phases[arm]) as f32) / period;
+        let period = self.config.period.max(1);
+        // `phases[arm] < period`, so the sum cannot overflow for any `t`.
+        let cycle_step = (t % period + self.phases[arm]) % period;
+        let theta = TAU * (cycle_step as f32) / (period as f32);
         self.config.amplitude * 0.5 * (1.0 + theta.cos())
     }
 }
@@ -448,6 +431,59 @@ mod tests {
         assert!((r0 - r10).abs() < 1e-5);
     }
 
+    /// The schedule is a function of the step modulo the period, at any step.
+    /// The starts are past the point where an `f32` stops holding every
+    /// integer, and the last is the largest step there is.
+    #[test]
+    fn reward_schedule_is_periodic_at_any_step() {
+        for period in [1_usize, 7, 10, 1000] {
+            let env = AdversarialBandit::<K>::with_config(AdversarialBanditConfig {
+                period,
+                ..AdversarialBanditConfig::default()
+            })
+            .expect("valid config");
+            for start in [
+                100_000_usize,
+                16_777_217,
+                4_000_000_000,
+                usize::MAX - 2 * period,
+            ] {
+                for arm in 0..K {
+                    for offset in 0..period.min(25) {
+                        let t = start + offset;
+                        assert_eq!(
+                            env.reward_at(arm, t).to_bits(),
+                            env.reward_at(arm, t % period).to_bits(),
+                            "arm {arm}, period {period}, step {t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first cycle is what it was before the step was reduced: the
+    /// closed form, to `f32` round-off.
+    #[test]
+    fn reward_schedule_follows_the_cosine_over_the_first_cycle() {
+        let env = AdversarialBandit::<K>::with_config(AdversarialBanditConfig {
+            period: 10,
+            ..AdversarialBanditConfig::default()
+        })
+        .expect("valid config");
+        for arm in 0..K {
+            for t in 0..10_usize {
+                let step = (t + env.phases[arm]) as f64;
+                let exact = f64::midpoint(1.0, (std::f64::consts::TAU * step / 10.0).cos());
+                let got = f64::from(env.reward_at(arm, t));
+                assert!(
+                    (got - exact).abs() < 1e-5,
+                    "arm {arm}, step {t}: {got} vs {exact}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn environment_step_truncates_at_max_steps() {
         let mut env = AdversarialBandit::<K>::with_config(AdversarialBanditConfig {
@@ -601,7 +637,19 @@ mod tests {
     #[test]
     fn fromstr_unknown_key_errors() {
         let err: String = "wrong=1".parse::<AdversarialBanditConfig>().unwrap_err();
-        assert!(err.contains("Unknown AdversarialBanditConfig key"));
+        assert!(err.contains("unknown key `wrong`"), "{err}");
+    }
+
+    #[test]
+    fn fromstr_refuses_a_field_given_twice() {
+        for s in [
+            "period=3,period=9",
+            "amplitude=1,amplitude=2",
+            "7,max_steps=8",
+        ] {
+            let err: String = s.parse::<AdversarialBanditConfig>().unwrap_err();
+            assert!(err.contains("given twice"), "{s:?} gave {err}");
+        }
     }
 }
 

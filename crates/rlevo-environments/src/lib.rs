@@ -88,6 +88,7 @@ pub mod landscapes {
 }
 pub mod box2d;
 pub mod classic;
+mod config_str;
 pub mod direction;
 #[cfg(test)]
 mod episode;

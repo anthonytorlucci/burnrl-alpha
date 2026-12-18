@@ -227,7 +227,6 @@
 //! [`Ball`]: super::core::entity::Entity::Ball
 //! [`Color::Green`]: super::core::color::Color::Green
 
-use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     VIEW_SIZE, Visibility,
     action::GridAction,
@@ -244,6 +243,7 @@ use super::core::{
     reward::success_reward,
     state::GridState,
 };
+use crate::config_str::{parse_fields, parse_value};
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};

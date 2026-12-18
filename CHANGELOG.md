@@ -171,6 +171,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **The four bandits refuse degenerate input, and `KArmedBandit` has one
+  `reset`** (`rlevo_environments::classic::bandit`).
+  - A bandit with no arm does not build. `KArmedBandit::<0>`,
+    `NonStationaryBandit::<0>` and `AdversarialBandit::<0>` used to
+    construct and reset to a running episode that no action could step;
+    `ContextualBandit::<0, K>` panicked inside `rand`. `K == 0`, and
+    `C == 0` on the contextual bandit, is now a build error naming the
+    instantiation, which `cargo check` does not report.
+  - A config string that gives a field twice is an error.
+    `"max_steps=1,max_steps=2"` used to parse to the second value. The
+    four configs now parse through the parser the grid configs use, so
+    `"500,seed=7"` parses, an empty string is the default config, and the
+    error messages are that parser's: ``unknown key `x` ``,
+    `max_steps: invalid digit found in string`.
+  - The inherent `KArmedBandit::reset`, which returned `()`, is removed.
+    On a concrete bandit `env.reset()` resolved to it ahead of
+    `Environment::reset` and gave no snapshot. Bring `Environment` into
+    scope and call the trait method, which does the same and returns one.
+  - `AdversarialBandit`'s reward is periodic at every step. The step was
+    cast to `f32` before it was divided by the period, so the reward
+    drifted from the schedule as an episode ran: by 0.003 at step 100,000
+    and 0.03 at step 1,000,000 with the default period of 10, on a reward
+    in `[0, 1]`. The step is now reduced modulo the period first. Rewards
+    in the first cycles change by `f32` round-off at most.
 - **`AgentState::carrying` is private, and `Color::ascii` is removed**
   (`rlevo_environments::grids::core`). Read the hand with
   `AgentState::carrying()`; change it with `pick_up(item)`, which refuses an

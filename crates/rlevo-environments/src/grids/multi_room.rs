@@ -60,7 +60,6 @@
 //!
 //! [`MultiRoomEnv`]: https://minigrid.farama.org/environments/minigrid/MultiRoomEnv/
 
-use super::core::config_str::{parse_fields, parse_value};
 use super::core::{
     Visibility,
     action::GridAction,
@@ -77,6 +76,7 @@ use super::core::{
     reward::success_reward,
     state::GridState,
 };
+use crate::config_str::{parse_fields, parse_value};
 use rlevo_core::config::{self, ConfigError, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 use rlevo_core::episode::EpisodeGuard;

@@ -39,7 +39,6 @@
 pub mod action;
 pub mod agent;
 pub mod color;
-pub(crate) mod config_str;
 pub mod dynamics;
 pub mod entity;
 pub mod grid;
