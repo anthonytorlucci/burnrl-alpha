@@ -580,7 +580,7 @@ impl UnlockPickupEnv {
     }
 
     fn has_target(&self) -> bool {
-        self.state.agent.carrying == Some(self.layout.target)
+        self.state.agent.carrying() == Some(self.layout.target)
     }
 }
 
@@ -926,7 +926,8 @@ mod tests {
                         agent.y
                     );
                     assert_eq!(
-                        agent.carrying, None,
+                        agent.carrying(),
+                        None,
                         "{where_}: a fresh agent carries nothing"
                     );
                 }
@@ -1328,7 +1329,7 @@ mod tests {
                     cells.push(grid.get(x, y));
                 }
             }
-            (agent.x, agent.y, agent.direction, agent.carrying, cells)
+            (agent.x, agent.y, agent.direction, agent.carrying(), cells)
         }
 
         if solved(&state.agent) {
@@ -1393,7 +1394,7 @@ mod tests {
             env.reset().expect("reset");
 
             let key = Entity::Key(env.door_color());
-            let to_key = plan(env.state(), &|agent| agent.carrying == Some(key))
+            let to_key = plan(env.state(), &|agent| agent.carrying() == Some(key))
                 .unwrap_or_else(|| panic!("size {size}: no route to the key:\n{}", env.ascii()));
             let snap = run(&mut env, &to_key);
             assert!(
@@ -1401,10 +1402,10 @@ mod tests {
                 "size {size}: picking up the key is not the mission"
             );
             assert_eq!(f32::from(snap.reward), 0.0);
-            assert_eq!(env.state().agent.carrying, Some(key));
+            assert_eq!(env.state().agent.carrying(), Some(key));
 
             let target = env.target();
-            let to_box = plan(env.state(), &|agent| agent.carrying == Some(target))
+            let to_box = plan(env.state(), &|agent| agent.carrying() == Some(target))
                 .unwrap_or_else(|| panic!("size {size}: no route to the box:\n{}", env.ascii()));
             let snap = run(&mut env, &to_box);
             assert!(
@@ -1413,7 +1414,7 @@ mod tests {
             );
             let reward = f32::from(snap.reward);
             assert!(reward > 0.0, "size {size}: reward was {reward}");
-            assert_eq!(env.state().agent.carrying, Some(target));
+            assert_eq!(env.state().agent.carrying(), Some(target));
         }
     }
 
@@ -1438,7 +1439,7 @@ mod tests {
         env.step(GridAction::Pickup).unwrap();
         assert_eq!(env.steps(), 2);
         env.reset().unwrap();
-        assert_eq!(env.state().agent.carrying, None);
+        assert_eq!(env.state().agent.carrying(), None);
         assert_eq!(env.steps(), 0);
     }
 
@@ -1560,7 +1561,7 @@ mod tests {
     /// The box in the agent's hand reaches the agent's own observation cell.
     ///
     /// This environment's success gate is `has_target` (`:593`):
-    /// `self.state.agent.carrying == Some(self.layout.target)`. The entire
+    /// `self.state.agent.carrying() == Some(self.layout.target)`. The entire
     /// reward-relevant state therefore lives in the *hand*, not on the board —
     /// and the `Pickup` that wins the episode simultaneously erases the box from
     /// the grid. `AgentState.carrying` used to stop at the agent struct:
@@ -1589,7 +1590,7 @@ mod tests {
         // Seed 3's board is the one `a_planned_rollout_takes_the_key_then_the_box`
         // and `drive_to_box_pickup` solve; the route is planned rather than
         // scripted because the layout is sampled.
-        let route = plan(env.state(), &|agent| agent.carrying == Some(target))
+        let route = plan(env.state(), &|agent| agent.carrying() == Some(target))
             .unwrap_or_else(|| panic!("seed 3 must be solvable:\n{}", env.ascii()));
         let (&last, prefix) = route.split_last().expect("a non-empty route");
         assert_eq!(
@@ -1602,7 +1603,8 @@ mod tests {
         let before = run(&mut env, prefix).observation;
         let agent_before = env.state().agent;
         assert_eq!(
-            agent_before.carrying, None,
+            agent_before.carrying(),
+            None,
             "the hand must be empty going into the pickup — `pickup` is a no-op with a full hand"
         );
         let (fx, fy) = agent_before.front();
@@ -1617,7 +1619,7 @@ mod tests {
             terminal.status.is_done(),
             "carrying the box must end the episode"
         );
-        assert_eq!(env.state().agent.carrying, Some(target), "box in hand");
+        assert_eq!(env.state().agent.carrying(), Some(target), "box in hand");
         let after = terminal.observation;
 
         // The point of the test. The third byte is a literal `0`: carryables
@@ -1702,7 +1704,7 @@ mod tests {
     fn drive_to_box_pickup(env: &mut UnlockPickupEnv) -> Snapshot<GridObservation> {
         env.reset_with_seed(3).expect("reset");
         let target = env.target();
-        let route = plan(env.state(), &|agent| agent.carrying == Some(target))
+        let route = plan(env.state(), &|agent| agent.carrying() == Some(target))
             .unwrap_or_else(|| panic!("seed 3 must be solvable:\n{}", env.ascii()));
         let snapshot = run(env, &route);
         assert!(
@@ -1710,7 +1712,7 @@ mod tests {
             "carrying the target box must end the episode"
         );
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             Some(target),
             "the plan must end with the box in hand"
         );
@@ -1770,8 +1772,8 @@ mod tests {
             "a rejected step must not move the agent"
         );
         assert_eq!(
-            env.state().agent.carrying,
-            agent_at_end.carrying,
+            env.state().agent.carrying(),
+            agent_at_end.carrying(),
             "a rejected Drop must leave the box in the agent's hands"
         );
         assert_eq!(

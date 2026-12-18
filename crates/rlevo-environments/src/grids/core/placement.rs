@@ -577,7 +577,7 @@ pub fn random_direction<R: Rng + ?Sized>(rng: &mut R) -> Direction {
 ///
 /// let agent = place_agent(&grid, &mut rng, Rect::new(1, 1, 3, 3), &mut no_reject)?;
 /// assert!((1..=3).contains(&agent.x));
-/// assert_eq!(agent.carrying, None);
+/// assert_eq!(agent.carrying(), None);
 /// # Ok::<(), rlevo_environments::grids::core::PlacementError>(())
 /// ```
 pub fn place_agent<R: Rng + ?Sized>(
@@ -972,7 +972,7 @@ mod tests {
                 is_free(&grid, agent.x, agent.y),
                 "the agent must start on a free cell"
             );
-            assert_eq!(agent.carrying, None, "a fresh agent carries nothing");
+            assert_eq!(agent.carrying(), None, "a fresh agent carries nothing");
             cells.insert((agent.x, agent.y));
             facings.insert(agent.direction);
         }

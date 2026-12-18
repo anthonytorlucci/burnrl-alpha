@@ -88,7 +88,7 @@ use super::core::{
     state::GridState,
 };
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rlevo_core::base::{HostRow, Observation};
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
@@ -658,9 +658,9 @@ impl GoToDoorEnv {
     /// distinct freshly-sampled colors, and a mission naming one of them.
     ///
     /// Draws from `rng` and lets it advance (ADR 0029) — never re-seeds.
-    fn build(
+    fn build<R: Rng + ?Sized>(
         config: &GoToDoorConfig,
-        rng: &mut StdRng,
+        rng: &mut R,
     ) -> (GridState, [(i32, i32, Color); DOOR_COUNT], Mission) {
         let mut grid = Grid::new(config.size, config.size);
         grid.draw_walls();
@@ -692,7 +692,7 @@ impl GoToDoorEnv {
     ///
     /// Terminates with probability 1: the palette has 6 colors and only 4 are
     /// drawn, so at every draw at least 2 of 6 candidates are still fresh.
-    fn sample_door_colors(rng: &mut StdRng) -> [Color; DOOR_COUNT] {
+    fn sample_door_colors<R: Rng + ?Sized>(rng: &mut R) -> [Color; DOOR_COUNT] {
         let mut chosen: Vec<Color> = Vec::with_capacity(DOOR_COUNT);
         while chosen.len() < DOOR_COUNT {
             let candidate = Color::ALL[rng.random_range(0..Color::ALL.len())];
@@ -873,6 +873,21 @@ mod tests {
     // but the encoding tests still compare against the *unoccluded* view.
     use crate::grids::core::grid::egocentric_view;
     use std::collections::HashSet;
+
+    /// `build` takes any RNG, sized or not: through `&mut dyn Rng` it builds
+    /// what it builds from the same `StdRng` named directly. `Grid` has no
+    /// `PartialEq`, so the two results are compared as they print.
+    #[test]
+    fn build_draws_from_an_unsized_rng_as_from_a_sized_one() {
+        let config = GoToDoorConfig::default();
+        let direct = GoToDoorEnv::build(&config, &mut StdRng::seed_from_u64(11));
+        let mut rng = StdRng::seed_from_u64(11);
+        let erased: &mut dyn Rng = &mut rng;
+        assert_eq!(
+            format!("{:?}", GoToDoorEnv::build(&config, erased)),
+            format!("{direct:?}")
+        );
+    }
 
     /// Wall order used by `GoToDoorEnv::doors` and by the scripts below.
     const NORTH: usize = 0;

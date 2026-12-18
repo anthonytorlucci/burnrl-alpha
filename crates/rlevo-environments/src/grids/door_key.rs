@@ -905,7 +905,7 @@ mod tests {
                      can be neither on the goal nor on the door"
                 );
                 assert_eq!(
-                    env.state().agent.carrying,
+                    env.state().agent.carrying(),
                     None,
                     "size {size} seed {seed}: a fresh agent carries nothing"
                 );
@@ -1190,7 +1190,7 @@ mod tests {
         // that it is a legal start pose — see `agent_and_key_start_strictly_
         // inside_the_left_room` for the full invariant.
         let agent = env.state().agent;
-        assert_eq!(agent.carrying, None);
+        assert_eq!(agent.carrying(), None);
         assert!((1..env.split_col()).contains(&agent.x));
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
     /// End-to-end reproducer: `AgentState::carrying` must reach the emitted
     /// observation, not just gate `toggle()`'s unlock check internally. This
     /// was a genuine POMDP defect — `toggle()` gates unlocking on
-    /// `agent.carrying == Some(Entity::Key(color))`, but until the fix below
+    /// `agent.carrying() == Some(Entity::Key(color))`, but until the fix below
     /// nothing in the observation ever reflected that hand state, so a policy
     /// had no observable channel for state its own actions depended on.
     ///
@@ -1296,14 +1296,14 @@ mod tests {
         env.step(GridAction::TurnRight).expect("turn is legal");
         let before = env.step(GridAction::TurnRight).expect("turn is legal");
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             None,
             "the agent must still be empty-handed on the step before the Pickup"
         );
 
         let after = env.step(GridAction::Pickup).expect("the key is in front");
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             Some(Entity::Key(key_color)),
             "the Pickup must have put the key in the agent's hand"
         );
@@ -1330,7 +1330,7 @@ mod tests {
         );
 
         // Byte 1 called out on its own: `dynamics.rs:126` gates unlocking on
-        // `agent.carrying == Some(Entity::Key(color))` for the door's *colour*,
+        // `agent.carrying() == Some(Entity::Key(color))` for the door's *colour*,
         // so this is the exact byte a policy has to read to know whether its
         // key opens the door in front of it. A type byte alone is not enough.
         assert_eq!(
@@ -1417,7 +1417,7 @@ mod tests {
         // Precondition 1: the hand is still full. The plan contains no `Drop`,
         // and reaching the goal consumes nothing.
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             Some(Entity::Key(key_color)),
             "the agent must still be carrying the key on the terminal frame"
         );
@@ -1543,7 +1543,7 @@ mod tests {
         let steps_at_end = env.steps();
         let agent_at_end = env.state().agent;
         assert_eq!(
-            agent_at_end.carrying,
+            agent_at_end.carrying(),
             Some(Entity::Key(DOOR_COLOR)),
             "the agent finishes the episode still holding the key"
         );
@@ -1576,7 +1576,7 @@ mod tests {
             "a rejected TurnRight must not turn the agent"
         );
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             Some(Entity::Key(DOOR_COLOR)),
             "a rejected step must leave the key in the agent's hand"
         );

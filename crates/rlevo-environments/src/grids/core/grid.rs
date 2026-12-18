@@ -334,7 +334,7 @@ pub(crate) fn stamp_carried(
     mut view: [[Option<Entity>; VIEW_SIZE]; VIEW_SIZE],
     agent: &AgentState,
 ) -> [[Option<Entity>; VIEW_SIZE]; VIEW_SIZE] {
-    view[AGENT_VIEW_ROW][AGENT_VIEW_COL] = Some(agent.carrying.unwrap_or(Entity::Empty));
+    view[AGENT_VIEW_ROW][AGENT_VIEW_COL] = Some(agent.carrying().unwrap_or(Entity::Empty));
     view
 }
 
@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn stamp_carried_writes_empty_for_an_empty_hand() {
         let agent = AgentState::new(1, 1, Direction::East);
-        assert_eq!(agent.carrying, None, "fixture must start empty-handed");
+        assert_eq!(agent.carrying(), None, "fixture must start empty-handed");
 
         let stamped = stamp_carried([[None; VIEW_SIZE]; VIEW_SIZE], &agent);
 
@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn stamp_carried_touches_exactly_one_cell() {
         let mut agent = AgentState::new(2, 3, Direction::North);
-        agent.carrying = Some(Entity::Ball(Color::Red));
+        assert!(agent.pick_up(Entity::Ball(Color::Red)));
 
         // A view with a mix of visible and masked cells, so the "unchanged"
         // claim covers the `None`s too.
@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn stamp_carried_overwrites_an_opaque_world_cell() {
         let mut agent = AgentState::new(4, 4, Direction::South);
-        agent.carrying = Some(Entity::Key(Color::Yellow));
+        assert!(agent.pick_up(Entity::Key(Color::Yellow)));
 
         let stamped = stamp_carried([[Some(Entity::Wall); VIEW_SIZE]; VIEW_SIZE], &agent);
 

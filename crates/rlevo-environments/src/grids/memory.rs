@@ -245,7 +245,7 @@ use super::core::{
     state::GridState,
 };
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 use rlevo_core::episode::EpisodeGuard;
@@ -738,7 +738,7 @@ impl MemoryEnv {
     ///
     /// Returns the state, the sampled cue entity, and the derived position of
     /// the matching fork object.
-    fn build(layout: Layout, rng: &mut StdRng) -> (GridState, Entity, (i32, i32)) {
+    fn build<R: Rng + ?Sized>(layout: Layout, rng: &mut R) -> (GridState, Entity, (i32, i32)) {
         #[allow(clippy::cast_sign_loss)]
         let side = layout.size as usize;
         let mut grid = Grid::new(side, side);
@@ -927,6 +927,21 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::*;
+
+    /// `build` takes any RNG, sized or not: through `&mut dyn Rng` it builds
+    /// what it builds from the same `StdRng` named directly. `Grid` has no
+    /// `PartialEq`, so the two results are compared as they print.
+    #[test]
+    fn build_draws_from_an_unsized_rng_as_from_a_sized_one() {
+        let layout = Layout::new(9);
+        let direct = MemoryEnv::build(layout, &mut StdRng::seed_from_u64(11));
+        let mut rng = StdRng::seed_from_u64(11);
+        let erased: &mut dyn Rng = &mut rng;
+        assert_eq!(
+            format!("{:?}", MemoryEnv::build(layout, erased)),
+            format!("{direct:?}")
+        );
+    }
     // Test-only: the `Visibility` dispatch point. Invariant M is a claim about
     // the *masked* view, so the sweeps below go through this rather than the raw
     // `egocentric_view` no environment emits.

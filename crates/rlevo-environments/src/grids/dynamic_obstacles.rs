@@ -74,7 +74,7 @@ use super::core::{
     state::GridState,
 };
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rlevo_core::config::{self, ConfigError, Validate};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 use rlevo_core::episode::EpisodeGuard;
@@ -388,7 +388,10 @@ impl DynamicObstaclesEnv {
         render_ascii(&self.state.grid, &self.state.agent)
     }
 
-    fn build(config: &DynamicObstaclesConfig, rng: &mut StdRng) -> (GridState, Vec<(i32, i32)>) {
+    fn build<R: Rng + ?Sized>(
+        config: &DynamicObstaclesConfig,
+        rng: &mut R,
+    ) -> (GridState, Vec<(i32, i32)>) {
         let mut grid = Grid::new(config.size, config.size);
         grid.draw_walls();
 
@@ -649,6 +652,21 @@ mod tests {
 
     use super::*;
     use rlevo_core::config::ConstraintKind;
+
+    /// `build` takes any RNG, sized or not: through `&mut dyn Rng` it builds
+    /// what it builds from the same `StdRng` named directly. `Grid` has no
+    /// `PartialEq`, so the two results are compared as they print.
+    #[test]
+    fn build_draws_from_an_unsized_rng_as_from_a_sized_one() {
+        let config = DynamicObstaclesConfig::default();
+        let direct = DynamicObstaclesEnv::build(&config, &mut StdRng::seed_from_u64(11));
+        let mut rng = StdRng::seed_from_u64(11);
+        let erased: &mut dyn Rng = &mut rng;
+        assert_eq!(
+            format!("{:?}", DynamicObstaclesEnv::build(&config, erased)),
+            format!("{direct:?}")
+        );
+    }
 
     fn env_no_obstacles() -> DynamicObstaclesEnv {
         DynamicObstaclesEnv::with_config(DynamicObstaclesConfig::new(5, 0, 100, 0), false)
