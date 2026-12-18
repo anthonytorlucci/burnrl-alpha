@@ -171,6 +171,22 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`FrozenLake` refuses a map it cannot represent**
+  (`rlevo_environments::toy_text`).
+  - A map has at most 64 cells, in any arrangement of rows and columns. A
+    larger `Custom` or `Random` map is the new `MapError::MapTooLarge`;
+    `MapError` is an exhaustive enum, so a `match` on it gains an arm.
+    `FrozenLakeObservation::SHAPE` is `[64]`, and a 10 by 10 map used to
+    emit a `state_id` up to 99. A dimension over 255 was worse: it was
+    cast to `u8`, so the agent's position wrapped and the goal could not
+    be reached.
+  - A `Random` map of fewer than two cells is a `ConfigError` on field
+    `map`. `nrow * ncol` of 1 or 0 used to panic on a slice or an index.
+  - A `Random` map's `frozen_prob` must be finite and in `[0, 1]`
+    (field `map.frozen_prob`). A value above 1, `NaN` and infinity used
+    to give an all-frozen map without a word.
+  - `CliffWalking` derives its start, goal and cliff from its row and
+    column counts. Nothing it does changes.
 - **The four bandits refuse degenerate input, and `KArmedBandit` has one
   `reset`** (`rlevo_environments::classic::bandit`).
   - A bandit with no arm does not build. `KArmedBandit::<0>`,

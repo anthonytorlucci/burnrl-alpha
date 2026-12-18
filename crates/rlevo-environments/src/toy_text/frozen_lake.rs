@@ -87,12 +87,21 @@ const MAP_8X8: &[&str] = &[
     "SFFFFFFF", "FFFFFFFF", "FFFHFFFF", "FFFFFHFF", "FFFHFFFF", "FHHFFFHF", "FHFFHFHF", "FFFHFFFG",
 ];
 
+/// The most cells a map may have: the size [`FrozenLakeObservation::SHAPE`]
+/// states, which a constant cannot vary by instance. Every `state_id` is
+/// below it, and every row and column index fits the `u8` the state holds.
+const MAX_CELLS: usize = 64;
+
 // ── map spec (C2) ─────────────────────────────────────────────────────────────
 
 /// Source specification for the frozen-lake grid.
 ///
 /// Controls whether the environment uses a built-in preset, a user-supplied layout, or a
 /// procedurally generated map. Random maps are regenerated on every call to `reset()`.
+///
+/// A map has at most 64 cells, the 8 by 8 of the larger preset, in any
+/// arrangement of rows and columns. A larger `Custom` or `Random` map is
+/// refused with [`MapError::MapTooLarge`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum FrozenMapSpec {
     /// One of the two canonical preset maps.
@@ -101,11 +110,13 @@ pub enum FrozenMapSpec {
     Custom(Vec<String>),
     /// Procedurally generated map with BFS-guaranteed goal reachability.
     Random {
-        /// Number of rows.
+        /// Number of rows. With `ncol`, at least two cells: the start and
+        /// the goal are different corners.
         nrow: usize,
         /// Number of columns.
         ncol: usize,
         /// Probability that an interior cell is frozen (not a hole). Range: `[0.0, 1.0]`.
+        /// At `0.0` only a map of two cells, which has no interior, can be solved.
         frozen_prob: f32,
     },
 }
@@ -195,6 +206,18 @@ impl Validate for FrozenLakeConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         const C: &str = "FrozenLakeConfig";
         config::in_range(C, "success_rate", 0.0, 1.0, f64::from(self.success_rate))?;
+        if let FrozenMapSpec::Random {
+            nrow,
+            ncol,
+            frozen_prob,
+        } = self.map
+        {
+            // The start is the first cell and the goal the last, so one cell
+            // cannot hold both and no cell holds neither. The upper bound is
+            // `MapError::MapTooLarge`, which a `Custom` map shares.
+            config::at_least(C, "map", nrow.saturating_mul(ncol), 2)?;
+            config::in_range(C, "map.frozen_prob", 0.0, 1.0, f64::from(frozen_prob))?;
+        }
         Ok(())
     }
 }
@@ -215,6 +238,7 @@ fn parse_map(rows: &[&str]) -> Result<ResolvedMap, MapError> {
         return Err(MapError::WrongStartCount(0));
     }
     let ncol = rows[0].len();
+    check_cell_count(nrow, ncol)?;
     let mut tiles = Vec::with_capacity(nrow * ncol);
     let mut starts = 0usize;
     let mut goals = 0usize;
@@ -303,6 +327,23 @@ fn bfs_reachable(tiles: &[Tile], nrow: usize, ncol: usize, start: usize) -> Resu
     }
 }
 
+/// Refuses a map of more than [`MAX_CELLS`] cells, before anything of its
+/// size is allocated. A product that overflows is reported as `usize::MAX`.
+fn check_cell_count(nrow: usize, ncol: usize) -> Result<(), MapError> {
+    let cells = nrow.saturating_mul(ncol);
+    if cells > MAX_CELLS {
+        return Err(MapError::MapTooLarge {
+            cells,
+            max: MAX_CELLS,
+        });
+    }
+    Ok(())
+}
+
+/// Draws maps until one has a path from the start to the goal.
+///
+/// The caller has validated the config: at least two cells, and a
+/// `frozen_prob` in `[0, 1]`.
 fn generate_random_map(
     nrow: usize,
     ncol: usize,
@@ -310,6 +351,7 @@ fn generate_random_map(
     rng: &mut StdRng,
 ) -> Result<ResolvedMap, MapError> {
     const MAX_RETRIES: usize = 1000;
+    check_cell_count(nrow, ncol)?;
     for _ in 0..MAX_RETRIES {
         let mut tiles = vec![Tile::Frozen; nrow * ncol];
         tiles[0] = Tile::Start;
@@ -373,7 +415,8 @@ impl TryFrom<(u16, u8, u8)> for FrozenLakeState {
 
 /// Agent-visible observation: integer state id `$\text{row} \times \text{ncol} + \text{col}$`.
 ///
-/// The shape constant is fixed at 64 (`$8 \times 8$` maximum), even for smaller maps.
+/// The shape constant is fixed at 64, even for smaller maps. No map has more
+/// cells than that, so `state_id` is always below it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenLakeObservation {
     /// Linear index: `$\text{row} \times \text{ncol} + \text{col}$`.
@@ -381,7 +424,7 @@ pub struct FrozenLakeObservation {
 }
 
 impl Observation for FrozenLakeObservation {
-    const SHAPE: &'static [usize] = &[64];
+    const SHAPE: &'static [usize] = &[MAX_CELLS];
 }
 
 /// Four-direction action space matching Gymnasium's `FrozenLake` ordering.
@@ -534,10 +577,12 @@ impl FrozenLake {
     ///
     /// - `Custom` maps: [`MapError::RowLengthMismatch`], [`MapError::WrongStartCount`],
     ///   [`MapError::NoGoal`], [`MapError::GoalUnreachable`], or [`MapError::InvalidTile`].
+    /// - `Custom` and `Random` maps: [`MapError::MapTooLarge`] for more than 64 cells.
     /// - `Random` maps: [`MapError::MaxRetriesExceeded`] if 1000 attempts all produce
     ///   unreachable goals (unlikely at the default `frozen_prob = 0.8`).
     /// - Any map: [`MapError::InvalidConfig`] if `config` fails [`Validate`]
-    ///   (e.g. `success_rate` outside `[0, 1]`).
+    ///   (`success_rate` outside `[0, 1]`; for a `Random` map, fewer than two
+    ///   cells or a `frozen_prob` outside `[0, 1]`).
     pub fn with_config(config: FrozenLakeConfig) -> Result<Self, MapError> {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
@@ -762,6 +807,105 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad.validate().unwrap_err().field, "success_rate");
+    }
+
+    fn random(nrow: usize, ncol: usize, frozen_prob: f32) -> FrozenLakeConfig {
+        FrozenLakeConfig {
+            map: FrozenMapSpec::Random {
+                nrow,
+                ncol,
+                frozen_prob,
+            },
+            is_slippery: false,
+            ..Default::default()
+        }
+    }
+
+    /// A random map needs a cell for the start and another for the goal.
+    /// Fewer used to panic on a slice or an index.
+    #[test]
+    fn a_random_map_of_fewer_than_two_cells_is_refused() {
+        for (nrow, ncol) in [(1, 1), (0, 0), (0, 3), (3, 0)] {
+            let cfg = random(nrow, ncol, 0.8);
+            assert_eq!(cfg.validate().unwrap_err().field, "map", "{nrow}x{ncol}");
+            assert!(
+                matches!(
+                    FrozenLake::with_config(cfg),
+                    Err(MapError::InvalidConfig(_))
+                ),
+                "{nrow}x{ncol}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_random_map_of_two_cells_builds() {
+        for (nrow, ncol) in [(1, 2), (2, 1)] {
+            // No interior cell, so even `frozen_prob = 0` is solvable.
+            let mut env = FrozenLake::with_config(random(nrow, ncol, 0.0)).unwrap();
+            assert_eq!(env.reset().unwrap().observation.state_id, 0);
+        }
+    }
+
+    #[test]
+    fn frozen_prob_outside_the_unit_interval_is_refused() {
+        for p in [-0.5, 1.5, -f32::EPSILON, f32::NAN, f32::INFINITY] {
+            let cfg = random(4, 4, p);
+            assert_eq!(cfg.validate().unwrap_err().field, "map.frozen_prob", "{p}");
+            assert!(matches!(
+                FrozenLake::with_config(cfg),
+                Err(MapError::InvalidConfig(_))
+            ));
+        }
+        for p in [0.0, 0.5, 1.0] {
+            assert!(random(4, 4, p).validate().is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_map_of_more_than_64_cells_is_refused() {
+        for (nrow, ncol) in [(10, 10), (1, 65), (65, 1), (5, 13), (usize::MAX, 2)] {
+            let cells = nrow.saturating_mul(ncol);
+            match FrozenLake::with_config(random(nrow, ncol, 1.0)) {
+                Err(MapError::MapTooLarge {
+                    cells: got,
+                    max: 64,
+                }) => assert_eq!(got, cells),
+                other => panic!("{nrow}x{ncol}: expected MapTooLarge, got {other:?}"),
+            }
+        }
+        // A custom map goes through `parse_map`, with its own check.
+        let mut rows = vec!["F".repeat(13); 5];
+        rows[0].replace_range(0..1, "S");
+        rows[4].replace_range(12..13, "G");
+        let cfg = FrozenLakeConfig {
+            map: FrozenMapSpec::Custom(rows),
+            ..Default::default()
+        };
+        assert!(matches!(
+            FrozenLake::with_config(cfg),
+            Err(MapError::MapTooLarge { cells: 65, max: 64 })
+        ));
+    }
+
+    /// 64 cells in any arrangement build, and every `state_id` on the way to
+    /// the far corner is below the shape the observation states.
+    #[test]
+    fn a_map_of_64_cells_keeps_every_state_id_below_the_shape() {
+        for (nrow, ncol) in [(8, 8), (1, 64), (64, 1), (4, 16), (16, 4)] {
+            let mut env = FrozenLake::with_config(random(nrow, ncol, 1.0)).unwrap();
+            let mut last = env.reset().unwrap();
+            for _ in 1..nrow {
+                last = env.step(FrozenLakeAction::Down).unwrap();
+                assert!(usize::from(last.observation.state_id) < FrozenLakeObservation::SHAPE[0]);
+            }
+            for _ in 1..ncol {
+                last = env.step(FrozenLakeAction::Right).unwrap();
+                assert!(usize::from(last.observation.state_id) < FrozenLakeObservation::SHAPE[0]);
+            }
+            assert_eq!(last.observation.state_id, 63, "{nrow}x{ncol}");
+            assert!(last.status.is_done(), "{nrow}x{ncol} must end on the goal");
+        }
     }
 
     fn four_env() -> FrozenLake {

@@ -59,8 +59,8 @@ use serde::{Deserialize, Serialize};
 
 const NROW: u8 = 4;
 const NCOL: u8 = 12;
-const START: (u8, u8) = (3, 0);
-const GOAL: (u8, u8) = (3, 11);
+const START: (u8, u8) = (NROW - 1, 0);
+const GOAL: (u8, u8) = (NROW - 1, NCOL - 1);
 
 // ── config ────────────────────────────────────────────────────────────────────
 
@@ -274,8 +274,10 @@ fn apply_action(row: u8, col: u8, action: CliffWalkingAction) -> (u8, u8) {
     }
 }
 
+/// The cliff is the bottom row between its corners, which are the start and
+/// the goal.
 fn is_cliff(row: u8, col: u8) -> bool {
-    row == 3 && (1..=10).contains(&col)
+    row == NROW - 1 && (1..=NCOL - 2).contains(&col)
 }
 
 // ── environment ───────────────────────────────────────────────────────────────
@@ -465,6 +467,24 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::*;
+
+    /// The geometry is derived from `NROW` and `NCOL`; this pins what it
+    /// derives to, cell by cell, in the literals of the canonical 4 by 12 grid.
+    #[test]
+    fn the_cliff_is_the_bottom_row_between_start_and_goal() {
+        assert_eq!((NROW, NCOL), (4, 12));
+        assert_eq!(START, (3, 0));
+        assert_eq!(GOAL, (3, 11));
+        for row in 0..NROW {
+            for col in 0..NCOL {
+                assert_eq!(
+                    is_cliff(row, col),
+                    row == 3 && (1..=10).contains(&col),
+                    "cell ({row}, {col})"
+                );
+            }
+        }
+    }
     use crate::episode::assert_rejects_post_terminal_step;
     use rlevo_core::environment::EpisodeStatus;
 
