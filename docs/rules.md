@@ -181,6 +181,7 @@ Non-fitness float comparisons (geometry, eigenvalues, argmax over logits) use pl
 | `HillClimbingParams::with_step_decay` | `step_decay` not finite, `<= 0`, or `> 1` |
 | Batch rank assertion | `O::SHAPE.len() + 1 != BOR`. Every agent constructor (and `upload_rows`) asserts it in a `const` block, so it is a build error naming the instantiation: `cargo build` and `cargo test` report it, `cargo check` does not instantiate the function and does not (ADR 0101). |
 | `KArmedBandit::with_config`, `NonStationaryBandit::with_config`, `AdversarialBandit::with_config`, `ContextualBandit::with_config` | `K == 0`, or `C == 0` on `ContextualBandit`. Each asserts it in a `const` block, so it is a build error like the batch rank assertion, and `with_seed` and `Default` go through `with_config`. |
+| `C51Agent::learn_step`, `C51Agent::act_greedy_with`, `QrDqnAgent::learn_step` | The model's last output dimension is not the config's `num_atoms` (C51) or `num_quantiles` (QR-DQN). Neither the model trait nor the config ties the two, so the first forward pass checks it and names both counts. C51's `Agent::act` reaches the same check on its greedy branch. |
 | `ops::selection::tournament_*` | `fitness.is_empty()` or `tournament_size < 2` |
 | `ops::selection::truncation_*` | `fitness.is_empty()` or `top_k > fitness.len()` |
 | `ops::selection::{tournament_select, truncation_select}` | `population.dims()[0] != fitness.len()` |

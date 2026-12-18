@@ -1473,6 +1473,8 @@ mod tests {
     fn obs_guard_agent() -> GuardAgent {
         let device = Device::flex();
         let config = DdpgTrainingConfig {
+            // No larger than the buffer, which `validate` requires.
+            batch_size: 64,
             replay_buffer_capacity: 64,
             ..Default::default()
         };
@@ -1808,6 +1810,8 @@ mod driven_tests {
         let device = Device::flex();
         let config = DdpgTrainingConfig {
             learning_starts: 1_000_000,
+            // No larger than the buffer, which `validate` requires.
+            batch_size: 64,
             replay_buffer_capacity: 64,
             ..DdpgTrainingConfig::default()
         };

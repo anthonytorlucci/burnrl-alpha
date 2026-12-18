@@ -659,6 +659,9 @@ where
     /// mismatch, a device error, a failed host read) leaves the agent fully
     /// usable.
     ///
+    /// Panics if the model's output is not `(batch, actions, num_quantiles)`
+    /// for the config's `num_quantiles`. The message names both counts.
+    ///
     /// # Errors
     ///
     /// Returns a [`PolyakError`] if the target soft-update finds a
@@ -733,6 +736,16 @@ where
 
         // --- Target quantiles (plain device, no autodiff) ---
         let next_quantiles_all: Tensor<3> = self.target_net.forward(next_tensor_inner); // (B, A, N)
+        // The model and the config each state the quantile count and nothing
+        // ties them; without this a mismatch is a tensor shape error from the
+        // `gather` below.
+        let [_, _, model_quantiles] = next_quantiles_all.dims();
+        assert!(
+            model_quantiles == num_quantiles,
+            "QrDqnAgent: the model outputs {model_quantiles} quantiles per action, but \
+             QrDqnTrainingConfig::num_quantiles is {num_quantiles}; build the model with the \
+             config's quantile count"
+        );
 
         // Pick bootstrap action a* = argmax_a mean_i `$\theta$`_target(s', a)_i.
         let q_next: Tensor<2> = next_quantiles_all.clone().mean_dim(2).squeeze_dim::<2>(2); // (B, A)
@@ -1054,6 +1067,34 @@ mod tests {
             agent.remember(obs(x), &action, 1.0, obs(x + 1.0), EpisodeStatus::Running);
         }
         agent
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the model outputs 4 quantiles per action, but QrDqnTrainingConfig::num_quantiles is 7"
+    )]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_qrdqn_learn_step_names_a_model_and_config_quantile_mismatch() {
+        let device: Device = Device::flex().autodiff();
+        let config = QrDqnTrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            num_quantiles: TEST_QUANTILES + 3,
+            ..Default::default()
+        };
+        let policy: TestQrDqnNet = TestQrDqnNet::new(0.1, &device);
+        let mut agent = TestAgent::new(policy, config, device).expect("valid config");
+        for i in 0..4 {
+            let x = i as f32;
+            agent.remember(
+                obs(x),
+                &CartPoleAction::Left,
+                1.0,
+                obs(x + 1.0),
+                EpisodeStatus::Running,
+            );
+        }
+        let _ = agent.learn_step(&mut StdRng::seed_from_u64(7));
     }
 
     /// Builds a prioritized-replay agent primed with four transitions and

@@ -171,6 +171,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **The off-policy configs refuse three settings that could never train,
+  and `steps_per_episode` is removed** (`rlevo-reinforcement-learning`).
+  - `steps_per_episode` is gone from `DqnTrainingConfig`,
+    `C51TrainingConfig` and `QrDqnTrainingConfig`. Nothing read it: the
+    agents do not own the training loop, and an episode's step cap is the
+    harness's `max_steps`. Delete the line that sets it.
+  - `batch_size` above `replay_buffer_capacity` is a `ConfigError` on
+    `batch_size`, in all six configs (DQN, C51, QR-DQN, DDPG, TD3, SAC).
+    Such a batch can never be sampled, so the run used to finish without
+    one gradient update and without a word.
+  - `epsilon_end` above `epsilon_start` is a `ConfigError` on
+    `epsilon_end` (DQN, C51, QR-DQN). It used to pin epsilon at the end
+    value from the first decay. Equal values stay legal.
+  - C51 and QR-DQN name a model whose atom or quantile count is not the
+    config's. `learn_step`, and C51's greedy action, panic with both
+    counts in the message, where a `Mul` or `gather` shape error used to
+    surface from inside Burn.
 - **`FrozenLake` refuses a map it cannot represent**
   (`rlevo_environments::toy_text`).
   - A map has at most 64 cells, in any arrangement of rows and columns. A

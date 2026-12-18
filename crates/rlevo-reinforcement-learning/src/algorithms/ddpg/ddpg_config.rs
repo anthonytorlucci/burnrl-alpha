@@ -119,6 +119,15 @@ impl Validate for DdpgTrainingConfig {
             field: "replay_buffer_capacity",
             ..e
         })?;
+        // A batch is sampled without replacement from what the buffer holds,
+        // so a batch larger than the buffer can never be drawn: `can_learn`
+        // stays false and the run finishes without one gradient update.
+        config::at_most(
+            C,
+            "batch_size",
+            self.batch_size,
+            self.replay_buffer_capacity,
+        )?;
         config::nonzero(C, "batch_size", self.batch_size)?;
         config::positive(C, "actor_lr", self.actor_lr)?;
         config::positive(C, "critic_lr", self.critic_lr)?;
@@ -293,5 +302,32 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    /// A batch larger than the buffer can never be sampled, so the agent
+    /// would run to the end without one update. Equal sizes are legal.
+    #[test]
+    fn rejects_a_batch_larger_than_the_replay_buffer() {
+        let err = DdpgTrainingConfig {
+            batch_size: 64,
+            replay_buffer_capacity: 32,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.field, "batch_size");
+        assert!(matches!(
+            err.kind,
+            rlevo_core::config::ConstraintKind::TooLarge { max: 32, got: 64 }
+        ));
+        assert!(
+            DdpgTrainingConfig {
+                batch_size: 32,
+                replay_buffer_capacity: 32,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }
