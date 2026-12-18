@@ -83,7 +83,7 @@ impl BoardKey {
             x: agent.x,
             y: agent.y,
             direction: agent.direction,
-            carrying: agent.carrying,
+            carrying: agent.carrying(),
             cells,
         }
     }
@@ -180,7 +180,7 @@ pub fn on_goal(grid: &Grid, agent: &AgentState) -> bool {
 
 /// Success predicate factory: the agent has `target` in hand.
 pub fn carrying(target: Entity) -> impl Fn(&Grid, &AgentState) -> bool {
-    move |_grid, agent| agent.carrying == Some(target)
+    move |_grid, agent| agent.carrying() == Some(target)
 }
 
 /// Self-tests for the planner itself.
@@ -270,7 +270,7 @@ mod tests {
             apply_action(&mut grid, &mut agent, action);
         }
         assert_eq!(
-            agent.carrying,
+            agent.carrying(),
             Some(Entity::Ball(Color::Green)),
             "the plan must end with the ball in hand"
         );

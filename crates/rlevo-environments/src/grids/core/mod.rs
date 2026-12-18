@@ -317,7 +317,8 @@ mod tests {
         );
         assert_agrees_outside_the_agent_cell(&obs, &raw, "SeeThrough over `walled_state`");
         assert_eq!(
-            state.agent.carrying, None,
+            state.agent.carrying(),
+            None,
             "fixture must be empty-handed for the expectation below"
         );
         assert_eq!(
@@ -360,7 +361,9 @@ mod tests {
                     grid.set(x, y, entity);
                 }
                 let mut agent = AgentState::new(x, y, direction);
-                agent.carrying = carrying;
+                if let Some(item) = carrying {
+                    assert!(agent.pick_up(item));
+                }
                 let state = GridState::new(grid, agent);
 
                 let before = GridObservation::from_entity_view(
@@ -399,7 +402,7 @@ mod tests {
             for direction in FACINGS {
                 let mut state = walled_state();
                 state.agent.direction = direction;
-                state.agent.carrying = Some(entity);
+                assert!(state.agent.pick_up(entity));
 
                 for visibility in [Visibility::Occluded, Visibility::SeeThrough] {
                     let obs = observe_grid(&state, visibility);
@@ -426,7 +429,7 @@ mod tests {
         for direction in FACINGS {
             let mut state = walled_state();
             state.agent.direction = direction;
-            state.agent.carrying = None;
+            state.agent.put_down();
 
             for visibility in [Visibility::Occluded, Visibility::SeeThrough] {
                 let obs = observe_grid(&state, visibility);
@@ -459,7 +462,7 @@ mod tests {
         for entity in [Entity::Goal, Entity::Lava, Entity::Floor] {
             for visibility in [Visibility::Occluded, Visibility::SeeThrough] {
                 let mut state = walled_state();
-                state.agent.carrying = None;
+                state.agent.put_down();
                 state.grid.set(state.agent.x, state.agent.y, entity);
                 assert_eq!(
                     state.grid.get(state.agent.x, state.agent.y),
@@ -496,7 +499,7 @@ mod tests {
             grid.set(ax + dx, ay + dy, Entity::Wall);
         }
         let mut agent = AgentState::new(ax, ay, Direction::North);
-        agent.carrying = Some(key);
+        assert!(agent.pick_up(key));
         let state = GridState::new(grid, agent);
 
         let obs = observe_grid(&state, Visibility::Occluded);
@@ -546,9 +549,10 @@ mod tests {
         for visibility in [Visibility::Occluded, Visibility::SeeThrough] {
             let empty_handed = walled_state();
             let mut holding = walled_state();
-            holding.agent.carrying = Some(Entity::Key(Color::Yellow));
+            assert!(holding.agent.pick_up(Entity::Key(Color::Yellow)));
             assert_eq!(
-                empty_handed.agent.carrying, None,
+                empty_handed.agent.carrying(),
+                None,
                 "the two states must differ in exactly one field"
             );
 
@@ -580,7 +584,9 @@ mod tests {
             for direction in FACINGS {
                 let mut state = walled_state();
                 state.agent.direction = direction;
-                state.agent.carrying = carrying;
+                if let Some(item) = carrying {
+                    assert!(state.agent.pick_up(item));
+                }
 
                 assert_eq!(
                     agent_cell(&observe_grid(&state, Visibility::Occluded)),

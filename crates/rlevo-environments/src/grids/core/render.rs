@@ -83,7 +83,7 @@ const fn color_name(c: GridEntityColor) -> &'static str {
 const fn tile_label(entity: Entity) -> &'static str {
     match entity {
         Entity::Door(c, _) | Entity::Key(c) | Entity::Ball(c) | Entity::Box(c) => color_name(c),
-        _ => "",
+        Entity::Empty | Entity::Wall | Entity::Floor | Entity::Goal | Entity::Lava => "",
     }
 }
 
@@ -94,7 +94,7 @@ fn carried_label(entity: Entity) -> String {
         Entity::Ball(_) => "ball",
         Entity::Box(_) => "box",
         Entity::Door(..) => "door",
-        _ => "item",
+        Entity::Empty | Entity::Wall | Entity::Floor | Entity::Goal | Entity::Lava => "item",
     };
     match tile_label(entity) {
         "" => kind.to_string(),
@@ -172,7 +172,7 @@ pub(crate) fn grid_scene(grid: &Grid, agent: &AgentState) -> rlevo_core::render:
     }
 
     scene = with_agent(scene, height, agent.x, agent.y, agent.direction);
-    if let Some(carried) = agent.carrying {
+    if let Some(carried) = agent.carrying() {
         let at = cell_centre(height, agent.x, agent.y);
         scene = scene.with_labeled_points("agent/carrying", [(at, carried_label(carried))]);
     }
@@ -443,7 +443,7 @@ mod scene_tests {
         );
         assert!(points(&scene, "agent/carrying").is_none());
 
-        agent.carrying = Some(Entity::Key(Color::Yellow));
+        assert!(agent.pick_up(Entity::Key(Color::Yellow)));
         let scene = grid_scene(&g, &agent);
         let (at, label) = points(&scene, "agent/carrying").expect("carrying");
         assert_eq!(at, [Point2::new(1.5, 0.5)]);

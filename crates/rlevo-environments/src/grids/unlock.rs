@@ -732,7 +732,7 @@ mod tests {
         // with the key at (2, 1), so `dynamics::pickup` finds a pickable entity
         // directly in front. Pin the *colour* byte the carried key reports in
         // the agent's own view cell — `dynamics.rs:126` unlocks only when
-        // `agent.carrying == Some(Entity::Key(color))` for the door's colour, so
+        // `agent.carrying() == Some(Entity::Key(color))` for the door's colour, so
         // channel 1 here is the byte the door gate compares against. Channel 2
         // is a literal `0`: carryables inherit `WorldObj.encode` and only
         // `Door` writes a state byte.
@@ -874,7 +874,7 @@ mod tests {
         let mut env = test_env();
         let before = env.reset().expect("reset").observation;
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             None,
             "the agent starts empty-handed"
         );
@@ -884,7 +884,7 @@ mod tests {
             .expect("take the key")
             .observation;
         assert_eq!(
-            env.state().agent.carrying,
+            env.state().agent.carrying(),
             Some(Entity::Key(DOOR_COLOR)),
             "the Pickup must actually land, or this test proves nothing"
         );

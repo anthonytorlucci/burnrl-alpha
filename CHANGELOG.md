@@ -171,6 +171,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`AgentState::carrying` is private, and `Color::ascii` is removed**
+  (`rlevo_environments::grids::core`). Read the hand with
+  `AgentState::carrying()`; change it with `pick_up(item)`, which refuses an
+  entity that is not pickable or a second item, and `put_down()`. Before, a
+  wall or a goal assigned to the public field could be dropped into the grid
+  through `apply_action`. `Color::ascii` had no caller. `AgentState::front`
+  saturates at the edge of `i32` instead of overflowing, and the `Entity`
+  encoders name every variant, so a new one is a compile error at each.
 - **`TimeLimit::new` panics on a cap of zero.** `TimeLimit::new(env, 0)` used
   to behave as a cap of one: one step reached the wrapped environment and
   came back `Truncated`. A cap of zero has no meaning, since `reset` returns

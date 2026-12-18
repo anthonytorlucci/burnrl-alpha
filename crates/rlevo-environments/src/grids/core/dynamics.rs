@@ -17,7 +17,7 @@ pub enum StepOutcome {
     Moved,
     /// `Forward` blocked by a wall, closed door, or object.
     Bumped,
-    /// Agent picked up the entity in front (now stored in `agent.carrying`).
+    /// Agent picked up the entity in front (now in the agent's hand).
     PickedUp(Entity),
     /// Agent dropped the carried entity into the cell in front.
     Dropped,
@@ -80,7 +80,7 @@ fn step_forward(grid: &Grid, agent: &mut AgentState) -> StepOutcome {
 }
 
 fn pickup(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
-    if agent.carrying.is_some() {
+    if agent.carrying().is_some() {
         return StepOutcome::NoOp;
     }
     let (fx, fy) = agent.front();
@@ -88,8 +88,7 @@ fn pickup(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
         return StepOutcome::NoOp;
     }
     let front = grid.get(fx, fy);
-    if front.is_pickable() {
-        agent.carrying = Some(front);
+    if agent.pick_up(front) {
         grid.set(fx, fy, Entity::Empty);
         StepOutcome::PickedUp(front)
     } else {
@@ -98,7 +97,7 @@ fn pickup(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
 }
 
 fn drop_item(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
-    let Some(item) = agent.carrying else {
+    let Some(item) = agent.carrying() else {
         return StepOutcome::NoOp;
     };
     let (fx, fy) = agent.front();
@@ -108,7 +107,7 @@ fn drop_item(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
     let front = grid.get(fx, fy);
     if matches!(front, Entity::Empty | Entity::Floor) {
         grid.set(fx, fy, item);
-        agent.carrying = None;
+        agent.put_down();
         StepOutcome::Dropped
     } else {
         StepOutcome::NoOp
@@ -123,7 +122,7 @@ fn toggle(grid: &mut Grid, agent: &mut AgentState) -> StepOutcome {
     let front = grid.get(fx, fy);
     match front {
         Entity::Door(color, DoorState::Locked) => {
-            if agent.carrying == Some(Entity::Key(color)) {
+            if agent.carrying() == Some(Entity::Key(color)) {
                 grid.set(fx, fy, Entity::Door(color, DoorState::Closed));
                 StepOutcome::Unlocked
             } else {
@@ -209,29 +208,29 @@ mod tests {
         g.set(2, 1, Entity::Key(Color::Yellow));
         let outcome = apply_action(&mut g, &mut a, GridAction::Pickup);
         assert_eq!(outcome, StepOutcome::PickedUp(Entity::Key(Color::Yellow)));
-        assert_eq!(a.carrying, Some(Entity::Key(Color::Yellow)));
+        assert_eq!(a.carrying(), Some(Entity::Key(Color::Yellow)));
         assert_eq!(g.get(2, 1), Entity::Empty);
     }
 
     #[test]
     fn pickup_with_full_hand_is_noop() {
         let (mut g, mut a) = setup();
-        a.carrying = Some(Entity::Key(Color::Red));
+        assert!(a.pick_up(Entity::Key(Color::Red)));
         g.set(2, 1, Entity::Key(Color::Yellow));
         let outcome = apply_action(&mut g, &mut a, GridAction::Pickup);
         assert_eq!(outcome, StepOutcome::NoOp);
         // Hand still holds the original key; grid still has the yellow one.
-        assert_eq!(a.carrying, Some(Entity::Key(Color::Red)));
+        assert_eq!(a.carrying(), Some(Entity::Key(Color::Red)));
         assert_eq!(g.get(2, 1), Entity::Key(Color::Yellow));
     }
 
     #[test]
     fn drop_places_carried_item_in_front() {
         let (mut g, mut a) = setup();
-        a.carrying = Some(Entity::Ball(Color::Green));
+        assert!(a.pick_up(Entity::Ball(Color::Green)));
         let outcome = apply_action(&mut g, &mut a, GridAction::Drop);
         assert_eq!(outcome, StepOutcome::Dropped);
-        assert_eq!(a.carrying, None);
+        assert_eq!(a.carrying(), None);
         assert_eq!(g.get(2, 1), Entity::Ball(Color::Green));
     }
 
@@ -268,7 +267,7 @@ mod tests {
     fn toggle_locked_with_matching_key_unlocks() {
         let (mut g, mut a) = setup();
         g.set(2, 1, Entity::Door(Color::Blue, DoorState::Locked));
-        a.carrying = Some(Entity::Key(Color::Blue));
+        assert!(a.pick_up(Entity::Key(Color::Blue)));
         let outcome = apply_action(&mut g, &mut a, GridAction::Toggle);
         assert_eq!(outcome, StepOutcome::Unlocked);
         assert_eq!(g.get(2, 1), Entity::Door(Color::Blue, DoorState::Closed));
@@ -278,7 +277,7 @@ mod tests {
     fn toggle_locked_with_wrong_key_is_noop() {
         let (mut g, mut a) = setup();
         g.set(2, 1, Entity::Door(Color::Blue, DoorState::Locked));
-        a.carrying = Some(Entity::Key(Color::Red));
+        assert!(a.pick_up(Entity::Key(Color::Red)));
         let outcome = apply_action(&mut g, &mut a, GridAction::Toggle);
         assert_eq!(outcome, StepOutcome::NoOp);
     }
