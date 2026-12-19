@@ -136,6 +136,10 @@
 //! cargo bench -p rlevo-reinforcement-learning --bench obs_guard_bench
 //! ```
 
+// Historical ADR 0067 benchmark exercising `LunarLanderDiscrete` and
+// `CarRacing` (both deprecated in 0.7.0, planned for removal in 0.8.0).
+#![allow(deprecated)]
+
 #[path = "support/bench_backend.rs"]
 mod bench_backend;
 

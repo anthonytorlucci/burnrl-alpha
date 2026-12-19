@@ -4,6 +4,10 @@
 //! the `SceneSource` impls in `rlevo-environments`' source against this list,
 //! so an environment that starts drawing cannot be left out of it.
 
+// Sweeps every `SceneSource` in `rlevo-environments`, including environments
+// deprecated in 0.7.0 until their removal in 0.8.0.
+#![allow(deprecated)]
+
 mod common;
 
 use std::collections::BTreeMap;

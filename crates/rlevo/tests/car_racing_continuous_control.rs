@@ -23,6 +23,9 @@
 //! test — `CarRacing` rasterizes a frame per step, so a learning budget would not
 //! fit the default `cargo test` run.
 
+// Exercises `CarRacing` (deprecated in 0.7.0, planned for removal in 0.8.0).
+#![allow(deprecated)]
+
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::relu;

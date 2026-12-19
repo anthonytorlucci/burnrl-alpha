@@ -6,6 +6,10 @@
 //! and its `shaping` component rows are the snapshots'; `BipedalWalker`'s
 //! terrain is one row per episode.
 
+// Covers `LunarLanderDiscrete` and `Taxi` (deprecated in 0.7.0) until
+// `BipedalWalker` replaces the Box2D producer checks on removal in 0.8.0.
+#![allow(deprecated)]
+
 mod common;
 
 use std::collections::BTreeMap;

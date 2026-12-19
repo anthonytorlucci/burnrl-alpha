@@ -45,16 +45,16 @@ The ERL research community has produced a rich ecosystem of Python implementatio
 
 **Classic Control**
 - `CartPole` — balance a pole on a moving cart
-- `MountainCar` / `MountainCarContinuous` — escape a valley with sparse rewards
 - `Pendulum` — swing-up and stabilization
 - `Acrobot` — underactuated double pendulum
 - `SantaFeAnt` — POMDP grid-foraging benchmark
 - `TenArmedBandit`, `KArmedBandit`, `ContextualBandit`, `NonStationaryBandit`, `AdversarialBandit` — multi-armed bandit testbeds
+- `MountainCar` / `MountainCarContinuous` *(deprecated in 0.7.0, planned for removal in 0.8.0)* — escape a valley with sparse rewards
 
 **Box2D Physics**
 - `BipedalWalker` — bipedal locomotion over varied terrain
-- `LunarLanderDiscrete` / `LunarLanderContinuous` — fuel-efficient touchdown
-- `CarRacing` — top-down racing with visual observations
+- `LunarLanderDiscrete` / `LunarLanderContinuous` *(deprecated in 0.7.0, planned for removal in 0.8.0)* — fuel-efficient touchdown
+- `CarRacing` *(deprecated in 0.7.0, planned for removal in 0.8.0)* — top-down racing with visual observations
 
 **MuJoCo-style Locomotion**
 - `InvertedPendulum` / `InvertedDoublePendulum` — balance tasks

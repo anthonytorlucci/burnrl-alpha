@@ -54,6 +54,10 @@
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
 )]
+// Unit tests inside modules deprecated in 0.7.0 are registered at the crate
+// root by `#[test]`, which otherwise fires `deprecated` warnings on the test
+// harness itself. Production builds keep `deprecated` enabled.
+#![cfg_attr(test, allow(deprecated))]
 
 pub mod landscapes {
     pub mod ackley;

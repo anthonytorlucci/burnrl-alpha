@@ -8,6 +8,10 @@
 //! height range is open above (`serde_json` writes `f32::INFINITY` as `null`
 //! and cannot read it back).
 
+// Covers all shipped environment configs, including those deprecated in 0.7.0
+// until their removal in 0.8.0.
+#![allow(deprecated)]
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
