@@ -3,9 +3,11 @@
 //! A two-link pendulum hanging from a fixed pivot. Only the **second** joint
 //! (the "elbow") is actuated; the first (the "shoulder") swings freely. The
 //! goal is to swing the tip of the lower link above a target height by pumping
-//! energy in through the elbow. Equations of motion match the Gymnasium
-//! `Acrobot-v1` reference implementation exactly. Reference: Sutton & Barto
-//! §10 and Sutton (1996).
+//! energy in through the elbow. The equations of motion, the angle wrap and the
+//! velocity clamp are those of the Gymnasium `Acrobot-v1` reference
+//! implementation, evaluated in `f32` where Gymnasium integrates in `f64`, so a
+//! trajectory agrees with the reference to rounding and not bit for bit.
+//! Reference: Sutton & Barto §10 and Sutton (1996).
 //!
 //! ## Physical model
 //!
@@ -108,21 +110,30 @@
 //!   \left(\mathbf{k}_1 + 2\mathbf{k}_2 + 2\mathbf{k}_3 + \mathbf{k}_4\right).
 //! ```
 //!
-//! After integration the joint velocities are clamped to
+//! After integration the angles `$\theta_1, \theta_2$` are wrapped to
+//! `$[-\pi, \pi]$` and the joint velocities are clamped to
 //! `$\left|\tfrac{d\theta_1}{dt}\right| \le 4\pi$` and
 //! `$\left|\tfrac{d\theta_2}{dt}\right| \le 9\pi$`
-//! ([`AcrobotConfig::max_vel_1`], [`AcrobotConfig::max_vel_2`]). Unlike
-//! Gymnasium, the angles `$\theta_1, \theta_2$` are **not** wrapped to
-//! `$[-\pi, \pi]$`; this is observationally inert because the observation and
-//! termination test depend on the angles only through `$\cos$` and `$\sin$`.
+//! ([`AcrobotConfig::max_vel_1`], [`AcrobotConfig::max_vel_2`]), as Gymnasium
+//! does. The wrap changes nothing in exact arithmetic, since the dynamics, the
+//! observation and the termination test read the angles only through `$\cos$`
+//! and `$\sin$`. In `f32` it matters: link 2 can spin without the tip ever
+//! reaching the goal, so an unwrapped `$\theta_2$` grows for as long as the
+//! episode runs, and every radian it gains is precision the next step's
+//! `$\cos$` and `$\sin$` lose.
 //!
 //! ## Reward and termination
 //!
 //! The tip height above the pivot is `$h = -l_1\cos\theta_1 - l_2\cos(\theta_1+\theta_2)$`.
-//! An episode **terminates** when `$h > 1$`, i.e. the lower tip rises one link
-//! length above the pivot. The reward is `$-1$` on every non-terminal step and
-//! `$0$` on the terminal step, so the (undiscounted) return equals the negative
-//! number of steps to success.
+//! An episode **terminates** when `$h > l_1$`, i.e. the lower tip rises one
+//! length of link 1 above the pivot. With the default `$l_1 = l_2 = 1$` this is
+//! Gymnasium's test, `$-\cos\theta_1 - \cos(\theta_1+\theta_2) > 1$`, and with
+//! any equal pair of lengths it is that test scaled by the length. Gymnasium
+//! fixes both lengths at `$1$`, so it is no reference for unequal ones; the
+//! goal here stays a height in metres, which the tip can reach for every valid
+//! configuration, since `$h$` peaks at `$l_1 + l_2$`. The reward is `$-1$` on
+//! every non-terminal step and `$0$` on the terminal step, so the
+//! (undiscounted) return equals the negative number of steps to success.
 //!
 //! ## Step limit
 //!
@@ -621,28 +632,54 @@ impl<D: AcrobotDynamicsFn> Acrobot<D> {
         }
     }
 
-    fn clamp_velocities(state: AcrobotState, cfg: &AcrobotConfig) -> AcrobotState {
+    /// Brings an integrated state back into range: both angles wrapped to
+    /// `$[-\pi, \pi]$`, both velocities clamped to their limits.
+    fn wrap_and_clamp(state: AcrobotState, cfg: &AcrobotConfig) -> AcrobotState {
         AcrobotState {
+            theta1: wrap_angle(state.theta1),
+            theta2: wrap_angle(state.theta2),
             theta1_dot: state.theta1_dot.clamp(-cfg.max_vel_1, cfg.max_vel_1),
             theta2_dot: state.theta2_dot.clamp(-cfg.max_vel_2, cfg.max_vel_2),
-            ..state
         }
     }
 
     fn is_terminal(state: &AcrobotState, cfg: &AcrobotConfig) -> bool {
         let l1 = cfg.link_length_1;
         let l2 = cfg.link_length_2;
-        // end-effector height (positive = up):
-        // `$-\cos(\theta_1) l_1 - \cos(\theta_1+\theta_2) l_2$`
-        -l1 * state.theta1.cos() - l2 * (state.theta1 + state.theta2).cos() > 1.0
+        // Tip height above the pivot (positive = up),
+        // `$-l_1\cos\theta_1 - l_2\cos(\theta_1+\theta_2)$`, against the goal
+        // height `$l_1$`. A fixed goal of 1 m would be out of reach for any arm
+        // with `$l_1 + l_2 \le 1$`.
+        -l1 * state.theta1.cos() - l2 * (state.theta1 + state.theta2).cos() > goal_height(cfg)
+    }
+}
+
+/// Height above the pivot the tip must exceed to end the episode: one length
+/// of link 1.
+fn goal_height(cfg: &AcrobotConfig) -> f32 {
+    cfg.link_length_1
+}
+
+/// Wraps an angle to `$[-\pi, \pi]$`.
+///
+/// An angle already in range comes back bit for bit, both ends included, as
+/// Gymnasium's `wrap` leaves it. A non-finite angle also comes back unchanged:
+/// it has no wrapped value, and passing it through keeps an infinity from
+/// turning into a `NaN` here.
+fn wrap_angle(angle: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    if angle.is_finite() && angle.abs() > PI {
+        (angle + PI).rem_euclid(TAU) - PI
+    } else {
+        angle
     }
 }
 
 /// Draws the two links hanging from the pivot at the origin, `+y` up:
 /// `links`, one line strip from the pivot through the elbow to the tip;
-/// `joints`, the pivot and the elbow; and `goal`, the line at height 1 the tip
-/// must rise above to end the episode. The angles and their velocities go out
-/// as the scalar part `joint`.
+/// `joints`, the pivot and the elbow; and `goal`, the line one length of link 1
+/// above the pivot, which the tip must rise above to end the episode. The
+/// angles and their velocities go out as the scalar part `joint`.
 impl<D: AcrobotDynamicsFn> rlevo_core::render::SceneSource for Acrobot<D> {
     fn scene(&self) -> rlevo_core::render::Scene {
         use rlevo_core::render::{Point2, Rect, Scene};
@@ -656,12 +693,13 @@ impl<D: AcrobotDynamicsFn> rlevo_core::render::SceneSource for Acrobot<D> {
             elbow.y - l2 * (s.theta1 + s.theta2).cos(),
         );
         let reach = l1 + l2 + 0.2;
+        let goal = goal_height(&self.config);
         Scene::new()
             .with_line_strips("links", [[pivot, elbow, tip]])
             .with_points("joints", [pivot, elbow])
             .with_line_strips(
                 "goal",
-                [[Point2::new(-reach, 1.0), Point2::new(reach, 1.0)]],
+                [[Point2::new(-reach, goal), Point2::new(reach, goal)]],
             )
             .with_scalars(
                 "joint",
@@ -751,8 +789,9 @@ impl<D: AcrobotDynamicsFn + Default> Environment for Acrobot<D> {
     /// Advances the simulation by one time step and returns the resulting snapshot.
     ///
     /// Applies optional torque noise (if `config.torque_noise_max > 0`),
-    /// integrates the dynamics with RK4, clamps joint velocities, and checks
-    /// the terminal condition. The reward is `-1.0` on non-terminal steps and
+    /// integrates the dynamics with RK4, wraps the joint angles to
+    /// `$[-\pi, \pi]$`, clamps the joint velocities, and checks the terminal
+    /// condition. The reward is `-1.0` on non-terminal steps and
     /// `0.0` on the terminal step.
     ///
     /// # Errors
@@ -783,7 +822,7 @@ impl<D: AcrobotDynamicsFn + Default> Environment for Acrobot<D> {
         let cfg = &self.config;
         let dyn_ref = &self.dynamics;
         let ns = rk4(|s| dyn_ref.dsdt(s, torque, cfg), s, cfg.dt);
-        self.state = Self::clamp_velocities(AcrobotState::from_array(ns), cfg);
+        self.state = Self::wrap_and_clamp(AcrobotState::from_array(ns), cfg);
         self.steps += 1;
 
         let terminated = Self::is_terminal(&self.state, &self.config);
@@ -906,9 +945,173 @@ mod tests {
             theta1_dot: 100.0,
             theta2_dot: -100.0,
         };
-        let clamped = DefaultAcrobot::clamp_velocities(over_state, &cfg);
+        let clamped = DefaultAcrobot::wrap_and_clamp(over_state, &cfg);
         assert!(clamped.theta1_dot <= cfg.max_vel_1);
         assert!(clamped.theta2_dot >= -cfg.max_vel_2);
+    }
+
+    // ── angle wrap ────────────────────────────────────────────────────────
+
+    #[test]
+    /// Verifies `wrap_angle` on its three kinds of input: an angle in range
+    /// comes back bit for bit (both ends included), an angle out of range comes
+    /// back as the same direction inside the range, and a non-finite angle is
+    /// passed through.
+    fn test_wrap_angle_known_values() {
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+        for inside in [0.0_f32, -0.0, 1.0, -1.0, PI, -PI] {
+            assert_eq!(
+                wrap_angle(inside).to_bits(),
+                inside.to_bits(),
+                "{inside} is in range and must come back unchanged"
+            );
+        }
+        for (outside, expected) in [
+            (3.0 * FRAC_PI_2, -FRAC_PI_2),
+            (-3.0 * FRAC_PI_2, FRAC_PI_2),
+            (TAU + 1.0, 1.0),
+            (-TAU - 1.0, -1.0),
+            (100.0 * TAU + 0.5, 0.5),
+        ] {
+            let wrapped = wrap_angle(outside);
+            assert!(
+                (wrapped - expected).abs() < 1e-3,
+                "wrap_angle({outside}) = {wrapped}, expected {expected}"
+            );
+            assert!(wrapped.abs() <= PI, "{wrapped} is out of range");
+        }
+        assert!(wrap_angle(f32::NAN).is_nan());
+        assert_eq!(wrap_angle(f32::INFINITY), f32::INFINITY);
+        assert_eq!(wrap_angle(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    /// Verifies `step()` stores wrapped angles. Link 2 starts just short of
+    /// `$\pi$` and turning at its velocity limit, so one step carries it
+    /// several radians past the end of the range; the stored angle must be
+    /// back inside it.
+    fn test_acrobot_step_wraps_an_angle_that_leaves_the_range() {
+        use std::f32::consts::PI;
+
+        let mut env = default_env();
+        env.reset().expect("reset must succeed");
+        env.state = AcrobotState {
+            theta1: 0.0,
+            theta2: 3.0,
+            theta1_dot: 0.0,
+            theta2_dot: env.config.max_vel_2,
+        };
+        let snap = env
+            .step(AcrobotAction::TorquePos)
+            .expect("step must succeed");
+        assert!(
+            !snap.status.is_done(),
+            "the scenario needs a step that keeps the episode running"
+        );
+        assert!(
+            env.state.theta1.abs() <= PI && env.state.theta2.abs() <= PI,
+            "angles must be stored in [-pi, pi], got {:?}",
+            env.state
+        );
+    }
+
+    #[test]
+    /// Verifies the stored angles stay in `$[-\pi, \pi]$` over long episodes.
+    /// Random torques spin link 2 through many turns before the tip reaches
+    /// the goal; unwrapped, `$\theta_2$` passed 100 rad in these runs.
+    fn test_acrobot_angles_stay_in_range_over_long_episodes() {
+        use rand::RngExt;
+        use std::f32::consts::PI;
+
+        const MAX_STEPS: usize = 5_000;
+
+        for seed in 0..3_u64 {
+            let mut env = DefaultAcrobot::with_config(AcrobotConfig {
+                seed,
+                ..Default::default()
+            })
+            .expect("valid config");
+            env.reset().expect("reset must succeed");
+            let mut rng = StdRng::seed_from_u64(seed ^ 0xABCD);
+            for step in 0..MAX_STEPS {
+                let action = AcrobotAction::from_index(rng.random_range(0..3));
+                let snap = env.step(action).expect("step must succeed");
+                assert!(
+                    env.state.theta1.abs() <= PI && env.state.theta2.abs() <= PI,
+                    "seed {seed}, step {step}: angles left [-pi, pi]: {:?}",
+                    env.state
+                );
+                if snap.status.is_done() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // ── goal height ───────────────────────────────────────────────────────
+
+    #[test]
+    /// Verifies a short arm can finish. With both links 0.4 m the tip peaks at
+    /// 0.8 m, below a goal fixed at 1 m; the goal is one length of link 1, so
+    /// the upright arm is terminal.
+    fn test_acrobot_short_arm_terminates_when_upright() {
+        let cfg = AcrobotConfig {
+            link_length_1: 0.4,
+            link_length_2: 0.4,
+            ..Default::default()
+        };
+        let upright = AcrobotState {
+            theta1: std::f32::consts::PI,
+            theta2: 0.0,
+            theta1_dot: 0.0,
+            theta2_dot: 0.0,
+        };
+        assert!(DefaultAcrobot::is_terminal(&upright, &cfg));
+    }
+
+    #[test]
+    /// Verifies the goal scales with the arm. With both links 2 m, a tip 1.5 m
+    /// above the pivot is past a goal fixed at 1 m but short of one link
+    /// length, and a tip 2.5 m above is past it.
+    fn test_acrobot_long_arm_goal_is_one_link_length() {
+        let cfg = AcrobotConfig {
+            link_length_1: 2.0,
+            link_length_2: 2.0,
+            ..Default::default()
+        };
+        // Straight arm: height = -4 cos(theta1).
+        let at_height = |height: f32| AcrobotState {
+            theta1: (-height / 4.0).acos(),
+            theta2: 0.0,
+            theta1_dot: 0.0,
+            theta2_dot: 0.0,
+        };
+        assert!(!DefaultAcrobot::is_terminal(&at_height(1.5), &cfg));
+        assert!(DefaultAcrobot::is_terminal(&at_height(2.5), &cfg));
+    }
+
+    #[test]
+    /// Verifies the default configuration's goal is Gymnasium's test,
+    /// `$-\cos\theta_1 - \cos(\theta_1+\theta_2) > 1$`, on states either side
+    /// of it.
+    fn test_acrobot_default_goal_is_gymnasiums() {
+        let cfg = AcrobotConfig::default();
+        // -cos(theta1) - cos(theta1 + theta2) for the unit arm.
+        let unit_height = |s: &AcrobotState| -s.theta1.cos() - (s.theta1 + s.theta2).cos();
+        for (theta1, theta2) in [(2.0_f32, 0.3_f32), (1.6, 1.0), (2.5, -1.2), (0.4, 2.9)] {
+            let state = AcrobotState {
+                theta1,
+                theta2,
+                theta1_dot: 0.0,
+                theta2_dot: 0.0,
+            };
+            assert_eq!(
+                DefaultAcrobot::is_terminal(&state, &cfg),
+                unit_height(&state) > 1.0,
+                "theta1 {theta1}, theta2 {theta2}"
+            );
+        }
     }
 
     #[test]
@@ -1244,5 +1447,23 @@ mod scene_tests {
             panic!("joint")
         };
         assert_eq!(names, &["theta1", "theta2", "theta1_dot", "theta2_dot"]);
+    }
+
+    /// The goal line is drawn where the episode ends: one length of link 1
+    /// above the pivot, whatever that length is.
+    #[test]
+    fn the_goal_line_is_one_link_length_above_the_pivot() {
+        let env = DefaultAcrobot::with_config(AcrobotConfig {
+            link_length_1: 0.5,
+            link_length_2: 0.75,
+            ..Default::default()
+        })
+        .expect("valid");
+        let scene = env.scene();
+        let goal = scene.parts().find(|(n, _)| *n == "goal").map(|(_, p)| p);
+        let Some(Primitive::LineStrips { strips, .. }) = goal else {
+            panic!("goal")
+        };
+        assert!(strips[0].iter().all(|p| (p.y - 0.5).abs() < 1e-6));
     }
 }
