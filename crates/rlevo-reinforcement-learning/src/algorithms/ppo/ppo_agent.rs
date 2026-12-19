@@ -15,7 +15,7 @@ use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::fitness::{Metric, UPDATE_TARGET};
 
 use crate::algorithms::shared::{FiniteLossGuard, FiniteObsGuard, Slot, rl_counter};
-use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
+use crate::algorithms::shared::{assert_batch_rank, upload_one};
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
 use rlevo_core::environment::EpisodeStatus;
@@ -28,12 +28,27 @@ use crate::algorithms::ppo::policies;
 use crate::algorithms::ppo::ppo_config::{PpoTrainingConfig, annealed_learning_rate};
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
-use crate::algorithms::ppo::rollout::{RolloutBuffer, RolloutGuard, StepEnd, gather_f32};
+use crate::algorithms::ppo::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
 
 /// Why a PPO loss cannot report a length mismatch from an update: the stored
 /// columns are gathered for the rows of one minibatch, and the policy and
 /// value heads return one entry for each row they are given.
 pub(crate) const ONE_CHUNK: &str = "every loss input has one entry per minibatch row";
+
+/// Why a minibatch cannot fail to build in the update: the update runs on a
+/// finished rollout, and its indices are the ones that rollout's buffer drew.
+pub(crate) const FINISHED_ROLLOUT: &str =
+    "the update runs on a finished rollout, over indices its buffer drew";
+
+/// Why a step cannot be refused by the rollout buffer: the buffer is trained
+/// on and cleared when it reaches `num_steps`, its capacity, and a sampled
+/// action row is as wide as the policy's `action_dim`, which sized the buffer.
+pub(crate) const ROOM_FOR_A_STEP: &str =
+    "the rollout is cleared at num_steps and a sampled row is action_dim wide";
+
+/// Why the last stored step can be truncated: a continuation observation is
+/// kept only while that step is `Running`.
+pub(crate) const OPEN_STEP: &str = "a continuation is kept only while the last step is Running";
 
 /// Single-step output used by the rollout loop to step the env and push into
 /// the buffer.
@@ -616,14 +631,16 @@ where
             EpisodeStatus::Terminated => StepEnd::Terminated,
             EpisodeStatus::Running => StepEnd::Running,
         };
-        self.buffer.push_step(
-            obs,
-            &action.raw_row,
-            action.log_prob,
-            action.value,
-            reward,
-            end,
-        );
+        self.buffer
+            .push_step(
+                obs,
+                &action.raw_row,
+                action.log_prob,
+                action.value,
+                reward,
+                end,
+            )
+            .expect(ROOM_FOR_A_STEP);
         self.step += 1;
     }
 
@@ -698,8 +715,6 @@ where
         let mut policy_healthy = 0_usize;
         let mut value_healthy = 0_usize;
 
-        let numel_per_obs: usize = row_len::<O>();
-
         'epochs: for _epoch in 0..self.config.update_epochs {
             epochs_run += 1;
             let indices = self.buffer.indices_shuffled(rng);
@@ -710,27 +725,19 @@ where
                 if chunk.is_empty() {
                     continue;
                 }
-                let n = chunk.len();
-
-                // Stage minibatch observations host-side, then upload once
-                // below: `to_tensor` here would push each row to the device
-                // only to read it straight back, with no op in between.
-                let mut obs_flat: Vec<f32> = Vec::with_capacity(n * numel_per_obs);
-                for &i in chunk {
-                    self.buffer.obs()[i].write_host_row(&mut obs_flat);
-                }
-                let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.device);
-
-                // Action tensor.
-                let action_flat = self.buffer.gather_action_flat(chunk);
+                let Minibatch {
+                    obs: obs_batch,
+                    action_flat,
+                    log_probs: old_lp,
+                    values: old_v,
+                    returns,
+                    advantages: advs_raw,
+                } = self
+                    .buffer
+                    .minibatch::<BOR>(chunk, &self.device)
+                    .expect(FINISHED_ROLLOUT);
                 let actions: P::ActionTensor =
-                    P::action_tensor_from_flat(&action_flat, n, &self.device);
-
-                // Old log_probs, old_values, returns, advantages.
-                let old_lp: Tensor<1> = gather_f32(self.buffer.log_probs(), chunk, &self.device);
-                let old_v: Tensor<1> = gather_f32(self.buffer.values(), chunk, &self.device);
-                let returns: Tensor<1> = gather_f32(self.buffer.returns(), chunk, &self.device);
-                let advs_raw: Tensor<1> = gather_f32(self.buffer.advantages(), chunk, &self.device);
+                    P::action_tensor_from_flat(&action_flat, chunk.len(), &self.device);
                 let advs = if self.config.normalize_advantages {
                     normalize_advantages(advs_raw)
                 } else {
@@ -924,7 +931,9 @@ where
     fn close_open_step(&mut self) {
         if let Some(next_obs) = self.continuation.take() {
             let bootstrap_value = self.value_of(&next_obs);
-            self.buffer.truncate_last_step(bootstrap_value);
+            self.buffer
+                .truncate_last_step(bootstrap_value)
+                .expect(OPEN_STEP);
         }
     }
 }
