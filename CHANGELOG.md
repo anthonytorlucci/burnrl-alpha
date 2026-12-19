@@ -185,6 +185,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   still the numerically lower end. A report's trial carries the last
   generation's five.
 
+### Deprecated
+
+- **Thirteen shipped environments in `rlevo-environments` are deprecated in
+  `0.7.0` and planned for removal in `0.8.0`**, as `rlevo` narrows its built-in
+  environment catalogue to focus on higher-quality research environments:
+  - `box2d::car_racing` — use `box2d::bipedal_walker` for 2-D physics control
+    or `pixel_grid` for rank-3 RGB observations.
+  - `box2d::lunar_lander` (`LunarLanderDiscrete` and `LunarLanderContinuous`) —
+    use `box2d::bipedal_walker` for 2-D physics control.
+  - `classic::mountain_car` (and its `classic::MountainCar*` re-exports) — use
+    `classic::cartpole` or `classic::acrobot` for discrete classic control.
+  - `classic::mountain_car_continuous` (and its
+    `classic::MountainCarContinuous*` re-exports) — use `classic::pendulum` or
+    `box2d::bipedal_walker` for continuous control.
+  - `toy_text::blackjack`, `toy_text::cliff_walking`, and `toy_text::taxi` —
+    use `toy_text::frozen_lake` for a tabular discrete MDP.
+  - `grids::crossing`, `grids::dist_shift`, `grids::lava_gap`,
+    `grids::multi_room`, `grids::unlock`, and `grids::unlock_pickup` (and their
+    `grids::*` re-exports) — use the six retained grid environments
+    (`EmptyEnv`, `DoorKeyEnv`, `DynamicObstaclesEnv`, `FourRoomsEnv`,
+    `GoToDoorEnv`, and `MemoryEnv`).
+
 ### Breaking changes
 
 - **The off-policy configs refuse three settings that could never train,

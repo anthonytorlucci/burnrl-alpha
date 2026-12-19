@@ -98,6 +98,10 @@
 //! so such a script fails either way; the check makes the failure name the
 //! action that ended the episode and what it paid.
 
+// Covers all shipped grid environments, including those deprecated in 0.7.0
+// until their removal in 0.8.0.
+#![allow(deprecated)]
+
 mod common;
 
 use std::collections::HashSet;

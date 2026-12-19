@@ -17,20 +17,20 @@
 //!
 //! # Environments
 //!
-//! | Environment | Module | Observation | Key challenge |
-//! |---|---|---|---|
-//! | [`EmptyEnv`] | [`empty`] | `$7 \times 7 \times 3$` | Baseline navigation, no obstacles |
-//! | [`CrossingEnv`] | [`crossing`] | `$7 \times 7 \times 3$` | Cross sampled lava or wall rivers, one opening each |
-//! | [`DistShiftEnv`] | [`dist_shift`] | `$7 \times 7 \times 3$` | Distribution shift between training and evaluation layouts |
-//! | [`DoorKeyEnv`] | [`door_key`] | `$7 \times 7 \times 3$` | Long-horizon: key pickup → door unlock → goal |
-//! | [`DynamicObstaclesEnv`] | [`dynamic_obstacles`] | `$7 \times 7 \times 3$` | Stochastic ball obstacles that random-walk each step |
-//! | [`FourRoomsEnv`] | [`four_rooms`] | `$7 \times 7 \times 3$` | Multi-room maze; must transit `$\geq 2$` openings |
-//! | [`GoToDoorEnv`] | [`go_to_door`] | **`$7 \times 7 \times 4$`** | Instruction-conditioned: reach the door whose colour matches the per-episode mission |
-//! | [`LavaGapEnv`] | [`lava_gap`] | `$7 \times 7 \times 3$` | Cross a vertical lava strip through one gap |
-//! | [`MemoryEnv`] | [`memory`] | `$7 \times 7 \times 3$` | POMDP recall: see a cue once, match its *type* at a fork long after it leaves view |
-//! | [`MultiRoomEnv`] | [`multi_room`] | `$7 \times 7 \times 3$` | Toggle doors open across a configurable room count |
-//! | [`UnlockEnv`] | [`unlock`] | `$7 \times 7 \times 3$` | Pick up key, unlock and open a door |
-//! | [`UnlockPickupEnv`] | [`unlock_pickup`] | `$7 \times 7 \times 3$` | Unlock a door then retrieve a box from the far room |
+//! | Environment | Module | Observation | Key challenge | Status |
+//! |---|---|---|---|---|
+//! | [`EmptyEnv`] | [`empty`] | `$7 \times 7 \times 3$` | Baseline navigation, no obstacles | active |
+//! | [`DoorKeyEnv`] | [`door_key`] | `$7 \times 7 \times 3$` | Long-horizon: key pickup → door unlock → goal | active |
+//! | [`DynamicObstaclesEnv`] | [`dynamic_obstacles`] | `$7 \times 7 \times 3$` | Stochastic ball obstacles that random-walk each step | active |
+//! | [`FourRoomsEnv`] | [`four_rooms`] | `$7 \times 7 \times 3$` | Multi-room maze; must transit `$\geq 2$` openings | active |
+//! | [`GoToDoorEnv`] | [`go_to_door`] | **`$7 \times 7 \times 4$`** | Instruction-conditioned: reach the door whose colour matches the per-episode mission | active |
+//! | [`MemoryEnv`] | [`memory`] | `$7 \times 7 \times 3$` | POMDP recall: see a cue once, match its *type* at a fork long after it leaves view | active |
+//! | [`CrossingEnv`] | [`crossing`] | `$7 \times 7 \times 3$` | Cross sampled lava or wall rivers, one opening each | deprecated (0.7.0) |
+//! | [`DistShiftEnv`] | [`dist_shift`] | `$7 \times 7 \times 3$` | Distribution shift between training and evaluation layouts | deprecated (0.7.0) |
+//! | [`LavaGapEnv`] | [`lava_gap`] | `$7 \times 7 \times 3$` | Cross a vertical lava strip through one gap | deprecated (0.7.0) |
+//! | [`MultiRoomEnv`] | [`multi_room`] | `$7 \times 7 \times 3$` | Toggle doors open across a configurable room count | deprecated (0.7.0) |
+//! | [`UnlockEnv`] | [`unlock`] | `$7 \times 7 \times 3$` | Pick up key, unlock and open a door | deprecated (0.7.0) |
+//! | [`UnlockPickupEnv`] | [`unlock_pickup`] | `$7 \times 7 \times 3$` | Unlock a door then retrieve a box from the far room | deprecated (0.7.0) |
 //!
 //! # The `GoToDoorEnv` exception: a fourth observation channel
 //!
@@ -51,22 +51,56 @@
 //! policy.
 
 pub mod core;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::four_rooms` or `grids::dynamic_obstacles` instead"
+)]
 pub mod crossing;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` or `grids::four_rooms` instead"
+)]
 pub mod dist_shift;
 pub mod door_key;
 pub mod dynamic_obstacles;
 pub mod empty;
 pub mod four_rooms;
 pub mod go_to_door;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::dynamic_obstacles` or `grids::four_rooms` instead"
+)]
 pub mod lava_gap;
 pub mod memory;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::four_rooms` or `grids::door_key` instead"
+)]
 pub mod multi_room;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` instead"
+)]
 pub mod unlock;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` instead"
+)]
 pub mod unlock_pickup;
 
 pub use core::{Color, GridAction};
 
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::four_rooms` or `grids::dynamic_obstacles` instead"
+)]
+#[allow(deprecated)]
 pub use crossing::{CrossingConfig, CrossingEnv, CrossingKind};
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` or `grids::four_rooms` instead"
+)]
+#[allow(deprecated)]
 pub use dist_shift::{DistShiftConfig, DistShiftEnv, DistShiftVariant};
 pub use door_key::{DoorKeyConfig, DoorKeyEnv};
 pub use dynamic_obstacles::{DynamicObstaclesConfig, DynamicObstaclesEnv};
@@ -76,8 +110,28 @@ pub use go_to_door::{
     DOOR_COUNT, GO_TO_DOOR_OBS_CHANNELS, GoToDoorConfig, GoToDoorEnv, GoToDoorObservation,
     MISSION_CHANNEL, Mission,
 };
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::dynamic_obstacles` or `grids::four_rooms` instead"
+)]
+#[allow(deprecated)]
 pub use lava_gap::{LavaGapConfig, LavaGapEnv};
 pub use memory::{MemoryConfig, MemoryEnv};
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::four_rooms` or `grids::door_key` instead"
+)]
+#[allow(deprecated)]
 pub use multi_room::{MultiRoomConfig, MultiRoomEnv};
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` instead"
+)]
+#[allow(deprecated)]
 pub use unlock::{UnlockConfig, UnlockEnv};
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `grids::door_key` instead"
+)]
+#[allow(deprecated)]
 pub use unlock_pickup::{UnlockPickupConfig, UnlockPickupEnv};

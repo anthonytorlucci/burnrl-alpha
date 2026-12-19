@@ -544,6 +544,7 @@ impl HostRow for MountainCarContinuousObservation {
 /// Draws the hill, the car on it and the goal, as `MountainCar` does.
 impl rlevo_core::render::SceneSource for MountainCarContinuous {
     fn scene(&self) -> rlevo_core::render::Scene {
+        #[allow(deprecated)]
         super::mountain_car::mountain_scene(
             self.config.pos_bounds.lo(),
             self.config.pos_bounds.hi(),

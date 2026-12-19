@@ -1,12 +1,25 @@
 //! Toy-text tabular RL environments.
 //!
 //! Faithful Rust implementations of the canonical Sutton & Barto tabular testbeds:
-//! [`blackjack`], [`taxi`], [`cliff_walking`], and [`frozen_lake`].
+//! [`frozen_lake`], plus deprecated [`blackjack`], [`cliff_walking`], and [`taxi`]
+//! (planned for removal in `0.8.0`).
 //! All environments are discrete MDPs with no physics.
 
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `toy_text::frozen_lake` for a tabular discrete MDP"
+)]
 pub mod blackjack;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `toy_text::frozen_lake` for a tabular discrete MDP"
+)]
 pub mod cliff_walking;
 pub mod frozen_lake;
+#[deprecated(
+    since = "0.7.0",
+    note = "planned for removal in 0.8.0 as rlevo narrows its shipped environment suite; use `toy_text::frozen_lake` for a tabular discrete MDP"
+)]
 pub mod taxi;
 
 /// Error returned when a custom [`frozen_lake::FrozenMapSpec::Custom`] map fails validation,

@@ -18,8 +18,8 @@ Ports of the canonical Gymnasium control tasks implemented in pure Rust.
 |---|---|---|---|---|
 | `CartPole` | `classic::CartPole` | 4-D continuous | Discrete(2) | Physics match Gymnasium `CartPole-v1`'s frictionless, corrected-dynamics formulation (Florian, 2007) |
 | `Acrobot` | `classic::Acrobot` | 6-D continuous | Discrete(3) | Sutton two-link dynamics |
-| `MountainCar` | `classic::MountainCar` | 2-D continuous | Discrete(3) | Sparse reward; needs exploration |
-| `MountainCarContinuous` | `classic::MountainCarContinuous` | 2-D continuous | Continuous(1) | Dense reward variant |
+| `MountainCar` | `classic::MountainCar` | 2-D continuous | Discrete(3) | **Deprecated in 0.7.0** (planned for removal in 0.8.0); sparse reward |
+| `MountainCarContinuous` | `classic::MountainCarContinuous` | 2-D continuous | Continuous(1) | **Deprecated in 0.7.0** (planned for removal in 0.8.0); dense reward variant |
 | `Pendulum` | `classic::Pendulum` | 3-D continuous | Continuous(1) | Underactuated swing-up |
 | `SantaFeAnt` | `classic::santa_fe_ant` | 1-D | Discrete(3) | POMDP food-foraging trail; the one-bit percept is not Markov |
 | `TenArmedBandit` | `classic::bandit::k_armed` | 1-D | Discrete(K) | k-armed testbed from Sutton & Barto, Chapter 2 |
@@ -34,12 +34,12 @@ Ports of the canonical Gymnasium control tasks implemented in pure Rust.
 
 Tabular MDPs for baseline algorithm validation. Every state is fully observable.
 
-| Environment | Module | State space | Action |
-|---|---|---|---|
-| `FrozenLake` | `toy_text::FrozenLake` | 16 or 64 discrete | Discrete(4) |
-| `CliffWalking` | `toy_text::CliffWalking` | 48 discrete | Discrete(4) |
-| `Taxi` | `toy_text::Taxi` | 500 discrete | Discrete(6) |
-| `Blackjack` | `toy_text::Blackjack` | $32 \times 11 \times 2$ discrete | Discrete(2) |
+| Environment | Module | State space | Action | Status |
+|---|---|---|---|---|
+| `FrozenLake` | `toy_text::FrozenLake` | 16 or 64 discrete | Discrete(4) | Active |
+| `CliffWalking` | `toy_text::CliffWalking` | 48 discrete | Discrete(4) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `Taxi` | `toy_text::Taxi` | 500 discrete | Discrete(6) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `Blackjack` | `toy_text::Blackjack` | $32 \times 11 \times 2$ discrete | Discrete(2) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
 
 ---
 
@@ -49,20 +49,20 @@ Twelve partially observable grid environments inspired by [Farama Minigrid](http
 
 Eleven of the twelve encode that view as the shared 3-channel `GridObservation` (`[type, color, state]` per cell). **`GoToDoorEnv` is the one exception**: it emits a bespoke 4-channel `GoToDoorObservation`, whose extra channel carries the episode's mission (ADR 0043 — see the row below).
 
-| Environment | Grid size | Observation | Key mechanic |
-|---|---|---|---|
-| `EmptyEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Reach the goal |
-| `DoorKeyEnv` | $8 \times 8$ | $7 \times 7 \times 3$ | Pick up key, unlock door, reach goal |
-| `LavaGapEnv` | $7 \times 7$ | $7 \times 7 \times 3$ | Navigate a gap in a lava wall |
-| `FourRoomsEnv` | $19 \times 19$ | $7 \times 7 \times 3$ | Long-horizon exploration |
-| `UnlockEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Single lock/key |
-| `UnlockPickupEnv` | $7 \times 7$ | $7 \times 7 \times 3$ | Unlock then pick up object |
-| `MemoryEnv` | $13 \times 13$ (min 11, odd) | $7 \times 7 \times 3$ | POMDP recall: a green Key-or-Ball cue is **sampled each episode**, then must be matched by *type* at a fork from which the cue is not observable |
-| `MultiRoomEnv` | variable | $7 \times 7 \times 3$ | Chain of rooms |
-| `CrossingEnv` | $11 \times 11$ | $7 \times 7 \times 3$ | Navigate obstacles |
-| `DistShiftEnv` | $9\times$… | $7 \times 7 \times 3$ | Adaption to distribution shift |
-| `DynamicObstaclesEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Moving obstacles |
-| `GoToDoorEnv` | $6 \times 6$ | **$7 \times 7 \times 4$** | Instruction-conditioned: the four door colours **and the target are re-sampled each episode**; the mission colour rides in observation channel 3, broadcast to every cell |
+| Environment | Grid size | Observation | Key mechanic | Status |
+|---|---|---|---|---|
+| `EmptyEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Reach the goal | Active |
+| `DoorKeyEnv` | $8 \times 8$ | $7 \times 7 \times 3$ | Pick up key, unlock door, reach goal | Active |
+| `FourRoomsEnv` | $19 \times 19$ | $7 \times 7 \times 3$ | Long-horizon exploration | Active |
+| `MemoryEnv` | $13 \times 13$ (min 11, odd) | $7 \times 7 \times 3$ | POMDP recall: a green Key-or-Ball cue is **sampled each episode**, then must be matched by *type* at a fork from which the cue is not observable | Active |
+| `DynamicObstaclesEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Moving obstacles | Active |
+| `GoToDoorEnv` | $6 \times 6$ | **$7 \times 7 \times 4$** | Instruction-conditioned: the four door colours **and the target are re-sampled each episode**; the mission colour rides in observation channel 3, broadcast to every cell | Active |
+| `LavaGapEnv` | $7 \times 7$ | $7 \times 7 \times 3$ | Navigate a gap in a lava wall | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `UnlockEnv` | $6 \times 6$ | $7 \times 7 \times 3$ | Single lock/key | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `UnlockPickupEnv` | $7 \times 7$ | $7 \times 7 \times 3$ | Unlock then pick up object | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `MultiRoomEnv` | variable | $7 \times 7 \times 3$ | Chain of rooms | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `CrossingEnv` | $11 \times 11$ | $7 \times 7 \times 3$ | Navigate obstacles | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `DistShiftEnv` | $9\times$… | $7 \times 7 \times 3$ | Adaption to distribution shift | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
 
 Observations are **occluded** for eight of the twelve grid environments, matching canonical Minigrid per-environment: `MiniGridEnv.__init__` defaults `see_through_walls=False`, and only `EmptyEnv`, `DistShiftEnv`, `DynamicObstaclesEnv`, and `GoToDoorEnv` opt out. Each environment states its own value as an inherent `const VISIBILITY`, so `grep -rn "const VISIBILITY"` audits the whole family against upstream; ADR 0063 holds the table and the reasoning.
 
@@ -84,12 +84,12 @@ Since the leak zone is fixed while the corridor grows, the **recall horizon scal
 
 Continuous-control environments powered by [Rapier2D](https://rapier.rs). Enabled by the `box2d` feature (default on).
 
-| Environment | Module | Observation | Action |
-|---|---|---|---|
-| `BipedalWalker` | `box2d::BipedalWalker` | 24-D continuous | Continuous(4) |
-| `LunarLanderDiscrete` | `box2d::lunar_lander` | 8-D continuous | Discrete(4) |
-| `LunarLanderContinuous` | `box2d::lunar_lander` | 8-D continuous | Continuous(2) |
-| `CarRacing` | `box2d::CarRacing` | $96 \times 96$ pixel | Continuous(3) |
+| Environment | Module | Observation | Action | Status |
+|---|---|---|---|---|
+| `BipedalWalker` | `box2d::BipedalWalker` | 24-D continuous | Continuous(4) | Active |
+| `LunarLanderDiscrete` | `box2d::lunar_lander` | 8-D continuous | Discrete(4) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `LunarLanderContinuous` | `box2d::lunar_lander` | 8-D continuous | Continuous(2) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
+| `CarRacing` | `box2d::CarRacing` | $96 \times 96$ pixel | Continuous(3) | Deprecated in 0.7.0 (planned for removal in 0.8.0) |
 
 ---
 

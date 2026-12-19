@@ -13,6 +13,10 @@
 //!     --features box2d,rerun
 //! ```
 
+// Exercises `LunarLanderDiscrete` (deprecated in 0.7.0); `BipedalWalker`
+// replaces it in `rlevo-rerun` examples before removal in 0.8.0.
+#![allow(deprecated)]
+
 use std::path::PathBuf;
 
 use rand::Rng;

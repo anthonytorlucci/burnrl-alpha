@@ -124,6 +124,10 @@
 //! written for them. Do **not** fabricate one; if any of those configs later
 //! grows a real constraint, add its case here at the same time.
 
+// Covers all shipped environment configs, including those deprecated in 0.7.0
+// until their removal in 0.8.0.
+#![allow(deprecated)]
+
 use rlevo_core::config::{ConfigError, ConstraintKind};
 
 use rlevo_environments::classic::{

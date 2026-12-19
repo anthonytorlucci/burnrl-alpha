@@ -42,6 +42,10 @@
 //! single-crate integration test, so it lives here rather than in either
 //! module's in-source `#[cfg(test)]` block.
 
+// Exercises `CliffWalking` (deprecated in 0.7.0) until it is ported to an
+// active deterministic environment on removal in 0.8.0.
+#![allow(deprecated)]
+
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus};
 use rlevo_environments::toy_text::cliff_walking::{
     CliffWalking, CliffWalkingAction, CliffWalkingConfig,

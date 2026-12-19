@@ -29,6 +29,9 @@
 //! cargo bench -p rlevo --bench mountain_car_rl -- --test
 //! ```
 
+// Exercises `MountainCar` (deprecated in 0.7.0, planned for removal in 0.8.0).
+#![allow(deprecated)]
+
 use burn::tensor::Device;
 use std::hint::black_box;
 
