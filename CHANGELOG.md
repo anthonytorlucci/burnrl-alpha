@@ -605,6 +605,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - A joint angle in the observation is wrapped into `(-pi, pi]`. It was
     the difference of two body angles and jumped by a turn.
 
+- **A `TerrainGenerator` draws from any `Rng`**
+  (`rlevo_environments::box2d::bipedal_walker`). `generate` takes
+  `&mut dyn rand::Rng` where it took `&mut StdRng`. An implementor changes
+  the parameter's type and nothing in the body: `random` and `random_range`
+  work on `dyn Rng` as they did. A caller's `&mut StdRng` still passes as
+  it is. The three shipped generators give the same points from the same
+  seed. `RoughTerrain` and `HardcoreTerrain` are now `Copy`, as
+  `FlatTerrain` was.
+
 ### Fixed
 
 - **A landscape gives `NaN` for a point with a `NaN` coordinate, all 23 of
