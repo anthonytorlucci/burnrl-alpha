@@ -66,7 +66,7 @@ pub fn assert_ignored_tests_are_claimed() -> Result<()> {
     for member in get_workspace_members(WorkspaceMemberType::Crate) {
         let root = Path::new(&member.path);
 
-        if let Some(file) = find_ignored_test(&root.join("src"))?
+        if let Some(file) = first_file_with_line(&root.join("src"), is_ignore_attribute)?
             && !is_claimed(&member.name, None)
         {
             unclaimed.push(format!("{} --lib ({})", member.name, file.display()));
@@ -102,11 +102,15 @@ fn is_claimed(package: &str, test: Option<&str>) -> bool {
     super::test_heavy::claims(package, test) || super::test_gpu::claims(package, test)
 }
 
-/// The first file under `dir` carrying an `#[ignore]` attribute, if any.
+/// The first Rust source file under `dir` with a line `matches` accepts, if any.
 ///
 /// Recursive: a crate's unit tests are one cargo target no matter how deeply its
-/// modules nest.
-fn find_ignored_test(dir: &Path) -> Result<Option<PathBuf>> {
+/// modules nest. A `dir` that does not exist holds no such file.
+///
+/// # Errors
+///
+/// Returns any I/O error from walking `dir` or reading a file in it.
+pub fn first_file_with_line(dir: &Path, matches: fn(&str) -> bool) -> Result<Option<PathBuf>> {
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -114,10 +118,10 @@ fn find_ignored_test(dir: &Path) -> Result<Option<PathBuf>> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            if let Some(found) = find_ignored_test(&path)? {
+            if let Some(found) = first_file_with_line(&path, matches)? {
                 return Ok(Some(found));
             }
-        } else if has_ignored_test(&path)? {
+        } else if has_line(&path, matches)? {
             return Ok(Some(path));
         }
     }
@@ -137,7 +141,8 @@ fn integration_targets_with_ignored_tests(dir: &Path) -> Result<Vec<(String, Pat
     let mut targets = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "rs") || !has_ignored_test(&path)? {
+        if path.extension().is_none_or(|ext| ext != "rs") || !has_line(&path, is_ignore_attribute)?
+        {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -149,13 +154,17 @@ fn integration_targets_with_ignored_tests(dir: &Path) -> Result<Vec<(String, Pat
     Ok(targets)
 }
 
-/// Whether `path` is a Rust source file containing an `#[ignore]` attribute.
-fn has_ignored_test(path: &Path) -> Result<bool> {
+/// Whether `path` is a Rust source file with a line `matches` accepts.
+fn has_line(path: &Path, matches: fn(&str) -> bool) -> Result<bool> {
     if path.extension().is_none_or(|ext| ext != "rs") {
         return Ok(false);
     }
     let source = fs::read_to_string(path)?;
-    Ok(source
-        .lines()
-        .any(|line| line.trim_start().starts_with("#[ignore")))
+    Ok(source.lines().any(matches))
+}
+
+/// Whether `line` is an `#[ignore]` attribute: its first non-whitespace is
+/// `#[ignore`, which a `//`, `///` or `//!` mention of one is not.
+fn is_ignore_attribute(line: &str) -> bool {
+    line.trim_start().starts_with("#[ignore")
 }

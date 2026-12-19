@@ -1,6 +1,7 @@
 //! Fast tier — every crate's default test set, the pull-request gate.
 //!
-//! One `cargo test -p <crate>` per workspace crate. [`FAST_CRATES`] is the
+//! One `cargo test -p <crate>` per workspace crate, and a second under
+//! `--release` for a crate with release-only code. [`FAST_CRATES`] is the
 //! gate's source of truth: `.github/workflows/crate-tests.yml` builds its `test`
 //! matrix from `--list` rather than restating the crates in YAML. Two properties
 //! are load-bearing and are enforced here rather than left to convention:
@@ -13,6 +14,12 @@
 //!    target whose `required-features` are unmet, and compiles a
 //!    `#![cfg(feature = ...)]` file to nothing — in both cases silently, with a
 //!    zero exit code. The `features` column records what each crate needs.
+//! 3. **Release-only code gets a release run.** An item under
+//!    `#[cfg(not(debug_assertions))]` is compiled to nothing by a plain
+//!    `cargo test`, as silently as an unmet feature. A crate with such an item
+//!    is tested twice, the second time with `--release`; the `release` column
+//!    records which, and `assert_release_only_code_is_run` compares it against
+//!    the sources on every invocation, in both directions.
 //!
 //! # Examples
 //!
@@ -22,6 +29,8 @@
 //! cargo xtask test-fast -x rlevo-examples
 //! cargo xtask test-fast --list
 //! ```
+
+use std::path::Path;
 
 use anyhow::Result;
 use tracel_xtask::prelude::*;
@@ -39,6 +48,11 @@ struct FastCrate {
     /// A non-empty list means a bare `cargo test -p <crate>` under-tests the
     /// crate without saying so.
     features: &'static [&'static str],
+    /// Whether to run the crate's tests a second time under `--release`.
+    ///
+    /// `true` exactly when the crate has an item gated on
+    /// `not(debug_assertions)`, which the debug run compiles to nothing.
+    release: bool,
 }
 
 /// The tier. Keep total over the workspace members — `assert_tier_is_total`
@@ -47,18 +61,22 @@ const FAST_CRATES: &[FastCrate] = &[
     FastCrate {
         name: "rlevo-core",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-harness",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-environments",
         features: &[],
+        release: true,
     },
     FastCrate {
         name: "rlevo-evolution",
         features: &[],
+        release: false,
     },
     // The `rerun_*` examples carry `required-features` (`rerun`, plus `box2d`
     // or `locomotion`) that this tier does not enable; `.github/workflows/viz-examples.yml`
@@ -66,26 +84,32 @@ const FAST_CRATES: &[FastCrate] = &[
     FastCrate {
         name: "rlevo-examples",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-hybrid",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-reinforcement-learning",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-rerun",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo-test-support",
         features: &[],
+        release: false,
     },
     FastCrate {
         name: "rlevo",
         features: &[],
+        release: false,
     },
     // The probe runner's own logic: what counts as a hand-added crate, which
     // paths leave the contract crate, how step lines become a verdict. A
@@ -93,6 +117,7 @@ const FAST_CRATES: &[FastCrate] = &[
     FastCrate {
         name: "xtask",
         features: &[],
+        release: false,
     },
 ];
 
@@ -137,6 +162,7 @@ pub struct TestFastCmdArgs {
 /// named a crate outside the tier, or if any crate's tests fail.
 pub fn handle_command(args: &TestFastCmdArgs, _env: Environment, _ctx: Context) -> Result<()> {
     assert_tier_is_total()?;
+    assert_release_only_code_is_run()?;
 
     if args.list {
         tiers::print_json_list(FAST_CRATES.iter().map(|entry| entry.name.to_string()));
@@ -146,9 +172,85 @@ pub fn handle_command(args: &TestFastCmdArgs, _env: Environment, _ctx: Context) 
     reject_unknown_selection(args)?;
 
     for entry in FAST_CRATES {
-        run_fast_test(entry, args)?;
+        run_fast_test(entry, Profile::Debug, args)?;
+        if entry.release {
+            run_fast_test(entry, Profile::Release, args)?;
+        }
     }
     Ok(())
+}
+
+/// The cargo profile a tier run builds with.
+#[derive(Clone, Copy)]
+enum Profile {
+    Debug,
+    Release,
+}
+
+/// Whether `line` is an attribute gating an item on `not(debug_assertions)`.
+///
+/// An attribute line, `#[...]` or `#![...]`, that names the predicate: the
+/// plain `cfg`, a `cfg_attr`, or the predicate inside `all(..)` or `any(..)`.
+/// A comment that mentions one is not an attribute. A `cfg!(..)` expression
+/// in a function body is not seen: the function still compiles in both
+/// profiles, so there is a test to run in each.
+fn is_release_gate(line: &str) -> bool {
+    line.trim_start().starts_with('#') && line.contains("not(debug_assertions)")
+}
+
+/// What is wrong with one crate's `release` flag, given whether its sources
+/// hold release-only code, or `None` if the two agree.
+fn release_flag_defect(name: &str, release: bool, gated: Option<&Path>) -> Option<String> {
+    match (release, gated) {
+        (false, Some(file)) => Some(format!(
+            "{name}: {} has an item under `not(debug_assertions)`, which no run compiles. \
+             Set `release: true` for the crate in FAST_CRATES.",
+            file.display()
+        )),
+        (true, None) => Some(format!(
+            "{name}: `release: true`, but no item in the crate is under \
+             `not(debug_assertions)`. Set it to `false`; the second run tests nothing the \
+             first did not."
+        )),
+        _ => None,
+    }
+}
+
+/// Fail unless the crates run under `--release` are exactly the crates with
+/// release-only code.
+///
+/// Reads each member's `src/` and `tests/` trees for an attribute
+/// [`is_release_gate`] accepts. A crate with one and no release run has code no
+/// pull-request check compiles, and a test under it passes by never existing.
+/// A crate with a release run and no such code builds twice for nothing.
+fn assert_release_only_code_is_run() -> Result<()> {
+    let mut defects: Vec<String> = Vec::new();
+
+    for member in get_workspace_members(WorkspaceMemberType::Crate) {
+        let Some(entry) = FAST_CRATES.iter().find(|entry| entry.name == member.name) else {
+            // Not in the tier: `assert_tier_is_total` has already excused it.
+            continue;
+        };
+        let root = Path::new(&member.path);
+        let gated = match tiers::first_file_with_line(&root.join("src"), is_release_gate)? {
+            Some(file) => Some(file),
+            None => tiers::first_file_with_line(&root.join("tests"), is_release_gate)?,
+        };
+        defects.extend(release_flag_defect(
+            entry.name,
+            entry.release,
+            gated.as_deref(),
+        ));
+    }
+
+    if defects.is_empty() {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "the fast tier's release runs do not match the sources:\n  {}",
+        defects.join("\n  ")
+    )
 }
 
 /// Fail if any workspace member is neither in the tier nor explicitly excused.
@@ -207,10 +309,18 @@ fn reject_unknown_selection(args: &TestFastCmdArgs) -> Result<()> {
     )
 }
 
-fn run_fast_test(entry: &FastCrate, args: &TestFastCmdArgs) -> Result<()> {
-    group!("Fast Tests: {}", entry.name);
+fn run_fast_test(entry: &FastCrate, profile: Profile, args: &TestFastCmdArgs) -> Result<()> {
+    let label = match profile {
+        Profile::Debug => entry.name.to_string(),
+        Profile::Release => format!("{} (release)", entry.name),
+    };
+    group!("Fast Tests: {label}");
 
-    let mut cmd_args = vec!["test".to_string(), "-p".to_string(), entry.name.to_string()];
+    let mut cmd_args = vec!["test".to_string()];
+    if matches!(profile, Profile::Release) {
+        cmd_args.push("--release".to_string());
+    }
+    cmd_args.extend(["-p".to_string(), entry.name.to_string()]);
     if !entry.features.is_empty() {
         cmd_args.extend(["--features".to_string(), entry.features.join(",")]);
     }
@@ -228,11 +338,57 @@ fn run_fast_test(entry: &FastCrate, args: &TestFastCmdArgs) -> Result<()> {
         None,
         &args.exclude,
         &args.only,
-        &format!("Fast tests failed for '{}'", entry.name),
+        &format!("Fast tests failed for '{label}'"),
         None,
         None,
     )?;
 
     endgroup!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{is_release_gate, release_flag_defect};
+
+    #[test]
+    fn a_release_gate_is_an_attribute_naming_the_predicate() {
+        // Built from parts so that this file holds no line the tier's own scan
+        // of `xtask` would read as a gate.
+        let predicate = "not(debug_assertions)";
+        for gate in [
+            format!("#[cfg({predicate})]"),
+            format!("    #[cfg({predicate})]"),
+            format!("#![cfg({predicate})]"),
+            format!("#[cfg(all(test, {predicate}))]"),
+            format!("#[cfg_attr({predicate}, ignore)]"),
+        ] {
+            assert!(is_release_gate(&gate), "{gate}");
+        }
+        for other in [
+            format!("// #[cfg({predicate})] would hide this"),
+            format!("/// gated on `{predicate}`"),
+            format!("if cfg!({predicate}) {{"),
+            "#[cfg(debug_assertions)]".to_string(),
+            "#[test]".to_string(),
+            String::new(),
+        ] {
+            assert!(!is_release_gate(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_release_flag_must_match_the_sources_in_both_directions() {
+        let file = Path::new("crates/x/src/lib.rs");
+        assert_eq!(release_flag_defect("x", true, Some(file)), None);
+        assert_eq!(release_flag_defect("x", false, None), None);
+
+        let unrun = release_flag_defect("x", false, Some(file)).expect("gated code with no run");
+        assert!(unrun.contains("crates/x/src/lib.rs") && unrun.contains("release: true"));
+
+        let idle = release_flag_defect("x", true, None).expect("a run with nothing gated");
+        assert!(idle.contains("`release: true`, but no item"));
+    }
 }

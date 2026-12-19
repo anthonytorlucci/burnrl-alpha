@@ -330,6 +330,11 @@ jobs:
   # nothing — both silently, with a zero exit code. Any future crate that needs
   # extra features for its fast tests declares them in `FAST_CRATES`.
   #
+  # A crate whose `FAST_CRATES` row says `release: true` is tested twice in its
+  # job, the second time with `--release`. That row is set exactly for crates
+  # with code under `#[cfg(not(debug_assertions))]`, which a debug run compiles
+  # to nothing; the command fails if the row and the sources disagree.
+  #
   # The heavy `#[ignore]`d tests are not run here; they are `weekly-tests.yml`'s
   # `cargo xtask test-heavy` tier.
   test:
