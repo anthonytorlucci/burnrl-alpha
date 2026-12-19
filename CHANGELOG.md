@@ -11,6 +11,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **PPO and PPG count the rollout data they refuse**
+  (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`):
+  `PpoAgent` and `PpgAgent` gain `dropped_transitions()`,
+  `dropped_observations()` and `discarded_rollouts()`, and report each
+  through `emit_metrics` as `rl/dropped_transitions`,
+  `rl/dropped_observations` and `rl/discarded_rollouts`. The first two
+  are the counters the six off-policy agents already report (ADR 0113).
 - **`BipedalWalker` emits per-step reward components in `SnapshotMetadata`**
   (`rlevo_environments::box2d::bipedal_walker`): `METADATA_KEY_PROGRESS`
   (`"progress"`), `METADATA_KEY_CONTROL` (`"control"`), and
@@ -660,6 +667,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **One non-finite reward no longer costs PPO or PPG a rollout**
+  (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`): a `NaN` or
+  infinite reward or observation made every advantage of its rollout
+  `NaN`, across episode boundaries, so every minibatch of that update
+  was skipped. PPG also kept the rollout's returns in its auxiliary
+  buffer and skipped the auxiliary minibatches that drew them, up to
+  `n_iteration` rollouts later. The step is now left out of the rollout
+  and the step before it ends as a truncation that bootstraps from its
+  own next observation. A terminated step keeps a non-finite next
+  observation, which is never read. A finished rollout that is still
+  non-finite, from a diverged network or an overflow, is discarded
+  before any update and before PPG's auxiliary buffer sees it
+  (ADR 0113).
+- **The PPO Gaussian head reports a `NaN` `log_std`**
+  (`rlevo_reinforcement_learning::algorithms::ppo::policies`): the
+  per-update scan skipped a `NaN` dimension, so `rl/min_log_std` and
+  `rl/max_log_std` gave the range of the dimensions that still worked
+  and no warning fired. Both are now `NaN` while any dimension is, with
+  one warning naming the dimensions. That head's `log_std` clamp and
+  SAC's keep a `NaN` as `NaN` on every backend (ADR 0066, ADR 0113).
 - **A landscape gives `NaN` for a point with a `NaN` coordinate, all 23 of
   them** (`rlevo_environments::landscapes`). Two answered with a number.
   - `Needle` dropped the coordinate from its penalty sum: `[NaN]` scored

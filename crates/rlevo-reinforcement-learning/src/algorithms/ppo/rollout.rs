@@ -14,6 +14,16 @@
 //! `V(s_continuation)` while its `$\lambda$`-recursion is cut; a terminated step does neither. This
 //! deliberately diverges from `CleanRL`'s default PPO.
 //!
+//! # Non-finite data
+//!
+//! [`compute_gae`] checks nothing, and one non-finite input is enough to lose
+//! a rollout: the recursion runs in reverse, so a `NaN` at step `t` reaches
+//! every earlier step, and it crosses episode boundaries too, because the cut
+//! there is a multiplication by zero and `$0 \cdot \text{NaN}$` is `NaN`.
+//! [`RolloutGuard`] keeps such data out (ADR 0113): it refuses a step whose
+//! reward or observation is non-finite before the step is pushed, and refuses
+//! a finished rollout whose advantages still came out non-finite.
+//!
 //! # Indexing convention
 //!
 //! [`RolloutBuffer::push_step`] stores `obs[t]` together with the status of the
@@ -23,13 +33,16 @@
 //! `[t]` — never `[t + 1]`.
 
 use crate::MAX_BUFFER_CAPACITY;
+use crate::algorithms::shared::{FiniteObsGuard, FiniteRewardGuard};
 use burn::tensor::{Device, Tensor, TensorData};
+use rlevo_core::base::HostRow;
+use rlevo_core::environment::EpisodeStatus;
 
 /// How a recorded transition left its episode, carrying whatever datum GAE
 /// needs to treat it correctly.
 ///
-/// This is the buffer's replacement for a bare
-/// [`EpisodeStatus`](rlevo_core::environment::EpisodeStatus) at push time. A
+/// This is the buffer's replacement for a bare [`EpisodeStatus`] at push
+/// time. A
 /// truncated step *requires* a bootstrap value (ADR 0048) and there is no way
 /// to record one without it — the flag and its value cannot skew apart, and
 /// there is no "unset" float that silently reads as a legitimate zero.
@@ -379,6 +392,155 @@ pub fn compute_gae(
     (advantages, returns)
 }
 
+/// Keeps non-finite data out of an on-policy rollout (ADR 0113).
+///
+/// One instance per agent, consulted at two points.
+///
+/// **Per step**, [`admit_step`](Self::admit_step) inspects what the
+/// environment supplied: the reward and the observation rows. A step that
+/// fails is not pushed. Unlike a replay transition (ADR 0065, ADR 0067) a
+/// rollout step has neighbours, so the caller must also close the step before
+/// it: the trajectory's usable information ends at the refused step's
+/// observation, which is the truncation ADR 0048 already describes. The
+/// agents do that with their `close_open_step`.
+///
+/// **Per rollout**, [`admit_rollout`](Self::admit_rollout) inspects what the
+/// networks supplied, after GAE has run: the stored log-probabilities and the
+/// advantages and returns, which carry every value prediction and bootstrap.
+/// Nothing can be salvaged from a rollout that fails here, because the value
+/// network that would supply a truncation bootstrap is the thing that failed,
+/// so the caller discards the rollout whole.
+///
+/// # Which rows a step needs
+///
+/// `obs` always. `next_obs` unless the step is
+/// [`Terminated`](EpisodeStatus::Terminated): a terminated step bootstraps
+/// nothing, so GAE never reads its successor. This is what lets a diverged
+/// locomotion step through, which ends its episode with a finite reward and
+/// the non-finite observation as it was read (ADR 0106). A `Running` or
+/// `Truncated` step with a non-finite `next_obs` has no value to bootstrap
+/// from and is refused.
+///
+/// # Counters
+///
+/// A step refused for its reward counts under
+/// [`dropped_transitions`](Self::dropped_transitions) only, even when its
+/// observation is non-finite too: the reward is checked first, as at replay
+/// ingestion (ADR 0067). Neither step counter is the total number of refused
+/// steps on its own.
+pub(crate) struct RolloutGuard {
+    reward: FiniteRewardGuard,
+    obs: FiniteObsGuard,
+    /// Running count of rollouts discarded whole.
+    discarded: u64,
+    /// Next value of `discarded` at which a `warn!` is due: 1, 10, 100, ….
+    /// Schedules the `warn!` only, never the discard.
+    next_warn_at: u64,
+    label: &'static str,
+    /// Reused staging row for the observation scan.
+    scratch: Vec<f32>,
+}
+
+impl RolloutGuard {
+    /// Creates a guard for the rollout site named `label` (e.g.
+    /// `"ppo/rollout"`).
+    pub(crate) const fn new(label: &'static str) -> Self {
+        Self {
+            reward: FiniteRewardGuard::new(label),
+            obs: FiniteObsGuard::ingestion(label),
+            discarded: 0,
+            next_warn_at: 1,
+            label,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if the step may be pushed. On `false` the caller MUST
+    /// NOT push it, and must close the rollout's open step, if it has one.
+    ///
+    /// The refusal fires on every occurrence; only the `warn!` of the guard
+    /// that refused is on the decade schedule.
+    pub(crate) fn admit_step<O: HostRow>(
+        &mut self,
+        obs: &O,
+        reward: f32,
+        next_obs: &O,
+        status: EpisodeStatus,
+    ) -> bool {
+        if !self.reward.admit(reward) {
+            return false;
+        }
+        let rows_finite = obs.row_is_finite(&mut self.scratch)
+            && (status == EpisodeStatus::Terminated || next_obs.row_is_finite(&mut self.scratch));
+        self.obs.admit(rows_finite)
+    }
+
+    /// Returns `true` if the finished rollout may be trained on: every
+    /// advantage, return and stored log-probability is finite. On `false` the
+    /// caller MUST discard the rollout without updating from it or copying
+    /// it anywhere. Call after [`RolloutBuffer::finish`].
+    ///
+    /// The discard fires on every occurrence; the `warn!` fires at the 1st,
+    /// 10th, 100th, … and names how many entries of each kind were non-finite.
+    pub(crate) fn admit_rollout<O: Clone>(&mut self, buffer: &RolloutBuffer<O>) -> bool {
+        let count = |data: &[f32]| data.iter().filter(|v| !v.is_finite()).count();
+        let advantages = count(buffer.advantages());
+        let returns = count(buffer.returns());
+        let values = count(buffer.values());
+        let log_probs = count(buffer.log_probs());
+        if advantages == 0 && returns == 0 && log_probs == 0 {
+            return true;
+        }
+        self.discarded += 1;
+        if self.discarded >= self.next_warn_at {
+            self.next_warn_at = self.next_warn_at.saturating_mul(10);
+            tracing::warn!(
+                discarded = self.discarded,
+                site = self.label,
+                steps = buffer.len(),
+                non_finite_values = values,
+                non_finite_log_probs = log_probs,
+                non_finite_advantages = advantages,
+                non_finite_returns = returns,
+                "Non-finite rollout at {} — the whole rollout of {} step(s) was \
+                 DISCARDED: no update ran on it and it was copied nowhere. It \
+                 held {values} non-finite value prediction(s), {log_probs} \
+                 non-finite log-probability(ies), {advantages} non-finite \
+                 advantage(s) and {returns} non-finite return(s). Rewards and \
+                 observations were already checked per step, so the source is \
+                 a network output: a value or policy network that has \
+                 diverged, or finite inputs large enough to overflow f32 in \
+                 the advantage recursion. One non-finite value prediction or \
+                 bootstrap reaches every earlier step of the rollout, across \
+                 episode boundaries. {} rollout(s) discarded so far; this \
+                 warning repeats at 1, 10, 100, … discards. A persistent \
+                 source means no further update will run: lower the learning \
+                 rate or rescale rewards, and restart.",
+                self.label,
+                buffer.len(),
+                self.discarded,
+            );
+        }
+        false
+    }
+
+    /// Steps refused for a non-finite reward.
+    pub(crate) const fn dropped_transitions(&self) -> u64 {
+        self.reward.dropped()
+    }
+
+    /// Steps refused for a non-finite observation row, their reward being
+    /// finite.
+    pub(crate) fn dropped_observations(&self) -> u64 {
+        self.obs.count()
+    }
+
+    /// Rollouts discarded whole for a non-finite network output.
+    pub(crate) const fn discarded_rollouts(&self) -> u64 {
+        self.discarded
+    }
+}
+
 /// Builds a 1-D float tensor of `data` at `indices`, on `device`.
 #[must_use]
 pub(crate) fn gather_f32(data: &[f32], indices: &[usize], device: &Device) -> Tensor<1> {
@@ -709,5 +871,125 @@ mod tests {
         buf.push_step([0.0], &[5.0, 6.0], 0.0, 0.0, 0.0, StepEnd::Running);
         let flat = buf.gather_action_flat(&[0, 2]);
         assert_eq!(flat, vec![1.0, 2.0, 5.0, 6.0]);
+    }
+
+    // -------- non-finite data (ADR 0113) --------
+
+    /// Why a rollout cannot be repaired after GAE has run: one `NaN` reward
+    /// reaches every earlier step, and an episode boundary does not stop it.
+    /// The cut at step 1 multiplies the carried term by zero, and
+    /// `0 * NaN` is `NaN`. Steps after the `NaN` stay finite.
+    #[test]
+    fn test_rollout_gae_carries_a_nan_reward_across_an_episode_boundary() {
+        let rewards = [1.0, 1.0, 1.0, f32::NAN, 1.0, 1.0];
+        let values = [0.5; 6];
+        let terminated = [false, true, false, false, false, false];
+        let truncation = [None; 6];
+        let (advantages, returns) =
+            compute_gae(&rewards, &values, &terminated, &truncation, 0.7, 0.99, 0.95);
+        let finite: Vec<bool> = advantages.iter().map(|a| a.is_finite()).collect();
+        assert_eq!(finite, [false, false, false, false, true, true]);
+        assert!(returns[0].is_nan() && returns[1].is_nan());
+    }
+
+    use crate::test_support::{FINITE_ROW, MaskObservation, NAN_ROW, NEXT_ROW};
+
+    fn row(values: [f32; 2]) -> MaskObservation {
+        MaskObservation::new(values)
+    }
+
+    #[test]
+    fn test_rollout_guard_admits_a_finite_step_and_counts_nothing() {
+        let mut guard = RolloutGuard::new("test/rollout");
+        for status in [
+            EpisodeStatus::Running,
+            EpisodeStatus::Truncated,
+            EpisodeStatus::Terminated,
+        ] {
+            assert!(guard.admit_step(&row(FINITE_ROW), -3.5, &row(NEXT_ROW), status));
+        }
+        assert_eq!(guard.dropped_transitions(), 0);
+        assert_eq!(guard.dropped_observations(), 0);
+    }
+
+    /// Every non-finite reward is refused, on every occurrence, and counted
+    /// as a dropped transition only, whatever the observation holds.
+    #[test]
+    fn test_rollout_guard_refuses_each_non_finite_reward() {
+        let mut guard = RolloutGuard::new("test/rollout");
+        let rewards = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for (seen, reward) in rewards.into_iter().enumerate() {
+            assert!(!guard.admit_step(
+                &row(FINITE_ROW),
+                reward,
+                &row(NEXT_ROW),
+                EpisodeStatus::Running
+            ));
+            assert_eq!(guard.dropped_transitions(), seen as u64 + 1);
+        }
+        assert!(!guard.admit_step(
+            &row(NAN_ROW),
+            f32::NAN,
+            &row(NAN_ROW),
+            EpisodeStatus::Running
+        ));
+        assert_eq!(guard.dropped_transitions(), 4);
+        assert_eq!(
+            guard.dropped_observations(),
+            0,
+            "the reward is checked first"
+        );
+    }
+
+    /// The step's own observation must be finite. Its next observation must
+    /// be too, except on a terminated step, which bootstraps nothing: that
+    /// exception keeps a diverged environment's last step (ADR 0106).
+    #[test]
+    fn test_rollout_guard_needs_the_next_observation_unless_the_step_terminated() {
+        let cases = [
+            (NAN_ROW, NEXT_ROW, EpisodeStatus::Running, false),
+            (NAN_ROW, NEXT_ROW, EpisodeStatus::Terminated, false),
+            (FINITE_ROW, NAN_ROW, EpisodeStatus::Running, false),
+            (FINITE_ROW, NAN_ROW, EpisodeStatus::Truncated, false),
+            (FINITE_ROW, NAN_ROW, EpisodeStatus::Terminated, true),
+        ];
+        for (obs, next_obs, status, admitted) in cases {
+            let mut guard = RolloutGuard::new("test/rollout");
+            assert_eq!(
+                guard.admit_step(&row(obs), 1.0, &row(next_obs), status),
+                admitted,
+                "obs {obs:?}, next_obs {next_obs:?}, {status:?}"
+            );
+            assert_eq!(guard.dropped_observations(), u64::from(!admitted));
+            assert_eq!(guard.dropped_transitions(), 0);
+        }
+    }
+
+    /// A finished rollout of `values` and `log_probs`, every reward `1.0`.
+    fn finished(values: [f32; 3], log_probs: [f32; 3]) -> RolloutBuffer<[f32; 1]> {
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(3, 1);
+        for (value, log_prob) in values.into_iter().zip(log_probs) {
+            buf.push_step([0.0], &[0.0], log_prob, value, 1.0, StepEnd::Running);
+        }
+        buf.finish(0.5, 0.99, 0.95);
+        buf
+    }
+
+    /// A rollout is refused for a non-finite value prediction, which reaches
+    /// the advantages, and for a non-finite log-probability, which does not:
+    /// each is checked. The discard is counted on every occurrence.
+    #[test]
+    fn test_rollout_guard_refuses_a_rollout_with_a_non_finite_network_output() {
+        let mut guard = RolloutGuard::new("test/rollout");
+        assert!(guard.admit_rollout(&finished([0.1, 0.2, 0.3], [-0.7, -0.6, -0.5])));
+        assert_eq!(guard.discarded_rollouts(), 0);
+
+        let bad_value = finished([0.1, f32::NAN, 0.3], [-0.7, -0.6, -0.5]);
+        assert!(!guard.admit_rollout(&bad_value));
+        let bad_log_prob = finished([0.1, 0.2, 0.3], [-0.7, f32::NEG_INFINITY, -0.5]);
+        assert!(bad_log_prob.advantages().iter().all(|a| a.is_finite()));
+        assert!(!guard.admit_rollout(&bad_log_prob));
+        assert!(!guard.admit_rollout(&bad_log_prob));
+        assert_eq!(guard.discarded_rollouts(), 3);
     }
 }

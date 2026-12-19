@@ -1854,10 +1854,10 @@ mod driven_tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
-    use crate::algorithms::bootstrap_mask::{
+    use crate::algorithms::dqn::dqn_model::MlpQNetwork;
+    use crate::test_support::{
         DiscreteMaskEnv, MaskDiscreteAction, MaskObservation, drive, flat_net,
     };
-    use crate::algorithms::dqn::dqn_model::MlpQNetwork;
 
     /// Episodes end every `PERIOD` steps; `STEPS` spans three whole episodes.
     const PERIOD: usize = 3;
@@ -2020,7 +2020,7 @@ mod driven_tests {
     /// with the count its accessor returns.
     #[test]
     fn test_dqn_emit_metrics_reports_each_counter_under_its_name() {
-        use crate::algorithms::bootstrap_mask::{assert_rl_counters, exercise_counters};
+        use crate::test_support::{assert_rl_counters, exercise_counters};
 
         let device = Device::flex();
         let config = DqnTrainingConfig {

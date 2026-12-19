@@ -49,7 +49,7 @@ use crate::algorithms::ppo::ppo_agent::{ActOutcome, PpoUpdateStats};
 use crate::algorithms::ppo::ppo_config::annealed_learning_rate;
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
-use crate::algorithms::ppo::rollout::{RolloutBuffer, StepEnd, gather_f32};
+use crate::algorithms::ppo::rollout::{RolloutBuffer, RolloutGuard, StepEnd, gather_f32};
 
 /// Summary of one auxiliary phase (across `e_aux` epochs and its minibatches).
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +152,12 @@ where
     /// (`$\text{aux\_v\_loss} + \beta \cdot KL$`); its input is host-*derived* from the two summands
     /// already read, adding no sync (ADR 0056, Decision 5).
     aux_total_guard: FiniteLossGuard,
+    /// Keeps non-finite data out of the rollout (ADR 0113): refuses a step
+    /// whose reward or observation is non-finite, and a finished rollout
+    /// whose advantages came out non-finite. See
+    /// [`Self::dropped_transitions`], [`Self::dropped_observations`] and
+    /// [`Self::discarded_rollouts`].
+    rollout_guard: RolloutGuard,
     /// Whether the [`Agent`] impl explores and learns (`true`, the state a
     /// new agent starts in) or acts greedily and learns nothing; see
     /// [`Agent::set_training`].
@@ -303,6 +309,7 @@ where
             value_loss_guard: FiniteLossGuard::new("ppg/value_loss"),
             aux_main_value_guard: FiniteLossGuard::new("ppg/aux_main_value_loss"),
             aux_total_guard: FiniteLossGuard::new("ppg/aux_total_loss"),
+            rollout_guard: RolloutGuard::new("ppg/rollout"),
         })
     }
 
@@ -459,12 +466,56 @@ where
             .saturating_add(self.aux_total_guard.skipped())
     }
 
+    /// Steps kept out of the rollout for a non-finite reward (ADR 0113).
+    ///
+    /// The step is not stored, and the step before it is closed as a
+    /// truncation that bootstraps from its own next observation, so the
+    /// advantages never run through the missing step. The environment step
+    /// still counts in [`step`](Self::step).
+    ///
+    /// A step with a non-finite reward **and** a non-finite observation
+    /// counts here only: the reward is checked first.
+    #[must_use]
+    pub const fn dropped_transitions(&self) -> u64 {
+        self.rollout_guard.dropped_transitions()
+    }
+
+    /// Steps kept out of the rollout for a non-finite observation, their
+    /// reward being finite (ADR 0113).
+    ///
+    /// The step's own observation must be finite. Its next observation must
+    /// be too, unless the step terminated its episode: a terminated step
+    /// bootstraps nothing, so a diverged environment's last step, which
+    /// carries the non-finite observation as it was read, is kept.
+    #[must_use]
+    pub fn dropped_observations(&self) -> u64 {
+        self.rollout_guard.dropped_observations()
+    }
+
+    /// Finished rollouts discarded whole because a stored log-probability,
+    /// advantage or return was non-finite (ADR 0113).
+    ///
+    /// Rewards and observations are checked per step, so what reaches this
+    /// check is a network output: a diverged value or policy network, or an
+    /// overflow in the advantage recursion. No update runs on a discarded
+    /// rollout and it is not kept for the auxiliary phase, which therefore
+    /// waits for `n_iteration` usable rollouts. [`iteration`](Self::iteration)
+    /// still advances, because the rollout was collected and the
+    /// learning-rate schedule is a schedule over collected rollouts.
+    #[must_use]
+    pub const fn discarded_rollouts(&self) -> u64 {
+        self.rollout_guard.discarded_rollouts()
+    }
+
     /// What every head's [`Agent::emit_metrics`] reports.
     fn rl_counters(&self) -> Vec<Metric> {
         vec![
             rl_counter("env_steps", self.step() as u64),
             rl_counter("iterations", self.iteration() as u64),
             rl_counter("skipped_updates", self.skipped_updates()),
+            rl_counter("dropped_transitions", self.dropped_transitions()),
+            rl_counter("dropped_observations", self.dropped_observations()),
+            rl_counter("discarded_rollouts", self.discarded_rollouts()),
         ]
     }
 
@@ -1127,11 +1178,24 @@ where
 /// from its own next observation, so the advantages never run across the
 /// driver's reset into the next episode.
 ///
-/// [`emit_metrics`](Agent::emit_metrics) reports three [`Metric::Counter`]s,
+/// A step whose reward or observation is non-finite is not recorded, and
+/// the step before it becomes such a truncation too. Its next observation
+/// may be non-finite if the step is `Terminated`, since nothing reads it.
+/// If a finished rollout still holds a non-finite advantage, return or
+/// log-probability, the agent discards the rollout: it neither keeps it nor runs a phase on it
+/// (ADR 0113).
+///
+/// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
 /// ([`step`](PpgAgent::step)), `rl/iterations`
-/// ([`iteration`](PpgAgent::iteration)) and `rl/skipped_updates`
-/// ([`skipped_updates`](PpgAgent::skipped_updates)).
+/// ([`iteration`](PpgAgent::iteration)), `rl/skipped_updates`
+/// ([`skipped_updates`](PpgAgent::skipped_updates)),
+/// `rl/dropped_transitions`
+/// ([`dropped_transitions`](PpgAgent::dropped_transitions)),
+/// `rl/dropped_observations`
+/// ([`dropped_observations`](PpgAgent::dropped_observations)) and
+/// `rl/discarded_rollouts`
+/// ([`discarded_rollouts`](PpgAgent::discarded_rollouts)).
 ///
 /// # Panics
 ///
@@ -1167,13 +1231,34 @@ where
             .pending
             .take()
             .expect("a training step's act precedes its on_transition");
+        if !self
+            .rollout_guard
+            .admit_step(t.obs, t.reward, t.next_obs, t.status)
+        {
+            // The environment step happened, so it counts; the step is not
+            // stored. The step before it, if it is still open, ends here: it
+            // bootstraps from its own next observation, which was checked
+            // when that step was admitted (ADR 0113).
+            self.step += 1;
+            self.close_open_step();
+            return;
+        }
         self.record_step(t.obs.clone(), &sample, t.reward, t.next_obs, t.status);
         if self.buffer.len() == self.config.ppo.num_steps {
             self.finalize_rollout(t.next_obs);
-            self.snapshot_into_aux_buffer();
-            let stats = self.policy_phase_update(rng);
-            let aux = self.maybe_aux_phase(rng);
-            self.log_update(&stats, aux);
+            if self.rollout_guard.admit_rollout(&self.buffer) {
+                self.snapshot_into_aux_buffer();
+                let stats = self.policy_phase_update(rng);
+                let aux = self.maybe_aux_phase(rng);
+                self.log_update(&stats, aux);
+            } else {
+                // Collected, and unusable: it is checked before the snapshot,
+                // so its returns never reach the auxiliary buffer, where they
+                // would be resampled until that buffer drains. The schedule
+                // moves on as it does after a policy phase (ADR 0113).
+                self.buffer.clear();
+                self.iteration += 1;
+            }
             self.continuation = None;
         } else {
             self.continuation = (!t.status.is_done()).then(|| t.next_obs.clone());
@@ -1210,6 +1295,9 @@ mod tests {
         PpgCategoricalPolicyHead, PpgCategoricalPolicyHeadConfig,
     };
     use crate::algorithms::ppo::ppo_config::PpoTrainingConfig;
+    use crate::test_support::{
+        FINITE_ROW, MaskDiscreteAction as Act, MaskObservation, NAN_ROW, NEXT_ROW, show,
+    };
 
     type TestAgent = PpgAgent<PpgCategoricalPolicyHead, TestValue, TestObs, 2>;
 
@@ -1994,7 +2082,7 @@ mod tests {
     /// not run on into the next episode's first step.
     #[test]
     fn test_ppg_driver_end_truncates_an_open_step() {
-        use crate::algorithms::bootstrap_mask::MaskDiscreteAction as Act;
+        use crate::test_support::MaskDiscreteAction as Act;
 
         let mut agent = agent_with_clip_grad(None);
         let mut rng = StdRng::seed_from_u64(0);
@@ -2032,39 +2120,168 @@ mod tests {
         );
     }
 
-    /// [`Agent::emit_metrics`] reports every counter under its own name,
-    /// with the count its accessor returns. Nine steps of a four-step
-    /// rollout make two iterations, so no two counts are equal.
+    type MaskAgent = PpgAgent<PpgCategoricalPolicyHead, TestValue, MaskObservation, 2>;
+
+    const RUNNING: EpisodeStatus = EpisodeStatus::Running;
+
+    /// A four-step-rollout agent over [`MaskObservation`], for the tests that
+    /// hand the agent each step's data outright. The auxiliary phase runs
+    /// once `n_iteration` rollouts are kept.
+    fn mask_ppg_agent(n_iteration: usize) -> MaskAgent {
+        let device = Device::flex();
+        let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 4,
+            num_actions: 2,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let value = TestValue::init(&device);
+        let config = PpgConfig {
+            n_iteration,
+            e_aux: 2,
+            aux_batch_size: 4,
+            ppo: PpoTrainingConfig {
+                num_envs: 1,
+                num_steps: 4,
+                num_minibatches: 1,
+                update_epochs: 1,
+                anneal_lr: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        MaskAgent::new(policy, value, config, device, 1).expect("valid config")
+    }
+
+    /// [`Agent::emit_metrics`] reports every counter under its own name, with
+    /// the count its accessor returns. The steps shown make every count
+    /// different, so no two counters can be swapped.
     #[test]
     fn test_ppg_emit_metrics_reports_each_counter_under_its_name() {
-        use crate::algorithms::bootstrap_mask::{MaskDiscreteAction as Act, assert_rl_counters};
+        use crate::test_support::{assert_rl_counters, exercise_rollout_counters};
 
-        // A four-step rollout with nothing collected yet; `shaped_ppg_agent`
-        // arrives with its rollout full.
-        let mut agent = annealing_ppg_agent(10);
+        let mut agent = mask_ppg_agent(1);
         let mut rng = StdRng::seed_from_u64(0);
-        let (obs, next) = (TestObs([0.1, -0.2]), TestObs([0.3, 0.4]));
-        for _ in 0..9 {
-            let action: Act = agent.act(&obs, &mut rng);
-            agent.on_transition(
-                Transition {
-                    obs: &obs,
-                    action: &action,
-                    reward: 1.0,
-                    next_obs: &next,
-                    status: EpisodeStatus::Running,
-                },
-                &mut rng,
-            );
-        }
+        exercise_rollout_counters::<Act, _>(&mut agent, &mut rng);
         assert_rl_counters(
-            &Agent::<TestObs, Act>::emit_metrics(&agent),
+            &Agent::<MaskObservation, Act>::emit_metrics(&agent),
             &[
-                ("env_steps", agent.step() as u64),
-                ("iterations", agent.iteration() as u64),
-                ("skipped_updates", agent.skipped_updates()),
+                ("env_steps", 24),
+                ("iterations", 5),
+                ("skipped_updates", 0),
+                ("dropped_transitions", 3),
+                ("dropped_observations", 1),
+                ("discarded_rollouts", 2),
             ],
         );
+        assert_eq!(
+            (
+                agent.step(),
+                agent.iteration(),
+                agent.skipped_updates(),
+                agent.dropped_transitions(),
+                agent.dropped_observations(),
+                agent.discarded_rollouts(),
+            ),
+            (24, 5, 0, 3, 1, 2)
+        );
+    }
+
+    // -------- non-finite rollout data (ADR 0113) --------
+
+    /// A step with a non-finite reward or observation is not stored, still
+    /// counts as an environment step, and ends the step before it. The next
+    /// observation of a terminated step is never read, so that step is kept.
+    #[test]
+    fn test_ppg_non_finite_step_is_dropped_and_closes_the_one_before() {
+        let cases = [
+            (f32::NAN, NEXT_ROW, RUNNING, (1, 0)),
+            (f32::INFINITY, NAN_ROW, RUNNING, (1, 0)),
+            (1.0, NAN_ROW, RUNNING, (0, 1)),
+            (1.0, NAN_ROW, EpisodeStatus::Truncated, (0, 1)),
+            (1.0, NAN_ROW, EpisodeStatus::Terminated, (0, 0)),
+        ];
+        for (reward, next_obs, status, dropped) in cases {
+            let mut rng = StdRng::seed_from_u64(7);
+            let mut agent = mask_ppg_agent(1);
+            show::<Act, _>(&mut agent, &mut rng, FINITE_ROW, 1.0, NEXT_ROW, RUNNING);
+            assert!(!agent.buffer.last_step_ended());
+
+            show::<Act, _>(&mut agent, &mut rng, FINITE_ROW, reward, next_obs, status);
+
+            let case = format!("reward {reward}, next_obs {next_obs:?}, {status:?}");
+            let kept = usize::from(dropped == (0, 0));
+            assert_eq!(agent.buffer_len(), 1 + kept, "{case}");
+            assert_eq!(agent.step(), 2, "{case}");
+            assert_eq!(
+                (agent.dropped_transitions(), agent.dropped_observations()),
+                dropped,
+                "{case}"
+            );
+            assert!(agent.buffer.last_step_ended(), "{case}");
+        }
+    }
+
+    /// One `NaN` reward in the first of three rollouts. Without the guard it
+    /// made the first policy phase's losses `NaN`, and then, two rollouts
+    /// later, every auxiliary minibatch that drew one of that rollout's
+    /// returns. With it the step is dropped, all three rollouts train, and
+    /// the auxiliary phase runs with no update skipped anywhere.
+    #[test]
+    fn test_ppg_non_finite_reward_never_reaches_the_auxiliary_phase() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut agent = mask_ppg_agent(3);
+        for step in 0..13 {
+            let reward = if step == 2 { f32::NAN } else { 1.0 };
+            show::<Act, _>(&mut agent, &mut rng, FINITE_ROW, reward, NEXT_ROW, RUNNING);
+        }
+        assert_eq!(agent.iteration(), 3);
+        assert_eq!(agent.dropped_transitions(), 1);
+        assert_eq!(agent.discarded_rollouts(), 0);
+        let aux = agent.last_aux_phase().expect("three rollouts are kept");
+        assert_eq!(aux.minibatches, 6, "2 epochs over 12 steps in batches of 4");
+        assert_eq!(agent.skipped_updates(), 0, "a loss went non-finite");
+    }
+
+    /// A rollout whose advantages overflow is discarded before it is copied
+    /// to the auxiliary buffer, where its returns would be drawn again until
+    /// that buffer drains. Neither phase runs on it, and the auxiliary phase
+    /// waits for `n_iteration` rollouts that were kept.
+    #[test]
+    fn test_ppg_discarded_rollout_is_not_kept_for_the_auxiliary_phase() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut agent = mask_ppg_agent(2);
+        for _ in 0..4 {
+            show::<Act, _>(
+                &mut agent,
+                &mut rng,
+                FINITE_ROW,
+                f32::MAX,
+                NEXT_ROW,
+                RUNNING,
+            );
+        }
+        assert_eq!(agent.discarded_rollouts(), 1);
+        assert_eq!(agent.aux_buffer_slices(), 0, "the rollout was kept");
+        assert_eq!(agent.iteration(), 1);
+        assert_eq!(agent.buffer_len(), 0);
+
+        for _ in 0..4 {
+            show::<Act, _>(&mut agent, &mut rng, FINITE_ROW, 1.0, NEXT_ROW, RUNNING);
+        }
+        assert_eq!(agent.aux_buffer_slices(), 1);
+        assert!(
+            agent.last_aux_phase().is_none(),
+            "the discarded rollout counted toward n_iteration"
+        );
+
+        for _ in 0..4 {
+            show::<Act, _>(&mut agent, &mut rng, FINITE_ROW, 1.0, NEXT_ROW, RUNNING);
+        }
+        assert!(agent.last_aux_phase().is_some());
+        assert_eq!(agent.iteration(), 3);
+        assert_eq!(agent.skipped_updates(), 0, "a loss went non-finite");
     }
 
     /// One update-rate event per iteration, at the update target, every
@@ -2074,9 +2291,7 @@ mod tests {
     /// not report an auxiliary loss of `0.0`.
     #[test]
     fn test_ppg_update_event_carries_auxiliary_statistics_only_when_the_phase_ran() {
-        use crate::algorithms::bootstrap_mask::{
-            MaskDiscreteAction as Act, capture_update_events, metric_names,
-        };
+        use crate::test_support::{MaskDiscreteAction as Act, capture_update_events, metric_names};
 
         let device = Device::flex();
         let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
