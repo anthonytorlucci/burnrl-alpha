@@ -11,6 +11,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`BipedalWalker` emits per-step reward components in `SnapshotMetadata`**
+  (`rlevo_environments::box2d::bipedal_walker`): `METADATA_KEY_PROGRESS`
+  (`"progress"`), `METADATA_KEY_CONTROL` (`"control"`), and
+  `METADATA_KEY_FALL` (`"fall"`), signed additive terms summing to the step
+  reward (all `0.0` on `reset()` and on a diverged step).
+- **`rerun_bipedal_walker` replaces `rerun_lunar_lander`** in
+  `rlevo-examples` (`cargo run -p rlevo-examples --example
+  rerun_bipedal_walker --features box2d,rerun --release`): trains SAC on
+  flat-terrain `BipedalWalker` for 100,000 steps and records evaluation
+  scenes, course-progress metrics, and per-step reward components to Rerun.
+  `rlevo-rerun`'s `producers` integration tests also migrate off deprecated
+  `LunarLander` and `Taxi` onto `BipedalWalker`.
 - **`BipedalWalkerObservation` reads by name**
   (`rlevo_environments::box2d::bipedal_walker`): `hull_angle`,
   `hull_angular_velocity`, `hull_velocity`, `joint_angles`, `joint_speeds`,

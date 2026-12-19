@@ -80,7 +80,7 @@ convergence curves, population fans, and 2-D environment scenes.
 | `rerun_grids`             | Grids — 2-D tile scenes (`EmptyEnv`)                                  | —              |
 | `rerun_frozen_lake`       | Toy-text — tabular grid scenes (`FrozenLake`)                         | —              |
 | `rerun_inverted_pendulum` | Locomotion — sagittal-plane cart-and-pole scenes (`InvertedPendulum`) | `locomotion`   |
-| `rerun_lunar_lander`      | Box2D — rigid-body lander scenes (`LunarLanderDiscrete`)              | `box2d`        |
+| `rerun_bipedal_walker`    | Box2D — SAC training + rigid-body walker scenes (`BipedalWalker`)     | `box2d`        |
 
 ```bash
 # Train PPO on CartPole and stream scenes + per-update metrics to Rerun
@@ -90,7 +90,7 @@ cargo run -p rlevo-examples --example rerun_ppo_cartpole \
 # Family-specific examples enable their physics feature alongside `rerun`
 cargo run -p rlevo-examples --example rerun_inverted_pendulum \
     --features locomotion,rerun --release
-cargo run -p rlevo-examples --example rerun_lunar_lander \
+cargo run -p rlevo-examples --example rerun_bipedal_walker \
     --features box2d,rerun --release
 ```
 
@@ -110,7 +110,7 @@ examples/
   grids/        grid environments recording      (rerun_grids)
   toy_text/     toy-text environments recording  (rerun_frozen_lake)
   locomotion/   inverted pendulum recording      (rerun_inverted_pendulum)
-  box2d/        lunar lander recording           (rerun_lunar_lander)
+  box2d/        SAC on BipedalWalker recording   (rerun_bipedal_walker)
 ```
 
 `evolution/santa_fe_ant_support.rs` is shared scaffolding (policies, scorer,

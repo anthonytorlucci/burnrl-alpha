@@ -27,7 +27,11 @@
 //!
 //! A step pays `$130/30$` for each world unit the hull moved forward, less
 //! `$0.028$` for each motor at full strength, and a fall takes `$100$`.
-//! The weights are the reference environment's (ADR 0112).
+//! The weights are the reference environment's (ADR 0112). Each snapshot
+//! carries the three signed additive terms in
+//! [`SnapshotMetadata::components`](rlevo_core::environment::SnapshotMetadata::components)
+//! under [`METADATA_KEY_PROGRESS`], [`METADATA_KEY_CONTROL`], and
+//! [`METADATA_KEY_FALL`] (`0.0` on `reset()` and on a diverged step).
 //!
 //! ## Termination conditions
 //!
@@ -67,7 +71,7 @@ pub mod terrain;
 
 pub use action::BipedalWalkerAction;
 pub use config::{BipedalTerrain, BipedalWalkerConfig};
-pub use env::BipedalWalker;
+pub use env::{BipedalWalker, METADATA_KEY_CONTROL, METADATA_KEY_FALL, METADATA_KEY_PROGRESS};
 pub use observation::BipedalWalkerObservation;
 pub use state::BipedalWalkerState;
 pub use terrain::{FlatTerrain, HardcoreTerrain, RoughTerrain, TerrainGenerator};

@@ -63,8 +63,8 @@ required-features = ["locomotion", "rerun"]
 
 # Examples — box2d
 [[example]]
-name = "rerun_lunar_lander"
-path = "examples/box2d/rerun_lunar_lander.rs"
+name = "rerun_bipedal_walker"
+path = "examples/box2d/rerun_bipedal_walker.rs"
 required-features = ["box2d", "rerun"]
 
 # Examples — evolution (EDA probability models)
