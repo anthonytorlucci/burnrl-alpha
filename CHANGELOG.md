@@ -11,6 +11,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`BipedalWalkerObservation` reads by name**
+  (`rlevo_environments::box2d::bipedal_walker`): `hull_angle`,
+  `hull_angular_velocity`, `hull_velocity`, `joint_angles`, `joint_speeds`,
+  `leg_contacts` and `lidar`. The joint accessors are in the action's
+  order, `[hip1, knee1, hip2, knee2]`. `values` is unchanged and still
+  public; the environment now writes it through the same layout the
+  accessors read. `BipedalWalkerAction` is `Copy`. The docs of both types
+  say what they hold and what checks them, and the observation's now say
+  that the lidar rays are fixed in the world, where they said relative to
+  the hull.
 - **A `bipedal_course` example** (`cargo run --release -p rlevo --example
   bipedal_course`): CMA-ES and SAC train on `BipedalWalker` through
   `rlevo::harness` under one budget, and the table gives how far and how

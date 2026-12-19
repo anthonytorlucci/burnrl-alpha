@@ -1,7 +1,9 @@
 //! Physics state for the `BipedalWalker` environment.
 //!
 //! [`BipedalWalkerState`] holds all `Rapier2D` handles required to read body
-//! kinematics and drive joints each step, plus cached contact flags.
+//! kinematics and drive joints each step, plus cached contact flags and the
+//! most recent observation. The observation's 24-element layout is on
+//! [`BipedalWalkerObservation`].
 
 use rapier2d::dynamics::{ImpulseJointHandle, RigidBodyHandle};
 
@@ -72,8 +74,14 @@ pub struct BipedalWalkerState {
     /// Knee 2 revolute joint (upper leg 2 ↔ lower leg 2).
     pub(crate) knee2_joint: ImpulseJointHandle,
     /// Whether leg 1 is in contact with the ground.
+    ///
+    /// This flag and `leg2_contact` are where the contacts are kept. The
+    /// environment sets them from the world after each physics step, and
+    /// the observation's two contact slots are written from them. The
+    /// observation's copy is the reference environment's layout and not a
+    /// second source, so the flags are not redundant with it.
     pub(crate) leg1_contact: bool,
-    /// Whether leg 2 is in contact with the ground.
+    /// Whether leg 2 is in contact with the ground. See `leg1_contact`.
     pub(crate) leg2_contact: bool,
     /// Most recent observation, updated after every `step()` and `reset()`.
     ///

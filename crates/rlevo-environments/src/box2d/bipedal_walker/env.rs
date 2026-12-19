@@ -33,7 +33,7 @@ use rlevo_core::episode::EpisodeGuard;
 
 use super::action::BipedalWalkerAction;
 use super::config::{BipedalTerrain, BipedalWalkerConfig};
-use super::observation::BipedalWalkerObservation;
+use super::observation::{BipedalWalkerObservation, LEN, LIDAR_RAYS, slot};
 use super::state::BipedalWalkerState;
 use super::terrain::{FlatTerrain, HardcoreTerrain, RoughTerrain, TerrainGenerator};
 
@@ -546,13 +546,13 @@ impl BipedalWalker {
     /// physics geometry via [`cast_lidar`](Self::cast_lidar). It is not cached on
     /// the state; it is recomputed on demand each `reset()` / `step()`.
     fn compute_observation(&self, state: &BipedalWalkerState) -> BipedalWalkerObservation {
-        let mut v = [0.0f32; 24];
+        let mut v = [0.0f32; LEN];
 
         let hull = self.world.body(state.hull_handle);
-        v[0] = hull.rotation().angle();
-        v[1] = hull.angvel();
-        v[2] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
-        v[3] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
+        v[slot::HULL_ANGLE] = hull.rotation().angle();
+        v[slot::HULL_ANGULAR_VELOCITY] = hull.angvel();
+        v[slot::HULL_VELOCITY_X] = (hull.linvel().x / 10.0).clamp(-1.0, 1.0);
+        v[slot::HULL_VELOCITY_Y] = (hull.linvel().y / 10.0).clamp(-1.0, 1.0);
 
         // Joint observations: relative angle and speed-normalized relative
         // angular velocity between each joint's parent (body1) and child (body2).
@@ -561,12 +561,12 @@ impl BipedalWalker {
         // rotation, so that constant would be an unphysical bias (deliberate,
         // documented deviation).
         let joints = [
-            (state.hip1_joint, 4, self.config.speed_hip),
-            (state.knee1_joint, 6, self.config.speed_knee),
-            (state.hip2_joint, 9, self.config.speed_hip),
-            (state.knee2_joint, 11, self.config.speed_knee),
+            (state.hip1_joint, self.config.speed_hip),
+            (state.knee1_joint, self.config.speed_knee),
+            (state.hip2_joint, self.config.speed_hip),
+            (state.knee2_joint, self.config.speed_knee),
         ];
-        for (jhandle, base, speed) in joints {
+        for ((jhandle, speed), base) in joints.into_iter().zip(slot::JOINT_ANGLES) {
             let joint = self.world.joint(jhandle);
             let (p, c) = (self.world.body(joint.body1), self.world.body(joint.body2));
             // Each body's angle is in (-pi, pi], so their difference jumps
@@ -576,12 +576,12 @@ impl BipedalWalker {
             v[base] = (apart + PI).rem_euclid(TAU) - PI;
             v[base + 1] = (c.angvel() - p.angvel()) / speed;
         }
-        v[8] = f32::from(state.leg1_contact);
-        v[13] = f32::from(state.leg2_contact);
+        let [leg1, leg2] = slot::LEG_CONTACTS;
+        v[leg1] = f32::from(state.leg1_contact);
+        v[leg2] = f32::from(state.leg2_contact);
 
         // Lidar rays
-        let lidar = self.cast_lidar(state);
-        v[14..24].copy_from_slice(&lidar);
+        v[slot::LIDAR].copy_from_slice(&self.cast_lidar(state));
 
         BipedalWalkerObservation::new(v)
     }
@@ -593,8 +593,8 @@ impl BipedalWalker {
     /// [`lidar_direction`]. Every reading is in `$[0, 1]$`, and `1.0` is a
     /// ray that met no terrain within range. It reads the world and changes
     /// nothing.
-    fn cast_lidar(&self, state: &BipedalWalkerState) -> [f32; 10] {
-        let mut readings = [1.0f32; 10];
+    fn cast_lidar(&self, state: &BipedalWalkerState) -> [f32; LIDAR_RAYS] {
+        let mut readings = [1.0f32; LIDAR_RAYS];
         let origin = self.world.body(state.hull_handle).translation();
         for (i, reading) in readings.iter_mut().enumerate() {
             let dir = lidar_direction(i);
@@ -987,7 +987,7 @@ mod tests {
             env.reset().unwrap();
             let mut last_obs = BipedalWalkerObservation::default();
             for a in actions {
-                if let Ok(snap) = env.step(a.clone()) {
+                if let Ok(snap) = env.step(*a) {
                     last_obs = snap.observation.clone();
                 }
             }
@@ -1900,14 +1900,14 @@ mod spawn_and_lidar_tests {
             let mut env = walker(terrain);
             let reset = env.reset().unwrap();
             assert_eq!(
-                (reset.observation.values[8], reset.observation.values[13]),
-                (0.0, 0.0),
+                reset.observation.leg_contacts(),
+                [false, false],
                 "{terrain:?}: no foot touches at reset"
             );
             let first = env.step(IDLE).unwrap();
             assert_eq!(
-                (first.observation.values[8], first.observation.values[13]),
-                (0.0, 0.0),
+                first.observation.leg_contacts(),
+                [false, false],
                 "{terrain:?}: one step on, the walker is still in the air"
             );
             let mut landed = first;
@@ -1915,8 +1915,8 @@ mod spawn_and_lidar_tests {
                 landed = env.step(IDLE).unwrap();
             }
             assert_eq!(
-                (landed.observation.values[8], landed.observation.values[13]),
-                (1.0, 1.0),
+                landed.observation.leg_contacts(),
+                [true, true],
                 "{terrain:?}: both feet are on the ground once it has landed"
             );
         }
@@ -1943,9 +1943,9 @@ mod spawn_and_lidar_tests {
                 "{terrain:?}: landing does not end the episode"
             );
             assert!(
-                snap.observation.values[0].abs() < 0.05,
+                snap.observation.hull_angle().abs() < 0.05,
                 "{terrain:?}: the hull is level, angle {}",
-                snap.observation.values[0]
+                snap.observation.hull_angle()
             );
             assert!(
                 !env.hull_touching_ground(),
@@ -1971,7 +1971,7 @@ mod spawn_and_lidar_tests {
     fn test_bipedal_walker_lidar_reads_the_terrain_and_not_the_walker() {
         let mut env = walker(BipedalTerrain::Flat);
         let reset = env.reset().unwrap();
-        let lidar = &reset.observation.values[14..24];
+        let lidar = reset.observation.lidar();
         let hull = env.world.bodies().get(env.state.hull_handle).unwrap();
         let height = hull.translation().y - SURFACE_Y;
         assert!(height > 2.0, "the hull is a leg's length up, got {height}");
@@ -2019,7 +2019,7 @@ mod spawn_and_lidar_tests {
             env.reset().unwrap();
             for step in 0..60 {
                 let snap = env.step(IDLE).unwrap();
-                let lidar = &snap.observation.values[14..24];
+                let lidar = snap.observation.lidar();
                 assert!(
                     lidar.iter().all(|r| *r > 0.0),
                     "{terrain:?}, step {step}: a ray read the walker: {lidar:?}"
@@ -2064,7 +2064,7 @@ mod motor_and_reward_tests {
         let speed_hip = env.config.speed_hip;
         std::array::from_fn(|_| {
             let snap = env.step(BipedalWalkerAction([1.0, 0.0, 0.0, 0.0])).unwrap();
-            snap.observation.values[5] * speed_hip
+            snap.observation.joint_speeds()[0] * speed_hip
         })
     }
 
@@ -2097,7 +2097,7 @@ mod motor_and_reward_tests {
     /// their stops.
     fn idle_hip_speeds(env: &mut BipedalWalker) -> [f32; 4] {
         let speed_hip = env.config.speed_hip;
-        std::array::from_fn(|_| env.step(IDLE).unwrap().observation.values[5] * speed_hip)
+        std::array::from_fn(|_| env.step(IDLE).unwrap().observation.joint_speeds()[0] * speed_hip)
     }
 
     /// The cap still caps: a motor allowed almost no torque moves the leg
