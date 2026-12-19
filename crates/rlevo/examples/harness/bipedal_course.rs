@@ -79,7 +79,9 @@ use rlevo::harness::metrics::RETURN_MEAN;
 use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 use rlevo::harness::summary::SuiteSummary;
-use rlevo::prelude::{Agent, EpisodeStatus, HostRow, Rng, RngExt, Strategy, Transition};
+use rlevo::prelude::{
+    Agent, ContinuousAction, EpisodeStatus, HostRow, Observation, Rng, RngExt, Strategy, Transition,
+};
 use rlevo::rl::algorithms::ddpg::ddpg_model::{MlpCritic, MlpCriticConfig};
 use rlevo::rl::algorithms::sac::sac_agent::SacAgent;
 use rlevo::rl::algorithms::sac::sac_config::SacTrainingConfig;
@@ -93,13 +95,21 @@ const TRAIN_STEPS: usize = 200_000;
 const TRIALS: usize = 2;
 /// Evaluation episodes per trial, after training.
 const EVAL_EPISODES: usize = 5;
-/// The observation's width and the action's.
-const OBS_DIM: usize = 24;
-const ACTION_DIM: usize = 4;
+/// The observation's width and the action's, as the environment's types
+/// declare them: a change to either is a change here, at build time.
+const OBS_DIM: usize = BipedalWalkerObservation::SHAPE[0];
+const ACTION_DIM: usize = BipedalWalkerAction::COMPONENTS;
 /// Width of the evolved policy's hidden layer.
 const EVOLVED_HIDDEN: usize = 16;
 /// Width of the hidden layers of SAC's actor and critics.
 const SAC_HIDDEN: usize = 128;
+
+// The four constants below repeat values the environment keeps private, and
+// nothing ties them to it. If the environment's change, these must change
+// with them or the table measures the wrong thing. The course's end is
+// `TERRAIN_END_X` in `rlevo-environments/src/box2d/bipedal_walker/terrain.rs`.
+// The reward's weights are `PROGRESS_WEIGHT`, `CONTROL_WEIGHT` and
+// `FALL_PENALTY` in `env.rs` beside it, which ADR 0112 sets.
 
 /// Where the default course ends: the last terrain point's `x`. The walker
 /// spawns at `x = 0`.
