@@ -530,6 +530,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     naming the instantiation. It appears at `cargo build` and `cargo test`.
     `cargo check` does not instantiate the function and does not report it,
     so an editor that runs `cargo check` shows nothing until a build.
+- **`Acrobot` wraps its joint angles, and its goal is one length of link 1**
+  (`rlevo-environments`).
+  - Each step wraps `theta1` and `theta2` to `[-pi, pi]` after integrating,
+    as Gymnasium does. Link 2 can spin without the tip reaching the goal, so
+    an unwrapped angle grew for as long as the episode ran (past 100 rad
+    under random torques) and the next step's `cos` and `sin` lost that
+    much `f32` precision. An episode's trajectory is unchanged, bit for
+    bit, up to the first step an angle leaves the range, and differs in
+    rounding after it. The `joint` scalars a scene carries are the wrapped
+    angles.
+  - The episode ends when the tip is above `link_length_1`, not above a
+    fixed 1 m, and the scene draws its goal line there. Nothing changes at
+    the default lengths, where both are Gymnasium's test. With other
+    lengths the old goal ended an episode early for a long arm and never
+    for an arm with `link_length_1 + link_length_2 <= 1`.
 
 ## [0.6.1] – 2026-11-01
 
