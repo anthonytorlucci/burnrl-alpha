@@ -33,7 +33,7 @@ pub struct LengthMismatch {
 
 impl LengthMismatch {
     /// `Ok` when the two lengths are equal.
-    fn check(
+    pub(crate) fn check(
         left: &'static str,
         left_len: usize,
         right: &'static str,

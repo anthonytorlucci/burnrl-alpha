@@ -45,11 +45,13 @@ use crate::algorithms::ppo::losses::{
     approx_kl, clip_fraction, clipped_surrogate_loss, clipped_value_loss, normalize_advantages,
     unclipped_value_loss,
 };
-use crate::algorithms::ppo::ppo_agent::{ActOutcome, ONE_CHUNK, PpoUpdateStats};
+use crate::algorithms::ppo::ppo_agent::{
+    ActOutcome, FINISHED_ROLLOUT, ONE_CHUNK, OPEN_STEP, PpoUpdateStats, ROOM_FOR_A_STEP,
+};
 use crate::algorithms::ppo::ppo_config::annealed_learning_rate;
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
-use crate::algorithms::ppo::rollout::{RolloutBuffer, RolloutGuard, StepEnd, gather_f32};
+use crate::algorithms::ppo::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
 
 /// Summary of one auxiliary phase (across `e_aux` epochs and its minibatches).
 #[derive(Debug, Clone, Copy)]
@@ -724,14 +726,16 @@ where
             EpisodeStatus::Terminated => StepEnd::Terminated,
             EpisodeStatus::Running => StepEnd::Running,
         };
-        self.buffer.push_step(
-            obs,
-            &action.raw_row,
-            action.log_prob,
-            action.value,
-            reward,
-            end,
-        );
+        self.buffer
+            .push_step(
+                obs,
+                &action.raw_row,
+                action.log_prob,
+                action.value,
+                reward,
+                end,
+            )
+            .expect(ROOM_FOR_A_STEP);
         self.step += 1;
     }
 
@@ -782,9 +786,9 @@ where
         if self.buffer.is_empty() {
             return;
         }
-        let obs_vec: Vec<O> = self.buffer.obs().to_vec();
-        let returns_vec: Vec<f32> = self.buffer.returns().to_vec();
-        self.aux_buffer.push_slice(obs_vec, returns_vec);
+        self.aux_buffer
+            .push_slice(self.buffer.obs(), self.buffer.returns())
+            .expect("a finished rollout has one return for each observation");
     }
 
     /// PPO policy-phase update.
@@ -838,8 +842,6 @@ where
         let mut policy_healthy = 0_usize;
         let mut value_healthy = 0_usize;
 
-        let numel_per_obs: usize = row_len::<O>();
-
         'epochs: for _epoch in 0..cfg.update_epochs {
             epochs_run += 1;
             let indices = self.buffer.indices_shuffled(rng);
@@ -850,22 +852,19 @@ where
                 if chunk.is_empty() {
                     continue;
                 }
-                let n = chunk.len();
-
-                let mut obs_flat: Vec<f32> = Vec::with_capacity(n * numel_per_obs);
-                for &i in chunk {
-                    self.buffer.obs()[i].write_host_row(&mut obs_flat);
-                }
-                let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.device);
-
-                let action_flat = self.buffer.gather_action_flat(chunk);
+                let Minibatch {
+                    obs: obs_batch,
+                    action_flat,
+                    log_probs: old_lp,
+                    values: old_v,
+                    returns,
+                    advantages: advs_raw,
+                } = self
+                    .buffer
+                    .minibatch::<BOR>(chunk, &self.device)
+                    .expect(FINISHED_ROLLOUT);
                 let actions: P::ActionTensor =
-                    P::action_tensor_from_flat(&action_flat, n, &self.device);
-
-                let old_lp: Tensor<1> = gather_f32(self.buffer.log_probs(), chunk, &self.device);
-                let old_v: Tensor<1> = gather_f32(self.buffer.values(), chunk, &self.device);
-                let returns: Tensor<1> = gather_f32(self.buffer.returns(), chunk, &self.device);
-                let advs_raw: Tensor<1> = gather_f32(self.buffer.advantages(), chunk, &self.device);
+                    P::action_tensor_from_flat(&action_flat, chunk.len(), &self.device);
                 let advs = if cfg.normalize_advantages {
                     normalize_advantages(advs_raw)
                 } else {
@@ -1043,7 +1042,7 @@ where
 
         // Snapshot `$\pi_{old}$` once, against the current (post-policy-phase) policy. Stored flat
         // row-major so minibatch slicing is a trivial copy.
-        let (old_logits_flat, num_actions) = self.compute_old_logits_flat(total_steps);
+        let (old_logits_flat, num_actions) = self.compute_old_logits_flat();
 
         let mut main_v_acc = 0.0_f32;
         let mut aux_v_acc = 0.0_f32;
@@ -1065,8 +1064,10 @@ where
                 if chunk.is_empty() {
                     continue;
                 }
-                let (obs_t, returns_t) =
-                    self.aux_buffer.gather_minibatch::<BOR>(chunk, &self.device);
+                let (obs_t, returns_t) = self
+                    .aux_buffer
+                    .gather_minibatch::<BOR>(chunk, &self.device)
+                    .expect("the indices are the ones the auxiliary buffer drew");
 
                 let mut old_logits_mb: Vec<f32> = Vec::with_capacity(chunk.len() * num_actions);
                 for &global in chunk {
@@ -1162,31 +1163,28 @@ where
     /// Computes `$\pi_{old}$` logits for every step in the auxiliary buffer.
     ///
     /// Returns a row-major flat `Vec<f32>` of length
-    /// `total_steps * num_actions`, and `num_actions`, read from the shape
+    /// `len_steps() * num_actions`, and `num_actions`, read from the shape
     /// of the logits the policy returned. Batched through the policy in
     /// chunks to keep autodiff-graph memory bounded; every forward pass is
     /// immediately converted to CPU data, so the graph is discarded between
     /// chunks.
-    fn compute_old_logits_flat(&self, total_steps: usize) -> (Vec<f32>, usize) {
+    fn compute_old_logits_flat(&self) -> (Vec<f32>, usize) {
         const CHUNK: usize = 1024;
         let numel_per_obs: usize = row_len::<O>();
         let mut out: Vec<f32> = Vec::new();
         let mut num_actions = 0_usize;
 
-        let mut start = 0_usize;
-        while start < total_steps {
-            let end = (start + CHUNK).min(total_steps);
-            let n = end - start;
+        for rows in self.aux_buffer.obs().chunks(CHUNK) {
+            let n = rows.len();
             let mut obs_flat: Vec<f32> = Vec::with_capacity(n * numel_per_obs);
-            for g in start..end {
-                self.aux_buffer.obs_at(g).write_host_row(&mut obs_flat);
+            for obs in rows {
+                obs.write_host_row(&mut obs_flat);
             }
             let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.device);
             let logits = PpgAuxValueHead::logits(self.policy(), obs_batch);
             num_actions = logits.dims()[1];
             let logits_data = logits.into_data().convert::<f32>();
             out.extend_from_slice(logits_data.as_slice::<f32>().expect("f32 logits"));
-            start = end;
         }
         (out, num_actions)
     }
@@ -1200,7 +1198,9 @@ where
     fn close_open_step(&mut self) {
         if let Some(next_obs) = self.continuation.take() {
             let bootstrap_value = self.value_of(&next_obs);
-            self.buffer.truncate_last_step(bootstrap_value);
+            self.buffer
+                .truncate_last_step(bootstrap_value)
+                .expect(OPEN_STEP);
         }
     }
 }
@@ -2321,15 +2321,18 @@ mod tests {
             let value = TestValue::init(&device);
             let mut agent = MaskAgent::new(policy, value, PpgConfig::default(), device, 1)
                 .expect("valid config");
-            agent.aux_buffer.push_slice(
-                vec![
-                    MaskObservation::new(FINITE_ROW),
-                    MaskObservation::new(NEXT_ROW),
-                    MaskObservation::new(FINITE_ROW),
-                ],
-                vec![0.0; 3],
-            );
-            let (flat, width) = agent.compute_old_logits_flat(3);
+            agent
+                .aux_buffer
+                .push_slice(
+                    &[
+                        MaskObservation::new(FINITE_ROW),
+                        MaskObservation::new(NEXT_ROW),
+                        MaskObservation::new(FINITE_ROW),
+                    ],
+                    &[0.0; 3],
+                )
+                .expect("one return for each observation");
+            let (flat, width) = agent.compute_old_logits_flat();
             assert_eq!(width, num_actions);
             assert_eq!(flat.len(), 3 * num_actions);
         }

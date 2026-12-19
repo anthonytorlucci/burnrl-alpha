@@ -2,10 +2,19 @@
 //!
 //! The buffer is CPU-resident — observations stay owned, action components and
 //! scalar bookkeeping are plain `Vec<f32>` / `Vec<bool>`. At minibatch time the
-//! agent rebuilds device tensors via [`RolloutBuffer::indices_shuffled`] and
-//! the typed accessors. This matches the C51 replay buffer's
-//! "store-on-CPU, materialise-on-device" pattern and avoids holding a live
-//! autodiff graph on the GPU across multiple update epochs.
+//! agent draws an order from [`RolloutBuffer::indices_shuffled`] and has
+//! [`RolloutBuffer::minibatch`] build the device tensors for each chunk of it,
+//! so no autodiff graph is held on the device across update epochs.
+//!
+//! # Errors, not panics
+//!
+//! A caller's mistake is an `Err` (ADR 0116): a step pushed into a full
+//! buffer or with the wrong number of action components, a minibatch asked
+//! for before [`RolloutBuffer::finish`] or at an index the buffer does not
+//! hold, columns of unequal length handed to [`compute_gae`]. Each
+//! [`RolloutError`] names what was asked and what the buffer holds. A refused
+//! call changes nothing. [`RolloutBuffer::new`] is the exception, a guarded
+//! constructor that panics.
 //!
 //! # GAE - Generalized Advantage Estimation
 //!
@@ -33,7 +42,8 @@
 //! `[t]` — never `[t + 1]`.
 
 use crate::MAX_BUFFER_CAPACITY;
-use crate::algorithms::shared::{FiniteObsGuard, FiniteRewardGuard};
+use crate::algorithms::ppo::losses::LengthMismatch;
+use crate::algorithms::shared::{FiniteObsGuard, FiniteRewardGuard, row_len, upload_rows};
 use burn::tensor::{Device, Tensor, TensorData};
 use rlevo_core::base::HostRow;
 use rlevo_core::environment::EpisodeStatus;
@@ -65,13 +75,83 @@ pub enum StepEnd {
     },
 }
 
-/// Fixed-capacity on-policy rollout buffer.
+/// What a [`RolloutBuffer`] or an auxiliary buffer was asked that it cannot
+/// do. A call that returns one has changed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RolloutError {
+    /// A step was pushed into a buffer that already holds its capacity.
+    #[error("the rollout buffer already holds its capacity of {capacity} steps")]
+    Full {
+        /// The capacity the buffer was built with.
+        capacity: usize,
+    },
+    /// A pushed action row is not as wide as the buffer's rows.
+    #[error("the action row has {got} components and the buffer stores {expected} per step")]
+    ActionWidth {
+        /// The pushed row's length.
+        got: usize,
+        /// The buffer's `action_dim`.
+        expected: usize,
+    },
+    /// A minibatch was asked for while the advantages do not cover the stored
+    /// steps: [`RolloutBuffer::finish`] has not run since the last push or
+    /// truncation.
+    #[error("the buffer holds {steps} steps and advantages for {advantages}; call finish first")]
+    NotFinished {
+        /// Steps stored.
+        steps: usize,
+        /// Advantages stored.
+        advantages: usize,
+    },
+    /// An index names no stored step.
+    #[error("index {index} is out of range for a buffer of {len} steps")]
+    IndexOutOfRange {
+        /// The offending index, the first one met.
+        index: usize,
+        /// Steps stored.
+        len: usize,
+    },
+    /// The last step cannot be truncated: there is none, or it already ended
+    /// its episode.
+    #[error("only a Running last step can be truncated")]
+    NoOpenStep,
+}
+
+/// The first of `indices` that is not below `len`, as an error.
+pub(crate) fn check_indices(indices: &[usize], len: usize) -> Result<(), RolloutError> {
+    match indices.iter().find(|&&index| index >= len) {
+        Some(&index) => Err(RolloutError::IndexOutOfRange { index, len }),
+        None => Ok(()),
+    }
+}
+
+/// The rows of one minibatch of a finished rollout, row `k` of every field
+/// being step `indices[k]`.
+#[derive(Debug)]
+pub struct Minibatch<const BOR: usize> {
+    /// Observations, `[n, ..O::SHAPE]`.
+    pub obs: Tensor<BOR>,
+    /// Action components, `n * action_dim` values in row-major order, on the
+    /// host: the policy lays out its own action tensor from them.
+    pub action_flat: Vec<f32>,
+    /// Log-probabilities under the sampling policy.
+    pub log_probs: Tensor<1>,
+    /// Value predictions made at rollout time.
+    pub values: Tensor<1>,
+    /// GAE returns.
+    pub returns: Tensor<1>,
+    /// GAE advantages, not normalised.
+    pub advantages: Tensor<1>,
+}
+
+/// On-policy rollout buffer that holds at most the capacity it was built with.
 ///
 /// Storage layout is struct-of-arrays: `obs[i]`,
 /// `$\text{action\_flat}[i \cdot \text{action\_dim} + j]$`, `log_probs[i]`, etc. all index the same
 /// step `i`. Advantages and returns are only populated after [`RolloutBuffer::finish`].
 #[derive(Debug)]
 pub struct RolloutBuffer<O> {
+    capacity: usize,
     action_dim: usize,
     obs: Vec<O>,
     action_flat: Vec<f32>,
@@ -129,6 +209,7 @@ impl<O: Clone> RolloutBuffer<O> {
              element count of the flattened action buffer"
         );
         Self {
+            capacity,
             action_dim,
             obs: Vec::with_capacity(capacity),
             action_flat: Vec::with_capacity(flat_len),
@@ -142,16 +223,19 @@ impl<O: Clone> RolloutBuffer<O> {
         }
     }
 
-    /// Appends one step. `action_row.len()` must equal `action_dim`.
+    /// Appends one step.
     ///
     /// `end` describes how the transition *out of* `obs` left the episode; see
     /// the module's indexing note. A [`StepEnd::Truncated`] must carry its
     /// `V(s_continuation)` bootstrap, which is why this takes a [`StepEnd`]
     /// rather than a bare `EpisodeStatus`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If `action_row.len() != action_dim`.
+    /// [`RolloutError::Full`] if the buffer already holds its capacity, which
+    /// keeps every column inside the allocation [`Self::new`] bounded.
+    /// [`RolloutError::ActionWidth`] if `action_row.len() != action_dim`.
+    /// Either way nothing is stored.
     pub fn push_step(
         &mut self,
         obs: O,
@@ -160,14 +244,18 @@ impl<O: Clone> RolloutBuffer<O> {
         value: f32,
         reward: f32,
         end: StepEnd,
-    ) {
-        assert_eq!(
-            action_row.len(),
-            self.action_dim,
-            "action_row len {} ≠ action_dim {}",
-            action_row.len(),
-            self.action_dim,
-        );
+    ) -> Result<(), RolloutError> {
+        if self.len() >= self.capacity {
+            return Err(RolloutError::Full {
+                capacity: self.capacity,
+            });
+        }
+        if action_row.len() != self.action_dim {
+            return Err(RolloutError::ActionWidth {
+                got: action_row.len(),
+                expected: self.action_dim,
+            });
+        }
         self.obs.push(obs);
         self.action_flat.extend_from_slice(action_row);
         self.log_probs.push(log_prob);
@@ -178,6 +266,7 @@ impl<O: Clone> RolloutBuffer<O> {
             StepEnd::Truncated { bootstrap_value } => Some(bootstrap_value),
             StepEnd::Running | StepEnd::Terminated => None,
         });
+        Ok(())
     }
 
     /// Finalises the rollout: computes GAE advantages and returns.
@@ -197,7 +286,8 @@ impl<O: Clone> RolloutBuffer<O> {
             last_value,
             gamma,
             gae_lambda,
-        );
+        )
+        .expect("push_step stores a step's columns together, so they are equally long");
         self.advantages = advs;
         self.returns = rets;
     }
@@ -219,16 +309,23 @@ impl<O: Clone> RolloutBuffer<O> {
     /// pushed step, the first of a new episode, would be taken as its
     /// continuation by [`compute_gae`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If the buffer is empty or its last step already ended its episode.
-    pub fn truncate_last_step(&mut self, bootstrap_value: f32) {
-        assert!(
-            !self.is_empty() && !self.last_step_ended(),
-            "only a Running last step can be truncated"
-        );
-        if let Some(last) = self.truncation_value.last_mut() {
-            *last = Some(bootstrap_value);
+    /// [`RolloutError::NoOpenStep`] if the buffer is empty or its last step
+    /// already ended its episode.
+    ///
+    /// A truncation discards the advantages and returns of an earlier
+    /// [`Self::finish`]; a refused one keeps them.
+    pub fn truncate_last_step(&mut self, bootstrap_value: f32) -> Result<(), RolloutError> {
+        match self.truncation_value.last_mut() {
+            Some(last) if !self.terminated[self.terminated.len() - 1] && last.is_none() => {
+                *last = Some(bootstrap_value);
+                // Results of an earlier `finish` no longer describe this step.
+                self.advantages.clear();
+                self.returns.clear();
+                Ok(())
+            }
+            _ => Err(RolloutError::NoOpenStep),
         }
     }
 
@@ -244,7 +341,9 @@ impl<O: Clone> RolloutBuffer<O> {
         self.obs.is_empty()
     }
 
-    /// Shuffled step indices for one epoch. Uses the provided RNG.
+    /// Every stored step's index, once, in an order drawn from `rng`: one
+    /// epoch's visiting order.
+    #[must_use]
     pub fn indices_shuffled<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Vec<usize> {
         use rand::seq::SliceRandom;
         let mut idx: Vec<usize> = (0..self.len()).collect();
@@ -290,17 +389,54 @@ impl<O: Clone> RolloutBuffer<O> {
         &self.returns
     }
 
-    /// Extracts the action rows for `indices` as a flat `Vec<f32>` of length
-    /// `indices.len() * action_dim`.
-    #[must_use]
-    pub fn gather_action_flat(&self, indices: &[usize]) -> Vec<f32> {
-        let mut out = Vec::with_capacity(indices.len() * self.action_dim);
-        for &i in indices {
-            let start = i * self.action_dim;
-            let end = start + self.action_dim;
-            out.extend_from_slice(&self.action_flat[start..end]);
+    /// Builds the minibatch of the steps at `indices`, in that order, on
+    /// `device`. An index may repeat.
+    ///
+    /// # Errors
+    ///
+    /// [`RolloutError::NotFinished`] unless [`Self::finish`] has run since the
+    /// last step was pushed or truncated. [`RolloutError::IndexOutOfRange`] for the first
+    /// index that names no stored step.
+    pub fn minibatch<const BOR: usize>(
+        &self,
+        indices: &[usize],
+        device: &Device,
+    ) -> Result<Minibatch<BOR>, RolloutError>
+    where
+        O: HostRow,
+    {
+        let len = self.len();
+        if self.advantages.len() != len {
+            return Err(RolloutError::NotFinished {
+                steps: len,
+                advantages: self.advantages.len(),
+            });
         }
-        out
+        check_indices(indices, len)?;
+
+        // Every index is in range of every column from here on.
+        let n = indices.len();
+        let mut obs_flat: Vec<f32> = Vec::with_capacity(n * row_len::<O>());
+        let mut action_flat: Vec<f32> = Vec::with_capacity(n * self.action_dim);
+        for &i in indices {
+            // Staged host-side and uploaded once: a tensor per row would push
+            // each to the device only to read it straight back.
+            self.obs[i].write_host_row(&mut obs_flat);
+            let start = i * self.action_dim;
+            action_flat.extend_from_slice(&self.action_flat[start..start + self.action_dim]);
+        }
+        let column = |data: &[f32]| {
+            let gathered: Vec<f32> = indices.iter().map(|&i| data[i]).collect();
+            Tensor::<1>::from_data(TensorData::new(gathered, vec![n]), device)
+        };
+        Ok(Minibatch {
+            obs: upload_rows::<O, BOR>(obs_flat, n, device),
+            action_flat,
+            log_probs: column(&self.log_probs),
+            values: column(&self.values),
+            returns: column(&self.returns),
+            advantages: column(&self.advantages),
+        })
     }
 
     /// Clears all stored steps and derived advantages/returns. Retains the
@@ -347,11 +483,11 @@ impl<O: Clone> RolloutBuffer<O> {
 /// This deliberately diverges from `CleanRL`'s default PPO, which ORs the flags.
 /// See ADR 0048.
 ///
-/// # Panics
+/// # Errors
 ///
-/// If `values`, `terminated`, or `truncation_value` differ in length from
-/// `rewards`.
-#[must_use]
+/// [`LengthMismatch`] if `values`, `terminated`, or `truncation_value` differ
+/// in length from `rewards`. An empty rollout is not an error: both results
+/// are empty.
 pub fn compute_gae(
     rewards: &[f32],
     values: &[f32],
@@ -360,11 +496,11 @@ pub fn compute_gae(
     last_value: f32,
     gamma: f32,
     gae_lambda: f32,
-) -> (Vec<f32>, Vec<f32>) {
+) -> Result<(Vec<f32>, Vec<f32>), LengthMismatch> {
     let n = rewards.len();
-    assert_eq!(values.len(), n);
-    assert_eq!(terminated.len(), n);
-    assert_eq!(truncation_value.len(), n);
+    LengthMismatch::check("rewards", n, "values", values.len())?;
+    LengthMismatch::check("rewards", n, "terminated", terminated.len())?;
+    LengthMismatch::check("rewards", n, "truncation_value", truncation_value.len())?;
     let mut advantages = vec![0.0_f32; n];
     let mut returns = vec![0.0_f32; n];
 
@@ -389,7 +525,7 @@ pub fn compute_gae(
         advantages[t] = last_gae_lam;
         returns[t] = advantages[t] + values[t];
     }
-    (advantages, returns)
+    Ok((advantages, returns))
 }
 
 /// Keeps non-finite data out of an on-policy rollout (ADR 0113).
@@ -541,17 +677,49 @@ impl RolloutGuard {
     }
 }
 
-/// Builds a 1-D float tensor of `data` at `indices`, on `device`.
-#[must_use]
-pub(crate) fn gather_f32(data: &[f32], indices: &[usize], device: &Device) -> Tensor<1> {
-    let gathered: Vec<f32> = indices.iter().map(|&i| data[i]).collect();
-    let n = gathered.len();
-    Tensor::<1>::from_data(TensorData::new(gathered, vec![n]), device)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::compute_gae`] over columns of one length.
+    fn compute_gae(
+        rewards: &[f32],
+        values: &[f32],
+        terminated: &[bool],
+        truncation_value: &[Option<f32>],
+        last_value: f32,
+        gamma: f32,
+        gae_lambda: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        super::compute_gae(
+            rewards,
+            values,
+            terminated,
+            truncation_value,
+            last_value,
+            gamma,
+            gae_lambda,
+        )
+        .expect("columns of one length")
+    }
+
+    /// Pushes a step the buffer has room for.
+    fn push<O: Clone>(
+        buf: &mut RolloutBuffer<O>,
+        obs: O,
+        action_row: &[f32],
+        log_prob: f32,
+        value: f32,
+        reward: f32,
+        end: StepEnd,
+    ) {
+        buf.push_step(obs, action_row, log_prob, value, reward, end)
+            .expect("room for a step of the buffer's width");
+    }
+
+    fn host(tensor: Tensor<1>) -> Vec<f32> {
+        tensor.into_data().try_into_vec::<f32>().expect("f32 data")
+    }
 
     #[test]
     fn test_rollout_gae_matches_reference_trajectory_no_termination() {
@@ -797,7 +965,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "action_dim must be in 1..=")]
-    fn test_roolout_buffer_new_rejects_zero_action_dim() {
+    fn test_rollout_buffer_new_rejects_zero_action_dim() {
         let _: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(4, 0);
     }
 
@@ -831,9 +999,10 @@ mod tests {
     fn test_rollout_buffer_last_step_ended_tracks_final_status() {
         let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(4, 1);
         assert!(!buf.last_step_ended(), "empty buffer has no final step");
-        buf.push_step([0.0], &[0.0], 0.0, 0.0, 0.0, StepEnd::Running);
+        push(&mut buf, [0.0], &[0.0], 0.0, 0.0, 0.0, StepEnd::Running);
         assert!(!buf.last_step_ended(), "running final step has not ended");
-        buf.push_step(
+        push(
+            &mut buf,
             [0.0],
             &[0.0],
             0.0,
@@ -844,16 +1013,40 @@ mod tests {
             },
         );
         assert!(buf.last_step_ended(), "truncated final step has ended");
-        buf.push_step([0.0], &[0.0], 0.0, 0.0, 0.0, StepEnd::Terminated);
+        push(&mut buf, [0.0], &[0.0], 0.0, 0.0, 0.0, StepEnd::Terminated);
         assert!(buf.last_step_ended(), "terminated final step has ended");
     }
 
     #[test]
-    fn test_rollout_buffer_push_and_indices() {
+    fn test_rollout_buffer_push_finish_and_clear() {
         let mut buf: RolloutBuffer<[f32; 2]> = RolloutBuffer::new(4, 1);
-        buf.push_step([0.0, 0.0], &[0.0], 0.0, 0.0, 1.0, StepEnd::Running);
-        buf.push_step([1.0, 1.0], &[1.0], -0.1, 0.1, 1.0, StepEnd::Running);
-        buf.push_step([2.0, 2.0], &[2.0], -0.2, 0.2, 1.0, StepEnd::Terminated);
+        push(
+            &mut buf,
+            [0.0, 0.0],
+            &[0.0],
+            0.0,
+            0.0,
+            1.0,
+            StepEnd::Running,
+        );
+        push(
+            &mut buf,
+            [1.0, 1.0],
+            &[1.0],
+            -0.1,
+            0.1,
+            1.0,
+            StepEnd::Running,
+        );
+        push(
+            &mut buf,
+            [2.0, 2.0],
+            &[2.0],
+            -0.2,
+            0.2,
+            1.0,
+            StepEnd::Terminated,
+        );
         assert_eq!(buf.len(), 3);
         assert_eq!(buf.action_flat().len(), 3);
         buf.finish(0.0, 0.99, 0.95);
@@ -863,14 +1056,425 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    // -------- the capacity and the push contract --------
+
+    /// A step past the capacity is refused and stores nothing, in any column;
+    /// clearing makes room again.
     #[test]
-    fn test_rollout_buffer_gather_action_flat_rows_concatenate() {
+    fn test_rollout_buffer_refuses_a_step_past_its_capacity() {
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(2, 2);
+        push(
+            &mut buf,
+            [0.0],
+            &[1.0, 2.0],
+            0.0,
+            0.0,
+            0.0,
+            StepEnd::Running,
+        );
+        push(
+            &mut buf,
+            [1.0],
+            &[3.0, 4.0],
+            0.0,
+            0.0,
+            0.0,
+            StepEnd::Running,
+        );
+        for _ in 0..3 {
+            let refused = buf.push_step([2.0], &[5.0, 6.0], 0.0, 0.0, 0.0, StepEnd::Terminated);
+            assert_eq!(refused, Err(RolloutError::Full { capacity: 2 }));
+        }
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf.action_flat(), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(buf.log_probs().len(), 2);
+        assert_eq!(buf.values().len(), 2);
+        assert!(
+            !buf.last_step_ended(),
+            "the refused step's status is not stored"
+        );
+        assert_eq!(
+            RolloutError::Full { capacity: 2 }.to_string(),
+            "the rollout buffer already holds its capacity of 2 steps"
+        );
+
+        buf.clear();
+        push(
+            &mut buf,
+            [2.0],
+            &[5.0, 6.0],
+            0.0,
+            0.0,
+            0.0,
+            StepEnd::Running,
+        );
+        assert_eq!(buf.len(), 1);
+    }
+
+    /// A row of the wrong width is refused, narrower or wider, and stores
+    /// nothing.
+    #[test]
+    fn test_rollout_buffer_refuses_an_action_row_of_another_width() {
         let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(4, 2);
-        buf.push_step([0.0], &[1.0, 2.0], 0.0, 0.0, 0.0, StepEnd::Running);
-        buf.push_step([0.0], &[3.0, 4.0], 0.0, 0.0, 0.0, StepEnd::Running);
-        buf.push_step([0.0], &[5.0, 6.0], 0.0, 0.0, 0.0, StepEnd::Running);
-        let flat = buf.gather_action_flat(&[0, 2]);
-        assert_eq!(flat, vec![1.0, 2.0, 5.0, 6.0]);
+        for row in [&[1.0][..], &[1.0, 2.0, 3.0], &[]] {
+            let refused = buf.push_step([0.0], row, 0.0, 0.0, 0.0, StepEnd::Running);
+            assert_eq!(
+                refused,
+                Err(RolloutError::ActionWidth {
+                    got: row.len(),
+                    expected: 2
+                })
+            );
+            assert!(buf.is_empty());
+            assert_eq!(buf.action_flat(), [] as [f32; 0]);
+        }
+        assert_eq!(
+            RolloutError::ActionWidth {
+                got: 3,
+                expected: 2
+            }
+            .to_string(),
+            "the action row has 3 components and the buffer stores 2 per step"
+        );
+    }
+
+    /// Only a `Running` last step can be truncated; a refused call leaves an
+    /// earlier bootstrap as it was.
+    #[test]
+    fn test_rollout_buffer_truncates_only_a_running_last_step() {
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(4, 1);
+        assert_eq!(buf.truncate_last_step(1.0), Err(RolloutError::NoOpenStep));
+
+        push(&mut buf, [0.0], &[0.0], 0.0, 0.5, 1.0, StepEnd::Running);
+        assert_eq!(buf.truncate_last_step(2.0), Ok(()));
+        assert!(buf.last_step_ended());
+        assert_eq!(
+            buf.truncate_last_step(7.0),
+            Err(RolloutError::NoOpenStep),
+            "it is already truncated"
+        );
+        buf.finish(100.0, 0.5, 0.95);
+        // delta = 1 + 0.5 * 2 - 0.5: the first bootstrap, not 7 or last_value.
+        assert_eq!(buf.advantages(), [1.5]);
+
+        push(&mut buf, [0.0], &[0.0], 0.0, 0.5, 1.0, StepEnd::Terminated);
+        assert_eq!(buf.truncate_last_step(2.0), Err(RolloutError::NoOpenStep));
+        buf.finish(100.0, 0.5, 0.95);
+        assert_eq!(buf.advantages(), [1.5, 0.5], "a terminated step stays one");
+    }
+
+    /// `finish` stores each of GAE's two results in its own column.
+    #[test]
+    fn test_rollout_buffer_finish_stores_advantages_and_returns_apart() {
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(3, 1);
+        let values = [0.25, 4.0, -2.0];
+        for value in values {
+            push(&mut buf, [0.0], &[0.0], 0.0, value, 1.0, StepEnd::Running);
+        }
+        buf.finish(0.5, 0.99, 0.95);
+        let (advantages, returns) =
+            compute_gae(&[1.0; 3], &values, &[false; 3], &[None; 3], 0.5, 0.99, 0.95);
+        assert_eq!(buf.advantages(), advantages);
+        assert_eq!(buf.returns(), returns);
+        assert_ne!(advantages, returns);
+    }
+
+    // -------- the epoch order --------
+
+    /// One epoch's order holds every stored step once, is a function of the
+    /// seed, and differs between seeds.
+    #[test]
+    fn test_rollout_buffer_indices_shuffled_is_a_seeded_permutation() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(32, 1);
+        assert_eq!(
+            buf.indices_shuffled(&mut StdRng::seed_from_u64(0)),
+            [] as [usize; 0]
+        );
+        for _ in 0..17 {
+            push(&mut buf, [0.0], &[0.0], 0.0, 0.0, 0.0, StepEnd::Running);
+        }
+        let mut orders = Vec::new();
+        for seed in 0..4_u64 {
+            let order = buf.indices_shuffled(&mut StdRng::seed_from_u64(seed));
+            let again = buf.indices_shuffled(&mut StdRng::seed_from_u64(seed));
+            assert_eq!(order, again, "seed {seed}");
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..17).collect::<Vec<usize>>(), "seed {seed}");
+            orders.push(order);
+        }
+        assert_ne!(orders[0], orders[1]);
+        assert_ne!(orders[0], (0..17).collect::<Vec<usize>>());
+    }
+
+    // -------- minibatches --------
+
+    /// A finished rollout of four steps whose every stored number is distinct,
+    /// across steps and across columns.
+    fn distinct() -> RolloutBuffer<MaskObservation> {
+        let mut buf: RolloutBuffer<MaskObservation> = RolloutBuffer::new(4, 2);
+        for step in 0..4_u8 {
+            let s = f32::from(step);
+            push(
+                &mut buf,
+                row([10.0 + s, 20.0 + s]),
+                &[30.0 + s, 40.0 + s],
+                -50.0 - s,
+                60.0 + s,
+                70.0 + s,
+                StepEnd::Running,
+            );
+        }
+        buf.finish(0.5, 0.99, 0.95);
+        buf
+    }
+
+    /// Row `k` of every field is step `indices[k]`, and each field is its own
+    /// column. The indices are out of order and one repeats.
+    #[test]
+    fn test_rollout_buffer_minibatch_gathers_each_column_at_the_indices() {
+        let buf = distinct();
+        let indices = [2_usize, 0, 3, 2];
+        let batch = buf
+            .minibatch::<2>(&indices, &Device::flex())
+            .expect("a finished rollout and stored indices");
+        let at = |column: &[f32]| indices.iter().map(|&i| column[i]).collect::<Vec<f32>>();
+
+        assert_eq!(batch.obs.dims(), [4, 2]);
+        let obs = batch
+            .obs
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("f32 data");
+        assert_eq!(obs, [12.0, 22.0, 10.0, 20.0, 13.0, 23.0, 12.0, 22.0]);
+        assert_eq!(
+            batch.action_flat,
+            [32.0, 42.0, 30.0, 40.0, 33.0, 43.0, 32.0, 42.0]
+        );
+        assert_eq!(host(batch.log_probs), [-52.0, -50.0, -53.0, -52.0]);
+        assert_eq!(host(batch.values), [62.0, 60.0, 63.0, 62.0]);
+        assert_eq!(host(batch.returns), at(buf.returns()));
+        assert_eq!(host(batch.advantages), at(buf.advantages()));
+        assert_ne!(at(buf.returns()), at(buf.advantages()));
+    }
+
+    /// The first index that names no stored step is reported, with the
+    /// number of steps held.
+    #[test]
+    fn test_rollout_buffer_minibatch_refuses_an_index_it_does_not_hold() {
+        let buf = distinct();
+        let device = Device::flex();
+        assert!(buf.minibatch::<2>(&[3], &device).is_ok());
+        for (indices, index) in [
+            (&[4_usize][..], 4),
+            (&[0, 9, 1, 7], 9),
+            (&[usize::MAX], usize::MAX),
+        ] {
+            assert_eq!(
+                buf.minibatch::<2>(indices, &device).err(),
+                Some(RolloutError::IndexOutOfRange { index, len: 4 }),
+            );
+        }
+        assert_eq!(
+            RolloutError::IndexOutOfRange { index: 9, len: 4 }.to_string(),
+            "index 9 is out of range for a buffer of 4 steps"
+        );
+    }
+
+    /// No minibatch before `finish`, nor after a step pushed since: the
+    /// advantages would not cover the stored steps.
+    #[test]
+    fn test_rollout_buffer_minibatch_needs_a_finished_rollout() {
+        let device = Device::flex();
+        let mut buf: RolloutBuffer<MaskObservation> = RolloutBuffer::new(4, 1);
+        let step = |buf: &mut RolloutBuffer<MaskObservation>| {
+            push(
+                buf,
+                row(FINITE_ROW),
+                &[0.0],
+                0.0,
+                0.5,
+                1.0,
+                StepEnd::Running,
+            );
+        };
+        step(&mut buf);
+        step(&mut buf);
+        assert_eq!(
+            buf.minibatch::<2>(&[0], &device).err(),
+            Some(RolloutError::NotFinished {
+                steps: 2,
+                advantages: 0
+            })
+        );
+        buf.finish(0.5, 0.99, 0.95);
+        assert!(buf.minibatch::<2>(&[0, 1], &device).is_ok());
+        step(&mut buf);
+        assert_eq!(
+            buf.minibatch::<2>(&[0], &device).err(),
+            Some(RolloutError::NotFinished {
+                steps: 3,
+                advantages: 2
+            })
+        );
+
+        // A truncation changes what the advantages are computed from and not
+        // how many there are, so it discards them; a refused one does not.
+        buf.finish(0.5, 0.99, 0.95);
+        buf.truncate_last_step(2.0).expect("a Running last step");
+        assert_eq!(
+            buf.minibatch::<2>(&[0], &device).err(),
+            Some(RolloutError::NotFinished {
+                steps: 3,
+                advantages: 0
+            })
+        );
+        assert_eq!(buf.returns(), [] as [f32; 0]);
+        buf.finish(0.5, 0.99, 0.95);
+        assert_eq!(buf.truncate_last_step(2.0), Err(RolloutError::NoOpenStep));
+        assert!(buf.minibatch::<2>(&[0, 1, 2], &device).is_ok());
+        assert_eq!(
+            RolloutError::NotFinished {
+                steps: 3,
+                advantages: 2
+            }
+            .to_string(),
+            "the buffer holds 3 steps and advantages for 2; call finish first"
+        );
+    }
+
+    // -------- GAE at its boundaries --------
+
+    /// At `$\gamma = 0$` nothing after a step counts: the advantage is
+    /// `r - V`, whatever `$\lambda$`, the bootstrap or the episode ends say,
+    /// and the return is the reward.
+    #[test]
+    fn test_rollout_gae_at_gamma_zero_is_reward_minus_value() {
+        let rewards = [1.0, -2.0, 0.5, 4.0];
+        let values = [0.25, 3.0, -1.0, 0.75];
+        for lam in [0.0, 0.95, 1.0] {
+            let (advantages, returns) = compute_gae(
+                &rewards,
+                &values,
+                &[false, true, false, false],
+                &[None, None, Some(50.0), None],
+                1000.0,
+                0.0,
+                lam,
+            );
+            assert_eq!(advantages, [0.75, -5.0, 1.5, 3.25], "lambda {lam}");
+            assert_eq!(returns, rewards, "lambda {lam}");
+        }
+    }
+
+    /// At `$\lambda = 0$` the advantage is the one-step TD residual
+    /// `$r_t + \gamma V_{t+1} - V_t$`.
+    #[test]
+    fn test_rollout_gae_at_lambda_zero_is_the_one_step_residual() {
+        let (advantages, _) = compute_gae(
+            &[1.0, 2.0, 3.0],
+            &[4.0, 8.0, 16.0],
+            &[false; 3],
+            &[None; 3],
+            32.0,
+            0.5,
+            0.0,
+        );
+        assert_eq!(advantages, [1.0, 2.0, 3.0]);
+        // The same rollout at a `$\lambda$` above zero carries later residuals back.
+        let (carried, _) = compute_gae(
+            &[1.0, 2.0, 3.0],
+            &[4.0, 8.0, 16.0],
+            &[false; 3],
+            &[None; 3],
+            32.0,
+            0.5,
+            0.5,
+        );
+        assert_eq!(carried, [1.6875, 2.75, 3.0]);
+    }
+
+    /// At `$\gamma = \lambda = 1$` the return is the Monte-Carlo one: every
+    /// later reward plus the bootstrap. The values cancel out of it.
+    #[test]
+    fn test_rollout_gae_at_gamma_and_lambda_one_is_the_monte_carlo_return() {
+        let values = [0.5, -3.0, 7.0, 2.0];
+        let (advantages, returns) = compute_gae(
+            &[1.0, 2.0, 4.0, 8.0],
+            &values,
+            &[false; 4],
+            &[None; 4],
+            16.0,
+            1.0,
+            1.0,
+        );
+        assert_eq!(returns, [31.0, 30.0, 28.0, 24.0]);
+        assert_eq!(advantages, [30.5, 33.0, 21.0, 22.0]);
+
+        // An episode that terminates at step 1 stops the sum there.
+        let (_, cut) = compute_gae(
+            &[1.0, 2.0, 4.0, 8.0],
+            &values,
+            &[false, true, false, false],
+            &[None; 4],
+            16.0,
+            1.0,
+            1.0,
+        );
+        assert_eq!(cut, [3.0, 2.0, 28.0, 24.0]);
+    }
+
+    /// A rollout of no steps has no advantages and is not an error.
+    #[test]
+    fn test_rollout_gae_of_an_empty_rollout_is_empty() {
+        let (advantages, returns) = compute_gae(&[], &[], &[], &[], 3.0, 0.99, 0.95);
+        assert_eq!(advantages, [] as [f32; 0]);
+        assert_eq!(returns, [] as [f32; 0]);
+
+        let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(4, 1);
+        buf.finish(3.0, 0.99, 0.95);
+        assert_eq!(buf.advantages(), [] as [f32; 0]);
+    }
+
+    /// Each column is compared with the rewards, and the error names the
+    /// pair and both lengths.
+    #[test]
+    fn test_rollout_gae_refuses_columns_of_unequal_length() {
+        let gae = |values: usize, terminated: usize, truncation: usize| {
+            super::compute_gae(
+                &[1.0; 3],
+                &vec![0.5; values],
+                &vec![false; terminated],
+                &vec![None; truncation],
+                0.5,
+                0.99,
+                0.95,
+            )
+        };
+        assert!(gae(3, 3, 3).is_ok());
+        let cases = [
+            (gae(2, 3, 3), "values", 2),
+            (gae(3, 4, 3), "terminated", 4),
+            (gae(3, 3, 0), "truncation_value", 0),
+        ];
+        for (result, right, right_len) in cases {
+            assert_eq!(
+                result,
+                Err(LengthMismatch {
+                    left: "rewards",
+                    left_len: 3,
+                    right,
+                    right_len
+                })
+            );
+        }
+        assert_eq!(
+            gae(2, 3, 3).expect_err("unequal").to_string(),
+            "rewards has 3 entries and values has 2"
+        );
     }
 
     // -------- non-finite data (ADR 0113) --------
@@ -969,7 +1573,15 @@ mod tests {
     fn finished(values: [f32; 3], log_probs: [f32; 3]) -> RolloutBuffer<[f32; 1]> {
         let mut buf: RolloutBuffer<[f32; 1]> = RolloutBuffer::new(3, 1);
         for (value, log_prob) in values.into_iter().zip(log_probs) {
-            buf.push_step([0.0], &[0.0], log_prob, value, 1.0, StepEnd::Running);
+            push(
+                &mut buf,
+                [0.0],
+                &[0.0],
+                log_prob,
+                value,
+                1.0,
+                StepEnd::Running,
+            );
         }
         buf.finish(0.5, 0.99, 0.95);
         buf
