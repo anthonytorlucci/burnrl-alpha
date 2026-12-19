@@ -1,14 +1,11 @@
-//! Real environments' frames, read back from the files: one per family, for
-//! what the sweep does not check, which is what a part holds and how often
-//! it is logged. A grid's layout is logged once while its agent moves, with
-//! its colours as labels; `Taxi`'s walls are where they block; `Acrobot`'s joint
-//! values are one series view; `LunarLander`'s ground is one row for a trial
-//! and its `shaping` component rows are the snapshots'; `BipedalWalker`'s
-//! terrain is one row per episode.
-
-// Covers `LunarLanderDiscrete` and `Taxi` (deprecated in 0.7.0) until
-// `BipedalWalker` replaces the Box2D producer checks on removal in 0.8.0.
-#![allow(deprecated)]
+//! Real environments' frames, read back from the files: across the grid,
+//! classic-control, and `Box2D` families, for what the sweep does not check,
+//! which is what a part holds and how often it is logged. A grid's layout is
+//! logged once while its agent moves, with its colours as labels; `Acrobot`'s
+//! joint values are one series view; `BipedalWalker`'s flat ground is one row
+//! for an episode with its `y` flipped once while its hull moves, its rough
+//! terrain is one row per episode, and its reward-component rows (`progress`,
+//! `control`, `fall`) are the snapshots'.
 
 mod common;
 
@@ -21,14 +18,10 @@ use rlevo_core::environment::Environment;
 use rlevo_core::render::SceneSource;
 use rlevo_environments::box2d::bipedal_walker::{
     BipedalTerrain, BipedalWalker, BipedalWalkerAction, BipedalWalkerConfig,
-};
-use rlevo_environments::box2d::lunar_lander::{
-    LunarLanderConfig, LunarLanderDiscrete, LunarLanderDiscreteAction, LunarLanderObservation,
-    METADATA_KEY_SHAPING,
+    BipedalWalkerObservation, METADATA_KEY_CONTROL, METADATA_KEY_FALL, METADATA_KEY_PROGRESS,
 };
 use rlevo_environments::classic::acrobot::{Acrobot, AcrobotConfig, BookDynamics};
 use rlevo_environments::grids::{DoorKeyConfig, DoorKeyEnv, GridAction};
-use rlevo_environments::toy_text::taxi::Taxi;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo_harness::sink::{Frame, RunSink};
 use rlevo_harness::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
@@ -137,41 +130,6 @@ fn a_grids_layout_is_logged_once_and_its_colours_are_labels() {
     );
 }
 
-/// `Taxi`'s walls are read back as the line strips the scene drew.
-#[test]
-fn taxis_walls_are_read_back_where_they_block() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let mut env = Taxi::default();
-    env.reset().expect("reset");
-    let rlevo_core::render::Primitive::LineStrips { strips: drawn, .. } = env
-        .scene()
-        .parts()
-        .find(|(n, _)| *n == "walls")
-        .map(|(_, p)| p.clone())
-        .expect("walls")
-    else {
-        panic!("walls are line strips")
-    };
-    let rec = record_episodes(dir.path(), "taxi", env, 1, 1, |_| {
-        DiscreteAction::from_index(0)
-    });
-    let rows = strips(&rec, &path("/env/taxi/ppo/0/walls"));
-    assert_eq!(rows.len(), 1, "the walls hold still");
-    // The sink flips y once; the walls are vertical, so x is unchanged and
-    // each strip's two ends swap sign in y.
-    let read: Vec<Vec<[f32; 2]>> = rows[0].1.clone();
-    assert_eq!(read.len(), drawn.len());
-    for (r, d) in read.iter().zip(&drawn) {
-        assert_eq!(r.len(), 2);
-        for (a, b) in r.iter().zip(d) {
-            assert!(
-                (a[0] - b.x).abs() < 1e-6 && (a[1] + b.y).abs() < 1e-6,
-                "{r:?} {d:?}"
-            );
-        }
-    }
-}
-
 /// `Acrobot`'s four joint values are one series entity, a row per frame.
 #[test]
 fn acrobots_joint_values_are_one_series_view() {
@@ -185,18 +143,51 @@ fn acrobots_joint_values_are_one_series_view() {
     assert_eq!(rows.len(), 4 * 6, "four values on each of six frames");
 }
 
-/// `LunarLander`'s ground is logged once in a whole episode.
+/// `BipedalWalker`'s flat ground is logged once in a whole episode as the
+/// line strips the scene drew (with `y` flipped once by the sink), while its
+/// hull moves every frame.
 #[test]
-fn lunar_landers_ground_is_one_row() {
+fn bipedal_walkers_ground_is_one_row_and_flips_y_while_hull_moves() {
     let dir = tempfile::tempdir().expect("a directory");
-    let env = LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
-    let rec = record_episodes(dir.path(), "lander", env, 1, 60, |_| {
-        LunarLanderDiscreteAction::DoNothing
+    let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("ok");
+    env.reset().expect("reset");
+    let rlevo_core::render::Primitive::LineStrips { strips: drawn, .. } = env
+        .scene()
+        .parts()
+        .find(|(n, _)| *n == "ground")
+        .map(|(_, p)| p.clone())
+        .expect("ground")
+    else {
+        panic!("ground is line strips")
+    };
+    assert!(
+        drawn.iter().flatten().any(|p| p.y.abs() > 0.1),
+        "ground has non-zero y so the y-flip check is non-vacuous"
+    );
+
+    let rec = record_episodes(dir.path(), "walker", env, 1, 60, |_| {
+        BipedalWalkerAction([0.0; 4])
     });
-    let ground = path("/env/lander/ppo/0/ground");
-    let hull = path("/env/lander/ppo/0/hull");
-    assert_eq!(row_times(&rec, &ground, "frame").len(), 1);
-    assert!(row_times(&rec, &hull, "frame").len() > 30, "the hull falls");
+    let ground = path("/env/walker/ppo/0/ground");
+    let hull = path("/env/walker/ppo/0/hull");
+    let rows = strips(&rec, &ground);
+    assert_eq!(rows.len(), 1, "flat ground holds still across the episode");
+    // The sink flips y once; x is unchanged and every y swaps sign.
+    let read_back: Vec<Vec<[f32; 2]>> = rows[0].1.clone();
+    assert_eq!(read_back.len(), drawn.len());
+    for (r, d) in read_back.iter().zip(&drawn) {
+        assert_eq!(r.len(), d.len());
+        for (a, b) in r.iter().zip(d) {
+            assert!(
+                (a[0] - b.x).abs() < 1e-6 && (a[1] + b.y).abs() < 1e-6,
+                "{r:?} {d:?}"
+            );
+        }
+    }
+    assert!(
+        row_times(&rec, &hull, "frame").len() > 30,
+        "the hull settles and falls"
+    );
 }
 
 /// `BipedalWalker`'s rough terrain is logged once per episode: twice for two
@@ -216,25 +207,26 @@ fn bipedal_walkers_terrain_is_one_row_per_episode() {
     assert_eq!(row_times(&rec, &ground, "frame").len(), 2);
 }
 
-/// Through the harness: `LunarLander`'s `shaping` component rows are the
-/// values its snapshots carried, one per step of the sampled episode, in
-/// order.
+/// Through the harness: `BipedalWalker`'s `progress`, `control`, and `fall`
+/// reward-component rows are the values its snapshots carried, one per step
+/// of the sampled episode, in order.
 #[test]
-fn lunar_landers_shaping_rows_are_the_snapshots() {
-    struct Idle;
-    impl Agent<LunarLanderObservation, LunarLanderDiscreteAction> for Idle {
+fn bipedal_walkers_reward_component_rows_are_the_snapshots() {
+    const ACTION: BipedalWalkerAction = BipedalWalkerAction([0.25, -0.25, 0.25, -0.25]);
+    struct Constant;
+    impl Agent<BipedalWalkerObservation, BipedalWalkerAction> for Constant {
         fn act(
             &mut self,
-            _: &LunarLanderObservation,
+            _: &BipedalWalkerObservation,
             _: &mut dyn rand::Rng,
-        ) -> LunarLanderDiscreteAction {
-            LunarLanderDiscreteAction::DoNothing
+        ) -> BipedalWalkerAction {
+            ACTION
         }
     }
-    const STEPS: usize = 40;
+    const STEPS: usize = 250;
     let dir = tempfile::tempdir().expect("a directory");
-    let suite = Suite::new("lander").with_env("lander", |_seed| {
-        LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok")
+    let suite = Suite::new("walker").with_env("walker", |_seed| {
+        BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("ok")
     });
     let suite = suite.with_scene(SceneSource::scene);
     let mut sink = RerunSink::new(RerunConfig::new(dir.path(), "ppo")).expect("a sink");
@@ -246,35 +238,48 @@ fn lunar_landers_shaping_rows_are_the_snapshots() {
         num_threads: Some(1),
         ..EvaluatorConfig::default()
     };
-    let report = Evaluator::new(cfg).run_suite(&suite, |_| Idle, &mut sink);
+    let report = Evaluator::new(cfg).run_suite(&suite, |_| Constant, &mut sink);
     let run = dir.path().join(report.run_id.as_deref().expect("a run ID"));
-    let rec = read(&run.join("ppo.0-lander.0.rrd"));
-    let logged: Vec<f64> = rec
-        .series(
-            &path("/metrics/env/reward_component/shaping/lander/ppo/0"),
-            "frame",
-        )
-        .into_iter()
-        .map(|(_, v)| v)
-        .collect();
+    let rec = read(&run.join("ppo.0-walker.0.rrd"));
 
-    let mut env = LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
+    let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("ok");
     env.reset().expect("reset");
-    let mut expected = Vec::new();
+    let mut expected_progress = Vec::new();
+    let mut expected_control = Vec::new();
+    let mut expected_fall = Vec::new();
     for _ in 0..STEPS {
-        let snap = env
-            .step(LunarLanderDiscreteAction::DoNothing)
-            .expect("step");
-        let shaping = snap
+        let snap = env.step(ACTION).expect("step");
+        let components = &snap
             .metadata
             .as_ref()
-            .and_then(|m| m.components.get(METADATA_KEY_SHAPING).copied())
-            .expect("a shaping value on every step");
-        expected.push(f64::from(shaping));
+            .expect("reward components on every step")
+            .components;
+        expected_progress.push(f64::from(components[METADATA_KEY_PROGRESS]));
+        expected_control.push(f64::from(components[METADATA_KEY_CONTROL]));
+        expected_fall.push(f64::from(components[METADATA_KEY_FALL]));
         if snap.status.is_done() {
             break;
         }
     }
-    assert_ne!(expected.len(), 0, "the lander took steps");
-    assert_eq!(logged, expected);
+    assert_ne!(expected_progress.len(), 0, "the walker took steps");
+    assert!(
+        expected_fall.iter().any(|&v| v < 0.0),
+        "expected the constant-action walker to fall within {STEPS} steps"
+    );
+
+    for (key, expected) in [
+        (METADATA_KEY_PROGRESS, expected_progress),
+        (METADATA_KEY_CONTROL, expected_control),
+        (METADATA_KEY_FALL, expected_fall),
+    ] {
+        let logged: Vec<f64> = rec
+            .series(
+                &path(&format!("/metrics/env/reward_component/{key}/walker/ppo/0")),
+                "frame",
+            )
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(logged, expected, "component `{key}` mismatch");
+    }
 }

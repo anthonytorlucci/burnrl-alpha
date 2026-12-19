@@ -65,9 +65,9 @@ rerun-grids:
 rerun-inverted-pendulum:
     cargo run -p rlevo-examples --features rerun,locomotion --example rerun_inverted_pendulum --release
 
-# Runs a uniformly random policy for 4 episodes of up to 250 steps each, recording the rigid-body lander, legs, terrain, and helipad scenes to a Rerun `.rrd` archive.
-rerun-lunar-lander:
-    cargo run -p rlevo-examples --features rerun,box2d --example rerun_lunar_lander --release
+# Trains SAC on flat-terrain BipedalWalker for 100k steps and records evaluation scenes, course metrics, and reward components to a Rerun `.rrd` archive.
+rerun-bipedal-walker:
+    cargo run -p rlevo-examples --features rerun,box2d --example rerun_bipedal_walker --release
 
 # Records a uniformly random agent playing 8 episodes on a non-slipper 4x4
 # FrozenLake environment to a Rerun `.rrd` archive

@@ -17,6 +17,11 @@
 //! how far the hull moved forward over the step, in world units, and `$a_i$` are the four action
 //! components. A fall takes a further `$100$` from its step's reward and ends the episode: the hull
 //! touches the ground, or passes behind the start of the terrain.
+//!
+//! Each snapshot records these three signed additive terms in
+//! [`SnapshotMetadata::components`] under [`METADATA_KEY_PROGRESS`],
+//! [`METADATA_KEY_CONTROL`], and [`METADATA_KEY_FALL`] (`0.0` on `reset()` and
+//! on a diverged step).
 
 use std::f32::consts::{PI, TAU};
 
@@ -25,7 +30,9 @@ use rand::rngs::StdRng;
 use rapier2d::prelude::*;
 use rlevo_core::base::Action;
 use rlevo_core::config::{ConfigError, ConstraintKind, Validate};
-use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
+use rlevo_core::environment::{
+    Environment, EnvironmentError, EpisodeStatus, Snapshot, SnapshotMetadata,
+};
 use rlevo_core::reward::ScalarReward;
 
 use crate::box2d::physics::RapierWorld;
@@ -92,6 +99,18 @@ const PROGRESS_WEIGHT: f32 = 130.0 / SCALE;
 const CONTROL_WEIGHT: f32 = 0.028;
 /// What a fall takes from its step's reward.
 const FALL_PENALTY: f32 = 100.0;
+
+/// Key in [`SnapshotMetadata::components`] for the per-step forward-progress
+/// reward (`$\frac{130}{30}\Delta x$`). Zero on `reset()` and on a diverged
+/// step.
+pub const METADATA_KEY_PROGRESS: &str = "progress";
+/// Key in [`SnapshotMetadata::components`] for the per-step motor control
+/// cost (`$-0.028 \sum_i |a_i|$`, non-positive). Zero on `reset()` and on a
+/// diverged step.
+pub const METADATA_KEY_CONTROL: &str = "control";
+/// Key in [`SnapshotMetadata::components`] for the fall penalty (`$-100.0$` on
+/// the step of a fall; `0.0` otherwise, on `reset()`, and on a diverged step).
+pub const METADATA_KEY_FALL: &str = "fall";
 /// Half the thickness of a terrain segment's collider, in world units. A
 /// segment is centred on the terrain line, so the surface the walker stands
 /// on is this far above it.
@@ -632,9 +651,11 @@ impl BipedalWalker {
         self.world.body_is_in_contact(self.state.hull_handle)
     }
 
-    /// Compute the per-step reward.
+    /// Split the pre-fall per-step reward into its signed `(progress, control)`
+    /// components: `progress = PROGRESS_WEIGHT * moved` and
+    /// `control = -(CONTROL_WEIGHT * effort)`.
     ///
-    /// The formula is:
+    /// Their sum is:
     ///
     /// ```math
     /// \text{reward} = \frac{130}{30} \Delta x - 0.028 \times (|a_0| + |a_1| + |a_2| + |a_3|)
@@ -651,11 +672,23 @@ impl BipedalWalker {
     /// step is not that: where a contact moves the hull, the two differ, and
     /// a walker could be paid for speed it did not travel at.
     ///
-    /// On the step of a fall the caller in `step()` takes `100` from the
-    /// value returned here: what 23 units of progress pay.
-    fn compute_reward(action: &BipedalWalkerAction, moved: f32) -> f32 {
+    /// On the step of a fall the caller in `step()` takes `100` from the sum
+    /// of the two components returned here: what 23 units of progress pay.
+    fn reward_components(action: &BipedalWalkerAction, moved: f32) -> (f32, f32) {
         let effort = action.0.iter().map(|a| a.abs()).sum::<f32>();
-        PROGRESS_WEIGHT * moved - CONTROL_WEIGHT * effort
+        let progress = PROGRESS_WEIGHT * moved;
+        let control = if effort == 0.0 {
+            0.0
+        } else {
+            -(CONTROL_WEIGHT * effort)
+        };
+        (progress, control)
+    }
+
+    #[cfg(test)]
+    fn compute_reward(action: &BipedalWalkerAction, moved: f32) -> f32 {
+        let (progress, control) = Self::reward_components(action, moved);
+        progress + control
     }
 
     /// The hull's forward position.
@@ -695,7 +728,9 @@ impl Environment for BipedalWalker {
     type ActionType = BipedalWalkerAction;
 
     /// Rebuild the physics world, reset counters, and return the initial
-    /// observation with reward 0 and status `Running`.
+    /// observation with reward 0, status `Running`, and zeroed
+    /// [`SnapshotMetadata`] components ([`METADATA_KEY_PROGRESS`],
+    /// [`METADATA_KEY_CONTROL`], [`METADATA_KEY_FALL`]).
     ///
     /// Re-opens the [`EpisodeGuard`], so an environment whose walker fell (or
     /// whose episode was truncated) becomes steppable again.
@@ -725,7 +760,11 @@ impl Environment for BipedalWalker {
             self.state.is_valid(),
             "BipedalWalkerState invariant violated after reset"
         );
-        Ok(Snapshot::running(obs, ScalarReward(0.0)))
+        let meta = SnapshotMetadata::new()
+            .with(METADATA_KEY_PROGRESS, 0.0)
+            .with(METADATA_KEY_CONTROL, 0.0)
+            .with(METADATA_KEY_FALL, 0.0);
+        Ok(Snapshot::running(obs, ScalarReward(0.0)).with_metadata(meta))
     }
 
     /// Advance the simulation by one timestep and return the resulting snapshot.
@@ -737,7 +776,10 @@ impl Environment for BipedalWalker {
     /// of the course; and `Truncated` once `steps` reaches
     /// `config.max_steps`. A step that diverges is `Terminated` with a reward
     /// of `0.0` (ADR 0107): a body of the world, the observation or the
-    /// reward is non-finite.
+    /// reward is non-finite. Every snapshot carries the three signed additive
+    /// reward components in [`SnapshotMetadata::components`] under
+    /// [`METADATA_KEY_PROGRESS`], [`METADATA_KEY_CONTROL`], and
+    /// [`METADATA_KEY_FALL`] (all `0.0` on a diverged step).
     ///
     /// # Errors
     ///
@@ -777,7 +819,8 @@ impl Environment for BipedalWalker {
         self.steps += 1;
         self.update_contact_flags();
 
-        let reward = Self::compute_reward(&action, self.hull_x() - x_before);
+        let (progress, control) = Self::reward_components(&action, self.hull_x() - x_before);
+        let reward = progress + control;
 
         let obs = self.observe();
         // Mirror the observation onto the state; see `BipedalWalkerState`.
@@ -789,7 +832,11 @@ impl Environment for BipedalWalker {
         // finite `last_obs`, is asserted for every other step. The rest of
         // the invariant is the handles, which only `rebuild_world` writes, so
         // nothing a step can break goes unasserted on a diverged one.
-        let diverged = !(self.world.motion_is_finite() && obs.is_finite() && reward.is_finite());
+        let diverged = !(self.world.motion_is_finite()
+            && obs.is_finite()
+            && progress.is_finite()
+            && control.is_finite()
+            && reward.is_finite());
         debug_assert!(
             diverged || self.state.is_valid(),
             "BipedalWalkerState invariant violated after step"
@@ -801,13 +848,14 @@ impl Environment for BipedalWalker {
         let hull_x = self.hull_x();
         let fell = self.hull_touching_ground() || hull_x < self.course.start_x;
         let finished = hull_x > self.course.end_x;
-        // The reward the step returns, fall penalty included.
-        let final_reward = if diverged {
-            0.0
+        // The reward the step returns, fall penalty included, and its signed
+        // additive components (`progress + control + fall_penalty == final_reward`).
+        let (progress, control, fall_penalty, final_reward) = if diverged {
+            (0.0, 0.0, 0.0, 0.0)
         } else if fell {
-            reward - FALL_PENALTY
+            (progress, control, -FALL_PENALTY, reward - FALL_PENALTY)
         } else {
-            reward
+            (progress, control, 0.0, reward)
         };
         let terminated = diverged || fell || finished;
         let status = if terminated {
@@ -818,13 +866,17 @@ impl Environment for BipedalWalker {
             EpisodeStatus::Running
         };
 
+        let meta = SnapshotMetadata::new()
+            .with(METADATA_KEY_PROGRESS, progress)
+            .with(METADATA_KEY_CONTROL, control)
+            .with(METADATA_KEY_FALL, fall_penalty);
         // Single exit: exactly one snapshot is built, and the guard is fed that
         // snapshot's own status, so no branch can forget to record.
         let snapshot = Snapshot {
             observation: obs,
             reward: ScalarReward(final_reward),
             status,
-            metadata: None,
+            metadata: Some(meta),
         };
         self.guard.record(snapshot.status);
         Ok(snapshot)
@@ -1634,7 +1686,7 @@ mod diverged_step_tests {
 
     use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 
-    use super::BipedalWalker;
+    use super::{BipedalWalker, METADATA_KEY_CONTROL, METADATA_KEY_FALL, METADATA_KEY_PROGRESS};
     use rlevo_core::config::{ConstraintKind, Validate};
 
     use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
@@ -1694,6 +1746,19 @@ mod diverged_step_tests {
         assert_eq!(
             snap.reward.0, 0.0,
             "a diverged step earns nothing, and not the -100 of a fall"
+        );
+        let meta = snap.metadata.as_ref().expect("diverged step metadata");
+        assert_eq!(
+            meta.components[METADATA_KEY_PROGRESS], 0.0,
+            "diverged step progress component must be 0.0"
+        );
+        assert_eq!(
+            meta.components[METADATA_KEY_CONTROL], 0.0,
+            "diverged step control component must be 0.0"
+        );
+        assert_eq!(
+            meta.components[METADATA_KEY_FALL], 0.0,
+            "diverged step fall component must be 0.0"
         );
         assert_refused_as_terminated(env.step(FULL));
     }
@@ -2838,7 +2903,10 @@ mod seeded_run_tests {
     use rlevo_core::environment::{Environment, EpisodeStatus};
     use rlevo_core::render::{Point2, Primitive, SceneSource};
 
-    use super::{BipedalWalker, PI};
+    use super::{
+        BipedalWalker, CONTROL_WEIGHT, FALL_PENALTY, METADATA_KEY_CONTROL, METADATA_KEY_FALL,
+        METADATA_KEY_PROGRESS, PI,
+    };
     use crate::box2d::bipedal_walker::{BipedalTerrain, BipedalWalkerAction, BipedalWalkerConfig};
 
     const SEEDS: [u64; 5] = [0, 1, 7, 42, 0xDEAD_BEEF];
@@ -2962,5 +3030,68 @@ mod seeded_run_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_bipedal_walker_snapshot_metadata_sums_to_reward() {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("valid");
+        let reset_snap = env.reset().expect("reset");
+        let reset_meta = reset_snap.metadata.as_ref().expect("reset metadata");
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_PROGRESS], 0.0,
+            "reset progress component must be 0.0"
+        );
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_CONTROL], 0.0,
+            "reset control component must be 0.0"
+        );
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_FALL], 0.0,
+            "reset fall component must be 0.0"
+        );
+
+        // Zero action produces positive-zero control cost (not -0.0).
+        let idle = env.step(BipedalWalkerAction([0.0; 4])).expect("step");
+        let idle_meta = idle.metadata.as_ref().expect("step metadata");
+        assert_eq!(
+            idle_meta.components[METADATA_KEY_CONTROL].to_bits(),
+            0.0_f32.to_bits(),
+            "zero action must produce +0.0 control cost (not -0.0)"
+        );
+
+        // Non-zero action runs until the walker falls, checking component sum
+        // on every step and `-FALL_PENALTY` on the terminal fall step.
+        let mut saw_fall = false;
+        let action = BipedalWalkerAction([0.5, -0.5, 0.25, -0.25]);
+        let expected_control = -(CONTROL_WEIGHT * 1.5);
+        for _ in 0..300 {
+            let snap = env.step(action).expect("step");
+            let meta = snap.metadata.as_ref().expect("step metadata");
+            let progress = meta.components[METADATA_KEY_PROGRESS];
+            let control = meta.components[METADATA_KEY_CONTROL];
+            let fall = meta.components[METADATA_KEY_FALL];
+            assert!(
+                (control - expected_control).abs() < 1e-6,
+                "control component ({control}) must match expected ({expected_control})"
+            );
+            assert!(
+                ((progress + control + fall) - snap.reward.0).abs() < 1e-5,
+                "components ({progress} + {control} + {fall}) != reward ({})",
+                snap.reward.0
+            );
+            if snap.status.is_done() {
+                assert_eq!(
+                    fall, -FALL_PENALTY,
+                    "terminal fall step must record -FALL_PENALTY"
+                );
+                saw_fall = true;
+                break;
+            }
+            assert_eq!(fall, 0.0, "non-fall step must record 0.0 fall penalty");
+        }
+        assert!(
+            saw_fall,
+            "expected walker to fall within 300 constant-action steps"
+        );
     }
 }
