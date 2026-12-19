@@ -674,6 +674,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **PPO's `rl/explained_variance` is the figure CleanRL and
+  Stable-Baselines3 report**
+  (`rlevo_reinforcement_learning::algorithms::ppo`). It was
+  `1 - mean((R - V)^2) / Var(R)`, documented as their convention; they
+  compute `1 - Var(R - V) / Var(R)`, and so does `rlevo` now. A value
+  network with a constant offset reads higher than before, so this metric
+  is not comparable across the change. Two errors in its test for equal
+  returns are fixed with it: a rollout whose returns have a standard
+  deviation under `3.4e-4` reported `0`, and equal returns of large
+  magnitude reported a residual divided by rounding noise. The variances are
+  summed in `f64` and no threshold remains (ADR 0115).
 - **PPO and PPG refuse a policy head whose width is not the action
   type's** (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`): the
   first `act` panics, naming both counts, when a categorical head's

@@ -21,7 +21,7 @@ use rlevo_core::config::Validate;
 use rlevo_core::environment::EpisodeStatus;
 
 use crate::algorithms::ppo::losses::{
-    approx_kl, clip_fraction, clipped_surrogate, clipped_value_loss, explained_variance,
+    approx_kl, clip_fraction, clipped_surrogate_loss, clipped_value_loss, explained_variance,
     normalize_advantages, old_approx_kl, unclipped_value_loss,
 };
 use crate::algorithms::ppo::policies;
@@ -29,6 +29,11 @@ use crate::algorithms::ppo::ppo_config::{PpoTrainingConfig, annealed_learning_ra
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
 use crate::algorithms::ppo::rollout::{RolloutBuffer, RolloutGuard, StepEnd, gather_f32};
+
+/// Why a PPO loss cannot report a length mismatch from an update: the stored
+/// columns are gathered for the rows of one minibatch, and the policy and
+/// value heads return one entry for each row they are given.
+pub(crate) const ONE_CHUNK: &str = "every loss input has one entry per minibatch row";
 
 /// Single-step output used by the rollout loop to step the env and push into
 /// the buffer.
@@ -736,25 +741,28 @@ where
                 // Everything up to `step_with` runs on a borrow, so a panic in
                 // the forward/loss/backward region leaves the slot intact.
                 let eval = self.policy().evaluate(obs_batch.clone(), actions);
-                let pg = clipped_surrogate(
+                let pg = clipped_surrogate_loss(
                     eval.log_prob.clone(),
                     old_lp.clone(),
                     advs,
                     self.config.clip_coef,
-                );
+                )
+                .expect(ONE_CHUNK);
                 let entropy_mean = eval.entropy.mean();
                 let policy_loss =
                     pg.clone() - entropy_mean.clone().mul_scalar(self.config.entropy_coef);
                 let policy_loss_val = policy_loss.clone().into_scalar::<f32>();
 
                 // Diagnostics before backward (fresh copies).
-                let kl = approx_kl(eval.log_prob.clone(), old_lp.clone());
+                let kl = approx_kl(eval.log_prob.clone(), old_lp.clone()).expect(ONE_CHUNK);
                 let cf =
-                    clip_fraction(eval.log_prob.clone(), old_lp.clone(), self.config.clip_coef);
+                    clip_fraction(eval.log_prob.clone(), old_lp.clone(), self.config.clip_coef)
+                        .expect(ONE_CHUNK);
                 // Capture the pre-update (k1) KL on the very first minibatch,
                 // before any gradient step has perturbed the policy.
                 if mb_count == 0 {
-                    first_old_kl = old_approx_kl(eval.log_prob.clone(), old_lp.clone());
+                    first_old_kl =
+                        old_approx_kl(eval.log_prob.clone(), old_lp.clone()).expect(ONE_CHUNK);
                 }
                 kl_sum += kl;
                 kl_count += 1;
@@ -779,7 +787,8 @@ where
                     clipped_value_loss(new_v, old_v, returns, self.config.clip_coef)
                 } else {
                     unclipped_value_loss(new_v, returns)
-                };
+                }
+                .expect(ONE_CHUNK);
                 let v_loss_scaled = v_loss.clone().mul_scalar(self.config.value_coef);
                 let v_loss_val = v_loss.into_scalar::<f32>();
                 // ADR 0056: same guard for the value site, counted and
@@ -817,7 +826,8 @@ where
         // Value-net health over the whole rollout, computed before the buffer
         // is cleared. Returns/values are the CPU-resident slices the buffer
         // already holds, so this adds no forward pass.
-        let ev = explained_variance(self.buffer.returns(), self.buffer.values());
+        let ev = explained_variance(self.buffer.returns(), self.buffer.values())
+            .expect("the rollout buffer holds one value for each return");
 
         // Policy-scale telemetry: two 4-byte device→host reads per *update*
         // (not per step). This is also where the Gaussian head evaluates its

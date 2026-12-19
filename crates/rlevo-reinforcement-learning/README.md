@@ -139,7 +139,7 @@ Key components:
 | `policies/categorical.rs` | `CategoricalPolicyHead` (discrete) |
 | `policies/gaussian.rs` | `TanhGaussianPolicyHead` (continuous) |
 | `rollout.rs` | `RolloutBuffer` + free `compute_gae` |
-| `losses.rs` | `clipped_surrogate`, `clipped_value_loss`, `approx_kl`, `clip_fraction` |
+| `losses.rs` | `clipped_surrogate_loss`, `clipped_value_loss`, `approx_kl`, `clip_fraction` |
 | `ppo_agent.rs` | `PpoAgent` and its `Agent` impls, one per shipped head: it collects a rollout from `on_transition` and updates when the rollout is full |
 
 Default hyperparameters follow CleanRL's `ppo.py`:
