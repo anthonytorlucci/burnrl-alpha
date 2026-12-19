@@ -557,6 +557,47 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   itself, which is crate-private, now panics by name on a zero quantile
   count, a batch-length or `taus`-length mismatch, or an invalid `kappa`,
   where Burn's own shape assertion or a silent `NaN` came before.
+- **`BipedalWalker`'s terrain is its only ground, at full size**
+  (`rlevo_environments::box2d::bipedal_walker`, ADR 0111). Every episode's
+  trajectory changes, on all three terrains.
+  - A flat slab lay under the whole world, level with the spawn pad, and
+    every terrain point was divided by 30 before it was built. A hardcore
+    pit was 0.067 deep, narrower than the walker's foot, and floored by
+    the slab; a stump was 0.05 tall; the course ended 6.3 from the spawn
+    point. The slab is gone and a terrain point is a world point, as the
+    docs said: the course runs from `x = -10` to `x = 190`, a pit is 2
+    deep and 2 to 5 wide, and a stump is 1.5 tall.
+  - Two new ways an episode ends. A hull behind the first terrain point is
+    a fall: `Terminated`, with the `-100`. A hull past the last point has
+    covered the course: `Terminated`, with no penalty.
+  - `RoughTerrain::default()` has a `roughness` of `0.1`, where it had
+    `1.5`. At full size `1.5` is a sawtooth with teeth up to 3 high.
+    `RoughTerrain::new` is unchanged.
+  - A custom `TerrainGenerator` whose coordinates were made 30 times too
+    large to compensate must give world units.
+
+- **`BipedalWalker` can be trained to walk: grip, joint stops, and the
+  reference's reward** (`rlevo_environments::box2d::bipedal_walker`,
+  ADR 0112). Every trajectory and every return changes. No learner had
+  learned a gait: SAC and CMA-ES at a million steps each threw the hull a
+  few units forward and fell. After the change SAC at its defaults walks
+  131 units of the flat course in a 1600-step episode without a fall
+  (one seed, 400,000 steps).
+  - The reward is `130/30` for each unit the hull moved forward, less
+    `0.028` for each motor at full strength, where it was the distance
+    over `dt` less `0.3` times the squared action. A fall still takes 100,
+    which is now what 23 units of progress pay and was what 2 paid.
+  - A total reward below `-100` no longer ends an episode. A walker at
+    full effort reached it in 84 steps.
+  - The terrain's friction is its own, 1.2, where it took `hull_friction`
+    (0.1): a foot grips at 0.7 where it slid at 0.15.
+  - Hips stop at −0.8 and 1.1 radians and knees at −1.6 and −0.1. There
+    were no stops.
+  - The joint motors are stiffer. `motors_torque` is still the cap alone.
+  - `BipedalWalkerConfig::default()` has a `lidar_range` of `160/30`,
+    where it had `160`.
+  - A joint angle in the observation is wrapped into `(-pi, pi]`. It was
+    the difference of two body angles and jumped by a turn.
 
 ### Fixed
 

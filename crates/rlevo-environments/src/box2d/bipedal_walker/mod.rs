@@ -17,12 +17,25 @@
 //! |---|---|
 //! | `Flat` | Flat horizontal surface — good for initial training |
 //! | `Rough` | Randomly varying height — intermediate difficulty |
-//! | `Hardcore` | Stumps, pits, and stair-like obstacles — hardest |
+//! | `Hardcore` | Pits 2 deep and stumps 1.5 tall — hardest |
+//!
+//! The terrain is the only ground. Its points are in world units, the
+//! walker's own: the default course runs from `x = -10` to `x = 190`, and
+//! the walker spawns at `x = 0`.
+//!
+//! ## Reward
+//!
+//! A step pays `$130/30$` for each world unit the hull moved forward, less
+//! `$0.028$` for each motor at full strength, and a fall takes `$100$`.
+//! The weights are the reference environment's (ADR 0112).
 //!
 //! ## Termination conditions
 //!
 //! - Hull contacts the ground → `Terminated` (`$-100$` penalty applied).
-//! - Cumulative reward < `$-100$` → `Terminated`.
+//! - Hull passes behind the first terrain point, where there is no ground →
+//!   `Terminated` (`$-100$` penalty applied).
+//! - Hull passes the last terrain point, the end of the course →
+//!   `Terminated`, no penalty.
 //! - A step that diverges (a body, the observation or the reward is
 //!   non-finite) → `Terminated`, reward `0.0` (ADR 0107).
 //! - Step count reaches `config.max_steps` (default 1600) → `Truncated`.

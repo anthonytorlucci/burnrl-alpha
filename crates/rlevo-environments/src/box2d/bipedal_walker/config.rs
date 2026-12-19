@@ -26,7 +26,7 @@ pub enum BipedalTerrain {
 /// Override fields of [`Default`] with struct-update syntax. The default is a
 /// flat-terrain, seeded-at-zero, 1600-step
 /// episode with `motors_torque = 80`, `speed_hip = 4`, `speed_knee = 6`,
-/// `lidar_range = 160`, `dt = 1/50 s`, and `gravity = -9.8`.
+/// `lidar_range = 160/30`, `dt = 1/50 s`, and `gravity = -9.8`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BipedalWalkerConfig {
     /// Terrain difficulty.
@@ -64,7 +64,7 @@ impl Default for BipedalWalkerConfig {
             motors_torque: 80.0,
             speed_hip: 4.0,
             speed_knee: 6.0,
-            lidar_range: 160.0,
+            lidar_range: 160.0 / 30.0,
             seed: 0,
             max_steps: 1600,
             dt: 1.0 / 50.0,

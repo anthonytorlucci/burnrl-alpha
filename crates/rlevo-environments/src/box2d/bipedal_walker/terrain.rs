@@ -15,8 +15,12 @@
 //! Gymnasium `TERRAIN_STARTPAD` convention, so obstacles and roughness never
 //! begin at the spawn point regardless of the difficulty setting.
 //!
-//! Points are in **world space** (not scaled by `SCALE`). Scaling is applied
-//! inside `BipedalWalker::build_ground` when constructing `Rapier2D` colliders.
+//! Points are in **world units**, the units of the physics world and of the
+//! walker, whose hull is 0.8 wide and whose legs are 2.27 long.
+//! `BipedalWalker` builds its ground from them as they are, with the height
+//! `y = 0` at the level the walker spawns on, and builds no other ground: a
+//! pit is as deep as its points say, and there is nothing past the first and
+//! last points.
 
 use rand::RngExt;
 use rand::rngs::StdRng;
@@ -97,7 +101,11 @@ fn positive_finite(config: &'static str, field: &'static str, got: f32) -> Resul
 ///   ground collider).
 /// - `pts[0][0] < 0.0` — the first point is left of the spawn point (world
 ///   x = 0), so the agent spawns over solid ground.
-/// - Points are in **world space** — not pre-scaled by `SCALE`.
+/// - Points are in **world units**, used as they are; `y = 0` is the height
+///   of the spawn pad.
+///
+/// The first and last points are the ends of the course. The walker's
+/// episode ends when its hull passes either one.
 ///
 /// These are re-checked at the `BipedalWalker::rebuild_world` chokepoint
 /// (ADR 0040): a generator that violates them is rejected with a `ConfigError`
@@ -145,8 +153,11 @@ impl TerrainGenerator for FlatTerrain {
 ///
 /// The first `SPAWN_PAD` points are flat so the walker spawns on solid
 /// ground; every point beyond the pad receives a y coordinate sampled uniformly
-/// from `[-roughness, roughness]`. The default values are `roughness = 1.5` and
-/// `step = 1.0`.
+/// from `[-roughness, roughness]`. The default values are `roughness = 0.1` and
+/// `step = 1.0`: neighbouring samples differ by at most 0.2 over a unit, a
+/// slope of about 11 degrees, with a typical step near the reference
+/// environment's rough ground. A `roughness` of 1.5 is a sawtooth of teeth up
+/// to 3 high, taller than the walker's legs are long.
 ///
 /// Fields are private and validated at construction: use
 /// [`RoughTerrain::new`] for caller-supplied values, or [`Default`] for the
@@ -162,7 +173,7 @@ pub struct RoughTerrain {
 impl Default for RoughTerrain {
     fn default() -> Self {
         Self {
-            roughness: 1.5,
+            roughness: 0.1,
             step: 1.0,
         }
     }
@@ -423,14 +434,37 @@ mod tests {
 
     #[test]
     fn test_rough_terrain_has_variation_past_pad() {
-        // §7.2: a default (roughness 1.5) rough terrain must produce at least
-        // one non-flat point beyond the spawn pad.
+        // §7.2: a default rough terrain must produce at least one non-flat
+        // point beyond the spawn pad.
         let mut rng = StdRng::seed_from_u64(42);
         let pts = RoughTerrain::default().generate(&mut rng);
         assert!(
             pts.iter().any(|p| p[1] != 0.0),
             "rough terrain must vary in height past the pad"
         );
+    }
+
+    /// The default rough ground is ground a walker can cross: no step
+    /// between neighbouring samples is steeper than the default allows, and
+    /// none is a wall. Its heights were once divided by 30 before they were
+    /// built, which hid a default of 1.5.
+    #[test]
+    fn test_default_rough_terrain_has_walkable_slopes() {
+        let rough = RoughTerrain::default();
+        assert_eq!(rough.roughness(), 0.1);
+        assert_eq!(rough.step(), 1.0);
+        for seed in 0..32u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let pts = rough.generate(&mut rng);
+            for w in pts.windows(2) {
+                let rise = (w[1][1] - w[0][1]).abs();
+                let run = w[1][0] - w[0][0];
+                assert!(
+                    rise <= 0.2 * run + 1e-6,
+                    "seed {seed}: a rise of {rise} over {run}"
+                );
+            }
+        }
     }
 
     #[test]
