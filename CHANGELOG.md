@@ -558,6 +558,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   count, a batch-length or `taus`-length mismatch, or an invalid `kappa`,
   where Burn's own shape assertion or a silent `NaN` came before.
 
+### Fixed
+
+- **A landscape gives `NaN` for a point with a `NaN` coordinate, all 23 of
+  them** (`rlevo_environments::landscapes`). Two answered with a number.
+  - `Needle` dropped the coordinate from its penalty sum: `[NaN]` scored
+    `0`, below the global minimum of `1`, and `[NaN, 5]` scored as `[5]`.
+    Under the minimising convention a candidate with a `NaN` gene could
+    read as the best ever seen.
+  - `ConcatenatedTrap` read a `NaN` gene as a 0-bit and scored the genome
+    as a valid one. An infinite gene is still a bit.
+  - `Needle`'s docs state the eye's boundary as the code has it,
+    `|x_i| <= 1e-4`.
+
 ## [0.6.1] – 2026-11-01
 
 A documentation release. Every crate moves to 0.6.1 so the workspace keeps

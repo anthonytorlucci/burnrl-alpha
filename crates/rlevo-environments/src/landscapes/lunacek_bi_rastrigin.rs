@@ -85,7 +85,13 @@ impl LunacekBiRastrigin {
     /// the radicand `$(\mu_1^2 - d)/s$` is positive and the `sqrt` is real.
     #[must_use]
     pub fn mu2(&self) -> f64 {
-        -((MU1 * MU1 - D) / self.s()).sqrt()
+        Self::mu2_for(self.s())
+    }
+
+    /// `$\mu_2$` for a depth-scaling `s` already in hand, so a caller that
+    /// needs both computes `s` once.
+    fn mu2_for(s: f64) -> f64 {
+        -((MU1 * MU1 - D) / s).sqrt()
     }
 
     /// Recommended search domain for each coordinate.
@@ -105,7 +111,7 @@ impl Landscape for LunacekBiRastrigin {
         assert_eq!(x.len(), self.dim, "input dimension mismatch");
         let n = self.dim as f64;
         let s = self.s();
-        let mu2 = self.mu2();
+        let mu2 = Self::mu2_for(s);
 
         let funnel1: f64 = x.iter().map(|xi| (xi - MU1).powi(2)).sum();
         let funnel2: f64 = D * n + s * x.iter().map(|xi| (xi - mu2).powi(2)).sum::<f64>();
@@ -173,6 +179,42 @@ mod tests {
         assert!(f.mu2() < 0.0, "mu2 is the negative root by definition");
         // The whole surface stays finite too — no NaN leaks into evaluate.
         assert!(f.evaluate(&[0.0, 0.0]).is_finite());
+    }
+
+    /// The funnel parameters and the surface against values worked out
+    /// independently of this file, in Python's `math` with the module's
+    /// formulas. `s(5)` is exactly `4/9`: `2 * sqrt(25) - 8.2 = 1.8`.
+    #[test]
+    fn funnel_parameters_and_surface_match_reference_values() {
+        let f2 = LunacekBiRastrigin::new(2).expect("dim >= 2");
+        assert_relative_eq!(f2.s(), 0.153_139_136_818_552_85, max_relative = 1e-14);
+        assert_relative_eq!(f2.mu2(), -5.855_130_165_030_325, max_relative = 1e-14);
+        // The two funnels tie at the origin for every n, since
+        // d n + s n mu2^2 = n mu1^2 by the definition of mu2: 12.5 here. The
+        // Rastrigin term adds 10 * 2 * (1 - cos(-5 pi)) = 40.
+        assert_relative_eq!(f2.evaluate(&[0.0, 0.0]), 52.5, max_relative = 1e-12);
+
+        let f5 = LunacekBiRastrigin::new(5).expect("dim >= 2");
+        assert_relative_eq!(f5.s(), 4.0 / 9.0, max_relative = 1e-14);
+        assert_relative_eq!(f5.mu2(), -3.436_931_771_216_879, max_relative = 1e-14);
+    }
+
+    /// `evaluate` uses the same `mu2` the accessor reports: at `x_i = mu2`
+    /// the deceptive funnel's quadratic vanishes and leaves its depth `d n`.
+    #[test]
+    fn deceptive_funnel_bottoms_out_at_mu2() {
+        for n in [2_usize, 3, 10, 30] {
+            let f = LunacekBiRastrigin::new(n).expect("dim >= 2");
+            let mu2 = f.mu2();
+            #[allow(clippy::cast_precision_loss)]
+            let nf = n as f64;
+            let rastrigin = 10.0 * nf * (1.0 - (2.0 * PI * (mu2 - MU1)).cos());
+            assert_relative_eq!(
+                f.evaluate(&vec![mu2; n]),
+                D * nf + rastrigin,
+                max_relative = 1e-12
+            );
+        }
     }
 
     #[test]
