@@ -40,12 +40,16 @@ and what it records — read it alongside the entry below.
 The two harness demos, `tabular_bandit` and `ga_rastrigin`, moved to the
 umbrella with ADR 0084, and a third lives beside them: weight-only
 neuroevolution (CMA-ES, no gradient) against PPO and DQN on CartPole under
-one training budget.
+one training budget. A fourth, `bipedal_course`, trains CMA-ES and SAC on
+`BipedalWalker` and reports how far along the default course each gets,
+with the distance measured by an agent wrapper through `emit_metrics`. It
+takes about fourteen minutes.
 
 ```bash
 cargo run -p rlevo --example tabular_bandit
 cargo run -p rlevo --example ga_rastrigin
 cargo run --release -p rlevo --example neuroevolution_vs_gradient
+cargo run --release -p rlevo --example bipedal_course
 ```
 
 ### Evolutionary algorithms — no features required

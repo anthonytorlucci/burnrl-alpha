@@ -155,7 +155,8 @@ you want.
 
 The harness that runs an agent over a suite of environments and reports
 the result is part of `rlevo`, as `rlevo::harness`: `Suite`, `Evaluator`,
-the metrics and the sinks. Three examples show it:
+the metrics and the sinks. `bipedal_course` uses it to measure how far a
+trained `BipedalWalker` gets along its course, and three more examples show it:
 `cargo run -p rlevo --example tabular_bandit`,
 `cargo run -p rlevo --example ga_rastrigin`, and
 `cargo run --release -p rlevo --example neuroevolution_vs_gradient`, which
