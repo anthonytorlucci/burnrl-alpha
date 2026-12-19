@@ -438,6 +438,15 @@ pub(crate) fn nonzero_widths(
 /// caller asserting "unchanged" should first assert that the live and target checksums genuinely
 /// differ, or the assertion is vacuous.
 ///
+/// # Not a test for "did it move"
+///
+/// Equal sums are not rare after one optimizer step. Adam's first step moves every parameter by
+/// about the learning rate, up or down by the sign of its gradient, so the sum moves by the
+/// learning rate times the difference between the two counts. When the counts are equal the sum
+/// does not move: measured on a 30-parameter network, 50 of 3000 freshly initialised agents left
+/// this checksum bit-identical across a step that changed all 30 parameters. To assert that a
+/// network changed, or did not, compare [`param_values`].
+///
 /// Int and bool parameters are not visited: `polyak_update` blends floats only,
 /// so anything else is invariant under the operation being observed.
 ///
@@ -467,6 +476,35 @@ pub(crate) fn param_checksum<M: burn::module::Module>(module: &M) -> f64 {
     let mut summer = Summer { total: 0.0 };
     module.visit(&mut summer);
     summer.total
+}
+
+/// Every float parameter of `module`, flattened in visit order.
+///
+/// Two reads compare equal exactly when no parameter changed, which is what a
+/// test of "this step moved the network" or "this step left it alone" needs.
+/// [`param_checksum`] cannot say either: changes that cancel leave a sum where
+/// it was. `#[cfg(test)] pub(crate)` for the reason [`param_checksum`] is.
+#[cfg(test)]
+pub(crate) fn param_values<M: burn::module::Module>(module: &M) -> Vec<f32> {
+    use burn::module::{ModuleVisitor, Param};
+
+    struct Values(Vec<f32>);
+
+    impl ModuleVisitor for Values {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            let values = param
+                .val()
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("a float parameter reads as f32");
+            self.0.extend(values);
+        }
+    }
+
+    let mut values = Values(Vec::new());
+    module.visit(&mut values);
+    values.0
 }
 
 /// Whether `module` has a float parameter and every one is plain: on a device

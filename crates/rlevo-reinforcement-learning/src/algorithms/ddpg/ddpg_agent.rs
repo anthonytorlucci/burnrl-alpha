@@ -1756,11 +1756,14 @@ mod tests {
             params_are_plain(&agent.target_critic),
             "the target critic starts plain"
         );
-        let before = param_checksum(&agent.target_critic);
+        // Compared value by value: a sum can stay put while every parameter
+        // moves (see `param_checksum`).
+        let before = crate::algorithms::shared::param_values(&agent.target_critic);
         let mut rng = StdRng::seed_from_u64(0);
         agent.learn_step(&mut rng).expect("learn").expect("a step");
-        assert!(
-            (param_checksum(&agent.target_critic) - before).abs() > 0.0,
+        assert_ne!(
+            crate::algorithms::shared::param_values(&agent.target_critic),
+            before,
             "precondition: the Polyak update ran"
         );
         assert!(

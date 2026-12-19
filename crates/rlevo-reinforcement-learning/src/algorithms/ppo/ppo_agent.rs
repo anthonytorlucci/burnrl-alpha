@@ -1895,13 +1895,13 @@ mod update_telemetry_tests {
     /// next rollout trains as usual.
     #[test]
     fn test_ppo_rollout_with_non_finite_advantages_is_discarded_untrained() {
-        use crate::algorithms::shared::param_checksum;
+        use crate::algorithms::shared::param_values;
 
         let mut rng = StdRng::seed_from_u64(7);
         let mut agent = mask_categorical_agent(4);
         let before = (
-            param_checksum(agent.policy.get()),
-            param_checksum(agent.value.get()),
+            param_values(agent.policy.get()),
+            param_values(agent.value.get()),
         );
         for _ in 0..4 {
             show::<Act, _>(
@@ -1918,8 +1918,8 @@ mod update_telemetry_tests {
         assert_eq!(agent.buffer_len(), 0);
         assert_eq!(agent.skipped_updates(), 0, "an update ran on the rollout");
         let after = (
-            param_checksum(agent.policy.get()),
-            param_checksum(agent.value.get()),
+            param_values(agent.policy.get()),
+            param_values(agent.value.get()),
         );
         assert_eq!(before, after, "a network moved on a discarded rollout");
 
@@ -1930,7 +1930,7 @@ mod update_telemetry_tests {
         assert_eq!(agent.discarded_rollouts(), 1);
         assert_eq!(agent.skipped_updates(), 0);
         assert_ne!(
-            param_checksum(agent.value.get()),
+            param_values(agent.value.get()),
             after.1,
             "the rollout after a discarded one did not train"
         );

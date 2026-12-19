@@ -2095,11 +2095,14 @@ mod tests {
             params_are_plain(&agent.actor_snapshot),
             "the actor snapshot starts plain"
         );
-        let before = param_checksum(&agent.target_critic_1);
+        // Compared value by value: a sum can stay put while every parameter
+        // moves (see `param_checksum`).
+        let before = crate::algorithms::shared::param_values(&agent.target_critic_1);
         let mut rng = StdRng::seed_from_u64(0);
         agent.learn_step(&mut rng).expect("learn").expect("a step");
-        assert!(
-            (param_checksum(&agent.target_critic_1) - before).abs() > 0.0,
+        assert_ne!(
+            crate::algorithms::shared::param_values(&agent.target_critic_1),
+            before,
             "precondition: the Polyak update ran"
         );
         for (net, name) in [

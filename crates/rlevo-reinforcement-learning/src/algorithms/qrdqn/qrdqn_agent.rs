@@ -950,7 +950,7 @@ mod tests {
     #![allow(clippy::float_cmp)]
     use super::*;
     use crate::MAX_BUFFER_CAPACITY;
-    use crate::algorithms::shared::{param_checksum, params_are_plain, params_train};
+    use crate::algorithms::shared::{param_values, params_are_plain, params_train};
     use rlevo_core::config::ConstraintKind;
 
     use burn::module::{Module, ModuleMapper, Param};
@@ -1893,11 +1893,14 @@ mod tests {
             params_are_plain(agent.target_net()),
             "the target starts plain"
         );
-        let before = param_checksum(agent.target_net());
+        // Compared value by value: a sum can stay put while every parameter
+        // moves (see `param_checksum`).
+        let before = param_values(agent.target_net());
         let mut rng = StdRng::seed_from_u64(0);
         agent.learn_step(&mut rng).expect("learn").expect("a step");
-        assert!(
-            (param_checksum(agent.target_net()) - before).abs() > 0.0,
+        assert_ne!(
+            param_values(agent.target_net()),
+            before,
             "precondition: the Polyak update ran"
         );
         assert!(
