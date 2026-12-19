@@ -1,11 +1,11 @@
-//! Real environments' frames, read back from the files: one per family, for
-//! what the sweep does not check, which is what a part holds and how often
-//! it is logged. A grid's layout is logged once while its agent moves, with
-//! its colours as labels; `Acrobot`'s joint values are one series view;
-//! `BipedalWalker`'s flat ground is one row for an episode with its `y`
-//! flipped once while its hull moves, its rough terrain is one row per
-//! episode, and its reward-component rows (`progress`, `control`, `fall`)
-//! are the snapshots'.
+//! Real environments' frames, read back from the files: across the grid,
+//! classic-control, and `Box2D` families, for what the sweep does not check,
+//! which is what a part holds and how often it is logged. A grid's layout is
+//! logged once while its agent moves, with its colours as labels; `Acrobot`'s
+//! joint values are one series view; `BipedalWalker`'s flat ground is one row
+//! for an episode with its `y` flipped once while its hull moves, its rough
+//! terrain is one row per episode, and its reward-component rows (`progress`,
+//! `control`, `fall`) are the snapshots'.
 
 mod common;
 

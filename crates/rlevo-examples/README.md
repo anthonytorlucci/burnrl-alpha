@@ -94,8 +94,8 @@ cargo run -p rlevo-examples --example rerun_bipedal_walker \
     --features box2d,rerun --release
 ```
 
-`--release` matters for the RL and EA examples — PPO is much slower in debug
-builds.
+`--release` matters for the RL and EA examples — PPO and SAC are much slower in
+debug builds.
 
 ## Example layout
 

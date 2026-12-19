@@ -115,9 +115,16 @@ fn build_sac(seed: u64) -> Sac {
 }
 
 /// Forward progress over one step (world units) and whether the step was a fall.
+///
+/// On a diverged step (ADR 0107) the environment returns `0.0` reward and a
+/// non-finite observation; returning `(0.0, false)` avoids attributing motor
+/// control cost as phantom forward progress.
 fn step_progress(
     transition: &Transition<&BipedalWalkerObservation, &BipedalWalkerAction>,
 ) -> (f32, bool) {
+    if !transition.next_obs.is_finite() {
+        return (0.0, false);
+    }
     let effort: f32 = transition.action.0.iter().map(|a| a.abs()).sum();
     let paid = transition.reward + CONTROL_COST * effort;
     if paid < FALL_PENALTY / 2.0 {
@@ -206,19 +213,21 @@ where
         if self.runs.is_empty() {
             return metrics;
         }
-        #[allow(clippy::cast_precision_loss)]
-        let mean = self.runs.iter().map(|r| r.distance).sum::<f64>() / self.runs.len() as f64;
+        let runs_len =
+            f64::from(u32::try_from(self.runs.len()).expect("eval episode count fits in u32"));
+        let mean = self.runs.iter().map(|r| r.distance).sum::<f64>() / runs_len;
         let best = self
             .runs
             .iter()
             .map(|r| r.distance)
-            .fold(f64::NEG_INFINITY, f64::max);
+            .max_by(f64::total_cmp)
+            .expect("runs is non-empty");
         let speed = self
             .runs
             .iter()
             .filter(|r| r.seconds > 0.0)
             .map(|r| r.distance / r.seconds)
-            .fold(f64::NEG_INFINITY, f64::max);
+            .max_by(f64::total_cmp);
         let count =
             |keep: fn(&EvalRun) -> bool| self.runs.iter().filter(|r| keep(r)).count() as u64;
         metrics.extend([
@@ -230,10 +239,14 @@ where
                 name: DISTANCE_BEST.to_string(),
                 value: best,
             },
-            Metric::Scalar {
+        ]);
+        if let Some(speed) = speed {
+            metrics.push(Metric::Scalar {
                 name: SPEED_BEST.to_string(),
                 value: speed,
-            },
+            });
+        }
+        metrics.extend([
             Metric::Counter {
                 name: FINISHED.to_string(),
                 count: count(|r| !r.fell && r.distance >= COURSE_END),
@@ -282,6 +295,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Evaluator::new(cfg).run_suite(&suite, |seed| Odometer::new(build_sac(seed)), &mut sink);
 
     if let Some(trial) = report.trials.first() {
+        if trial.errored {
+            let why = trial.error_message.as_deref().unwrap_or("no message");
+            return Err(format!("SAC trial errored: {why}").into());
+        }
         let ret = trial.scalars.get(RETURN_MEAN).copied().unwrap_or(f64::NAN);
         let dist_mean = trial
             .scalars

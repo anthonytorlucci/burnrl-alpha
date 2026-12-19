@@ -17,6 +17,11 @@
 //! how far the hull moved forward over the step, in world units, and `$a_i$` are the four action
 //! components. A fall takes a further `$100$` from its step's reward and ends the episode: the hull
 //! touches the ground, or passes behind the start of the terrain.
+//!
+//! Each snapshot records these three signed additive terms in
+//! [`SnapshotMetadata::components`] under [`METADATA_KEY_PROGRESS`],
+//! [`METADATA_KEY_CONTROL`], and [`METADATA_KEY_FALL`] (`0.0` on `reset()` and
+//! on a diverged step).
 
 use std::f32::consts::{PI, TAU};
 
@@ -646,9 +651,11 @@ impl BipedalWalker {
         self.world.body_is_in_contact(self.state.hull_handle)
     }
 
-    /// Compute the per-step reward.
+    /// Split the pre-fall per-step reward into its signed `(progress, control)`
+    /// components: `progress = PROGRESS_WEIGHT * moved` and
+    /// `control = -(CONTROL_WEIGHT * effort)`.
     ///
-    /// The formula is:
+    /// Their sum is:
     ///
     /// ```math
     /// \text{reward} = \frac{130}{30} \Delta x - 0.028 \times (|a_0| + |a_1| + |a_2| + |a_3|)
@@ -665,11 +672,8 @@ impl BipedalWalker {
     /// step is not that: where a contact moves the hull, the two differ, and
     /// a walker could be paid for speed it did not travel at.
     ///
-    /// On the step of a fall the caller in `step()` takes `100` from the
-    /// value returned here: what 23 units of progress pay.
-    /// Split the pre-fall per-step reward into its signed `(progress, control)`
-    /// components: `progress = PROGRESS_WEIGHT * moved` and
-    /// `control = -(CONTROL_WEIGHT * effort)`.
+    /// On the step of a fall the caller in `step()` takes `100` from the sum
+    /// of the two components returned here: what 23 units of progress pay.
     fn reward_components(action: &BipedalWalkerAction, moved: f32) -> (f32, f32) {
         let effort = action.0.iter().map(|a| a.abs()).sum::<f32>();
         let progress = PROGRESS_WEIGHT * moved;
@@ -724,7 +728,9 @@ impl Environment for BipedalWalker {
     type ActionType = BipedalWalkerAction;
 
     /// Rebuild the physics world, reset counters, and return the initial
-    /// observation with reward 0 and status `Running`.
+    /// observation with reward 0, status `Running`, and zeroed
+    /// [`SnapshotMetadata`] components ([`METADATA_KEY_PROGRESS`],
+    /// [`METADATA_KEY_CONTROL`], [`METADATA_KEY_FALL`]).
     ///
     /// Re-opens the [`EpisodeGuard`], so an environment whose walker fell (or
     /// whose episode was truncated) becomes steppable again.
@@ -770,7 +776,10 @@ impl Environment for BipedalWalker {
     /// of the course; and `Truncated` once `steps` reaches
     /// `config.max_steps`. A step that diverges is `Terminated` with a reward
     /// of `0.0` (ADR 0107): a body of the world, the observation or the
-    /// reward is non-finite.
+    /// reward is non-finite. Every snapshot carries the three signed additive
+    /// reward components in [`SnapshotMetadata::components`] under
+    /// [`METADATA_KEY_PROGRESS`], [`METADATA_KEY_CONTROL`], and
+    /// [`METADATA_KEY_FALL`] (all `0.0` on a diverged step).
     ///
     /// # Errors
     ///
@@ -1739,9 +1748,18 @@ mod diverged_step_tests {
             "a diverged step earns nothing, and not the -100 of a fall"
         );
         let meta = snap.metadata.as_ref().expect("diverged step metadata");
-        assert_eq!(meta.components[METADATA_KEY_PROGRESS], 0.0);
-        assert_eq!(meta.components[METADATA_KEY_CONTROL], 0.0);
-        assert_eq!(meta.components[METADATA_KEY_FALL], 0.0);
+        assert_eq!(
+            meta.components[METADATA_KEY_PROGRESS], 0.0,
+            "diverged step progress component must be 0.0"
+        );
+        assert_eq!(
+            meta.components[METADATA_KEY_CONTROL], 0.0,
+            "diverged step control component must be 0.0"
+        );
+        assert_eq!(
+            meta.components[METADATA_KEY_FALL], 0.0,
+            "diverged step fall component must be 0.0"
+        );
         assert_refused_as_terminated(env.step(FULL));
     }
 
@@ -3019,16 +3037,26 @@ mod seeded_run_tests {
         let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("valid");
         let reset_snap = env.reset().expect("reset");
         let reset_meta = reset_snap.metadata.as_ref().expect("reset metadata");
-        assert_eq!(reset_meta.components[METADATA_KEY_PROGRESS], 0.0);
-        assert_eq!(reset_meta.components[METADATA_KEY_CONTROL], 0.0);
-        assert_eq!(reset_meta.components[METADATA_KEY_FALL], 0.0);
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_PROGRESS], 0.0,
+            "reset progress component must be 0.0"
+        );
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_CONTROL], 0.0,
+            "reset control component must be 0.0"
+        );
+        assert_eq!(
+            reset_meta.components[METADATA_KEY_FALL], 0.0,
+            "reset fall component must be 0.0"
+        );
 
         // Zero action produces positive-zero control cost (not -0.0).
         let idle = env.step(BipedalWalkerAction([0.0; 4])).expect("step");
         let idle_meta = idle.metadata.as_ref().expect("step metadata");
         assert_eq!(
             idle_meta.components[METADATA_KEY_CONTROL].to_bits(),
-            0.0_f32.to_bits()
+            0.0_f32.to_bits(),
+            "zero action must produce +0.0 control cost (not -0.0)"
         );
 
         // Non-zero action runs until the walker falls, checking component sum
@@ -3042,18 +3070,24 @@ mod seeded_run_tests {
             let progress = meta.components[METADATA_KEY_PROGRESS];
             let control = meta.components[METADATA_KEY_CONTROL];
             let fall = meta.components[METADATA_KEY_FALL];
-            assert!((control - expected_control).abs() < 1e-6);
+            assert!(
+                (control - expected_control).abs() < 1e-6,
+                "control component ({control}) must match expected ({expected_control})"
+            );
             assert!(
                 ((progress + control + fall) - snap.reward.0).abs() < 1e-5,
                 "components ({progress} + {control} + {fall}) != reward ({})",
                 snap.reward.0
             );
             if snap.status.is_done() {
-                assert_eq!(fall, -FALL_PENALTY);
+                assert_eq!(
+                    fall, -FALL_PENALTY,
+                    "terminal fall step must record -FALL_PENALTY"
+                );
                 saw_fall = true;
                 break;
             }
-            assert_eq!(fall, 0.0);
+            assert_eq!(fall, 0.0, "non-fall step must record 0.0 fall penalty");
         }
         assert!(
             saw_fall,
