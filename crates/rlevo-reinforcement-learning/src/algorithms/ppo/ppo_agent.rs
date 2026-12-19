@@ -14,7 +14,7 @@ use rlevo_core::action::{ContinuousAction, DiscreteAction};
 use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::fitness::{Metric, UPDATE_TARGET};
 
-use crate::algorithms::shared::{FiniteLossGuard, Slot, rl_counter};
+use crate::algorithms::shared::{FiniteLossGuard, FiniteObsGuard, Slot, rl_counter};
 use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
@@ -152,6 +152,9 @@ where
     /// [`Self::dropped_transitions`], [`Self::dropped_observations`] and
     /// [`Self::discarded_rollouts`].
     rollout_guard: RolloutGuard,
+    /// Counts and reports the actions chosen from a non-finite observation
+    /// (ADR 0114).
+    act_obs_guard: FiniteObsGuard,
     /// Whether the [`Agent`] impl explores and learns (`true`, the state a
     /// new agent starts in) or acts greedily and learns nothing; see
     /// [`Agent::set_training`].
@@ -289,6 +292,7 @@ where
             policy_loss_guard: FiniteLossGuard::new("ppo/policy_loss"),
             value_loss_guard: FiniteLossGuard::new("ppo/value_loss"),
             rollout_guard: RolloutGuard::new("ppo/rollout"),
+            act_obs_guard: FiniteObsGuard::act("ppo/act"),
         })
     }
 
@@ -431,6 +435,28 @@ where
         self.rollout_guard.discarded_rollouts()
     }
 
+    /// Actions chosen from a non-finite observation (ADR 0114).
+    ///
+    /// [`Agent::act`] checks the observation it is given, while training and
+    /// while evaluating. A network cannot make a meaningful choice from a
+    /// `NaN`: a categorical head answers with action `0` and a
+    /// Gaussian head with a `NaN` action.
+    /// The agent returns that action unchanged, since any substitute would
+    /// make a broken run look healthy, and counts it here; a warning names
+    /// the count on a decade schedule. A non-zero count means the
+    /// environment is emitting non-finite observations.
+    #[must_use]
+    pub fn degenerate_action_selections(&self) -> u64 {
+        self.act_obs_guard.count()
+    }
+
+    /// Counts and reports `obs` if it is non-finite. Called once by each
+    /// [`Agent::act`], before the network sees the observation.
+    fn report_observation(&self, obs: &O) {
+        let mut scratch = Vec::new();
+        self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
+    }
+
     /// What every head's [`Agent::emit_metrics`] reports.
     fn rl_counters(&self) -> Vec<Metric> {
         vec![
@@ -440,6 +466,10 @@ where
             rl_counter("dropped_transitions", self.dropped_transitions()),
             rl_counter("dropped_observations", self.dropped_observations()),
             rl_counter("discarded_rollouts", self.discarded_rollouts()),
+            rl_counter(
+                "degenerate_action_selections",
+                self.degenerate_action_selections(),
+            ),
         ]
     }
 
@@ -911,7 +941,12 @@ where
 /// log-probability, the agent discards the rollout: it runs no update on it
 /// (ADR 0113).
 ///
-/// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
+/// `act` returns the head's action for a non-finite observation as the head
+/// produced it, and counts it
+/// ([`degenerate_action_selections`](PpoAgent::degenerate_action_selections),
+/// ADR 0114).
+///
+/// [`emit_metrics`](Agent::emit_metrics) reports seven [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
 /// ([`step`](PpoAgent::step)), `rl/iterations`
 /// ([`iteration`](PpoAgent::iteration)), `rl/skipped_updates`
@@ -919,11 +954,18 @@ where
 /// `rl/dropped_transitions`
 /// ([`dropped_transitions`](PpoAgent::dropped_transitions)),
 /// `rl/dropped_observations`
-/// ([`dropped_observations`](PpoAgent::dropped_observations)) and
+/// ([`dropped_observations`](PpoAgent::dropped_observations)),
 /// `rl/discarded_rollouts`
-/// ([`discarded_rollouts`](PpoAgent::discarded_rollouts)).
+/// ([`discarded_rollouts`](PpoAgent::discarded_rollouts)) and
+/// `rl/degenerate_action_selections`
+/// ([`degenerate_action_selections`](PpoAgent::degenerate_action_selections)).
 ///
 /// # Panics
+///
+/// `act` panics when the head's
+/// [`num_actions`](policies::CategoricalPolicyHead::num_actions) is not
+/// `A::ACTION_COUNT`. Nothing ties the two at construction, since the agent
+/// does not name its action type, so the first `act` checks it.
 ///
 /// `on_transition` panics, while training, when no [`act`](Agent::act)
 /// preceded it: there is no sample to record.
@@ -934,6 +976,15 @@ where
     A: DiscreteAction,
 {
     fn act(&mut self, obs: &O, rng: &mut dyn Rng) -> A {
+        let num_actions = self.policy().num_actions();
+        assert_eq!(
+            num_actions,
+            A::ACTION_COUNT,
+            "PpoAgent: the policy head chooses among {num_actions} actions, but the action type \
+             has ACTION_COUNT = {}",
+            A::ACTION_COUNT,
+        );
+        self.report_observation(obs);
         if self.training {
             let sample = self.sample(obs, rng);
             let action = policies::categorical::discrete_action_from_row::<A>(&sample.env_row);
@@ -986,7 +1037,12 @@ where
 /// log-probability, the agent discards the rollout: it runs no update on it
 /// (ADR 0113).
 ///
-/// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
+/// `act` returns the head's action for a non-finite observation as the head
+/// produced it, and counts it
+/// ([`degenerate_action_selections`](PpoAgent::degenerate_action_selections),
+/// ADR 0114).
+///
+/// [`emit_metrics`](Agent::emit_metrics) reports seven [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
 /// ([`step`](PpoAgent::step)), `rl/iterations`
 /// ([`iteration`](PpoAgent::iteration)), `rl/skipped_updates`
@@ -994,11 +1050,17 @@ where
 /// `rl/dropped_transitions`
 /// ([`dropped_transitions`](PpoAgent::dropped_transitions)),
 /// `rl/dropped_observations`
-/// ([`dropped_observations`](PpoAgent::dropped_observations)) and
+/// ([`dropped_observations`](PpoAgent::dropped_observations)),
 /// `rl/discarded_rollouts`
-/// ([`discarded_rollouts`](PpoAgent::discarded_rollouts)).
+/// ([`discarded_rollouts`](PpoAgent::discarded_rollouts)) and
+/// `rl/degenerate_action_selections`
+/// ([`degenerate_action_selections`](PpoAgent::degenerate_action_selections)).
 ///
 /// # Panics
+///
+/// `act` panics when the head's [`action_dim`](PpoPolicy::action_dim) is not
+/// `A::COMPONENTS`. Nothing ties the two at construction, since the agent
+/// does not name its action type, so the first `act` checks it.
 ///
 /// `on_transition` panics, while training, when no [`act`](Agent::act)
 /// preceded it: there is no sample to record.
@@ -1009,6 +1071,15 @@ where
     A: ContinuousAction,
 {
     fn act(&mut self, obs: &O, rng: &mut dyn Rng) -> A {
+        let action_dim = self.policy().action_dim();
+        assert_eq!(
+            action_dim,
+            A::COMPONENTS,
+            "PpoAgent: the policy head produces {action_dim} action components, but the action \
+             type has COMPONENTS = {}",
+            A::COMPONENTS,
+        );
+        self.report_observation(obs);
         if self.training {
             let sample = self.sample(obs, rng);
             let action = policies::gaussian::continuous_action_from_row::<A>(&sample.env_row);
@@ -1783,6 +1854,7 @@ mod update_telemetry_tests {
                 ("dropped_transitions", 3),
                 ("dropped_observations", 1),
                 ("discarded_rollouts", 2),
+                ("degenerate_action_selections", 4),
             ],
         );
         assert_eq!(
@@ -1793,8 +1865,9 @@ mod update_telemetry_tests {
                 agent.dropped_transitions(),
                 agent.dropped_observations(),
                 agent.discarded_rollouts(),
+                agent.degenerate_action_selections(),
             ),
-            (24, 5, 0, 3, 1, 2)
+            (24, 5, 0, 3, 1, 2, 4)
         );
 
         let mut agent = mask_gaussian_agent(4);
@@ -1808,7 +1881,135 @@ mod update_telemetry_tests {
                 ("dropped_transitions", 3),
                 ("dropped_observations", 1),
                 ("discarded_rollouts", 2),
+                ("degenerate_action_selections", 4),
             ],
+        );
+    }
+
+    // -------- actions chosen from a non-finite observation (ADR 0114) --------
+
+    /// `act` counts an observation holding a `NaN`, while training and while
+    /// evaluating, and counts nothing for a finite one. The action is
+    /// returned as the head produced it: index `0`, which is what a row of
+    /// `NaN` logits gives, with nothing put in its place.
+    #[test]
+    fn test_ppo_categorical_act_counts_a_non_finite_observation() {
+        use rlevo_core::action::DiscreteAction;
+
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut agent = mask_categorical_agent(4);
+        let (finite, nan) = (
+            MaskObservation::new(FINITE_ROW),
+            MaskObservation::new(NAN_ROW),
+        );
+        for training in [true, false] {
+            Agent::<MaskObservation, Act>::set_training(&mut agent, training);
+            let before = agent.degenerate_action_selections();
+            for _ in 0..5 {
+                let _: Act = agent.act(&finite, &mut rng);
+            }
+            assert_eq!(agent.degenerate_action_selections(), before);
+            for seen in 1..=3 {
+                let action: Act = agent.act(&nan, &mut rng);
+                assert_eq!(action.to_index(), 0, "training {training}");
+                assert_eq!(agent.degenerate_action_selections(), before + seen);
+            }
+        }
+        assert_eq!(agent.degenerate_action_selections(), 6);
+    }
+
+    /// The Gaussian head's counterpart. Its action for a `NaN` observation is
+    /// a `NaN` action, handed on as it is for the environment to refuse.
+    #[test]
+    fn test_ppo_gaussian_act_counts_a_non_finite_observation() {
+        use rlevo_core::action::ContinuousAction;
+
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut agent = mask_gaussian_agent(4);
+        let (finite, nan) = (
+            MaskObservation::new(FINITE_ROW),
+            MaskObservation::new(NAN_ROW),
+        );
+        for training in [true, false] {
+            Agent::<MaskObservation, MaskContinuousAction>::set_training(&mut agent, training);
+            let before = agent.degenerate_action_selections();
+            let action: MaskContinuousAction = agent.act(&finite, &mut rng);
+            assert!(action.as_slice()[0].is_finite());
+            assert_eq!(agent.degenerate_action_selections(), before);
+            let action: MaskContinuousAction = agent.act(&nan, &mut rng);
+            assert!(action.as_slice()[0].is_nan(), "training {training}");
+            assert_eq!(agent.degenerate_action_selections(), before + 1);
+        }
+    }
+
+    /// A head with more actions than the action type has is refused at the
+    /// first `act`, by name. Without the check the run goes on until the
+    /// head first samples an index the action type does not have.
+    #[test]
+    #[should_panic(expected = "chooses among 3 actions, but the action type has ACTION_COUNT = 2")]
+    fn test_ppo_categorical_act_rejects_a_head_wider_than_the_action_type() {
+        let device = Device::flex();
+        let policy = CategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            num_actions: 3,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let mut agent: PpoAgent<CategoricalPolicyHead, MlpValue, MaskObservation, 2> =
+            PpoAgent::new(policy, value_net(2, &device), config(4), device, 8)
+                .expect("valid config");
+        let _: Act = agent.act(
+            &MaskObservation::new(FINITE_ROW),
+            &mut StdRng::seed_from_u64(0),
+        );
+    }
+
+    /// A head with fewer actions than the action type is refused too: it
+    /// would run, and never choose the actions it has no logit for.
+    #[test]
+    #[should_panic(expected = "chooses among 1 actions, but the action type has ACTION_COUNT = 2")]
+    fn test_ppo_categorical_act_rejects_a_head_narrower_than_the_action_type() {
+        let device = Device::flex();
+        let policy = CategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            num_actions: 1,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let mut agent: PpoAgent<CategoricalPolicyHead, MlpValue, MaskObservation, 2> =
+            PpoAgent::new(policy, value_net(2, &device), config(4), device, 8)
+                .expect("valid config");
+        Agent::<MaskObservation, Act>::set_training(&mut agent, false);
+        let _: Act = agent.act(
+            &MaskObservation::new(FINITE_ROW),
+            &mut StdRng::seed_from_u64(0),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "produces 2 action components, but the action type has COMPONENTS = 1"
+    )]
+    fn test_ppo_gaussian_act_rejects_a_head_of_another_width() {
+        let device = Device::flex();
+        let policy = TanhGaussianPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            action_dim: 2,
+            log_std_init: 0.0,
+            log_std: Bounds::new(-20.0, 2.0),
+            action_scale: 1.0,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let mut agent: PpoAgent<TanhGaussianPolicyHead, MlpValue, MaskObservation, 2> =
+            PpoAgent::new(policy, value_net(2, &device), config(4), device, 8)
+                .expect("valid config");
+        let _: MaskContinuousAction = agent.act(
+            &MaskObservation::new(FINITE_ROW),
+            &mut StdRng::seed_from_u64(0),
         );
     }
 

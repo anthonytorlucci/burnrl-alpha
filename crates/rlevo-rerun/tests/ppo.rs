@@ -174,6 +174,7 @@ fn ppo_updates_are_recorded_per_trial() {
                 "dropped_transitions",
                 "dropped_observations",
                 "discarded_rollouts",
+                "degenerate_action_selections",
             ]
             .map(String::from),
         );

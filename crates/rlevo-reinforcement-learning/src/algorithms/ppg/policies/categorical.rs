@@ -145,10 +145,10 @@ impl PpoPolicy<2> for PpgCategoricalPolicyHead {
         rng: &mut (impl Rng + ?Sized),
     ) -> PolicyOutput<Self::ActionTensor> {
         let device = obs.device();
-        let [batch, _] = obs.dims();
-        let num_actions = self.num_actions;
-
         let logits = PpgAuxValueHead::logits(self, obs);
+        // The row width is read from the logits, so the slicing below cannot
+        // disagree with what the network produced.
+        let [batch, num_actions] = logits.dims();
         let log_probs = log_softmax(logits.clone(), 1);
 
         let logits_data = logits.into_data().convert::<f32>();
@@ -394,5 +394,265 @@ mod tests {
         let data = rebuilt.into_data().convert::<i64>();
         let slice = data.as_slice::<i64>().unwrap();
         assert_eq!(slice, &[0, 2, 1]);
+    }
+
+    // -------- batches, closed forms and the mode --------
+
+    fn ppg_head(num_actions: usize, device: &Device) -> PpgCategoricalPolicyHead {
+        PpgCategoricalPolicyHeadConfig {
+            obs_dim: 4,
+            hidden: 8,
+            num_actions,
+        }
+        .try_init(device)
+        .expect("valid head config")
+    }
+
+    /// Three observation rows of four features, all different.
+    const ROWS: [[f32; 4]; 3] = [
+        [0.1, -0.2, 0.3, 0.4],
+        [-1.5, 0.7, 0.0, 2.0],
+        [0.9, 0.9, -0.6, -1.1],
+    ];
+
+    fn rows(device: &Device, rows: &[[f32; 4]]) -> Tensor<2> {
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        Tensor::from_data(TensorData::new(flat, vec![rows.len(), 4]), device)
+    }
+
+    fn host(t: Tensor<1>) -> Vec<f32> {
+        t.into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 read")
+    }
+
+    /// Sets every parameter to zero, so every logit is zero and the policy
+    /// is uniform.
+    struct Zero;
+
+    impl burn::module::ModuleMapper for Zero {
+        fn map_float<const D: usize>(
+            &mut self,
+            param: burn::module::Param<Tensor<D>>,
+        ) -> burn::module::Param<Tensor<D>> {
+            let (id, tensor, mapper) = param.consume();
+            burn::module::Param::from_mapped_value(id, tensor.mul_scalar(0.0), mapper)
+        }
+    }
+
+    /// Replaces every parameter with a fixed pattern of the given amplitude,
+    /// a different phase for each parameter. Initialisation is not seeded in
+    /// these tests, and a test that needs the rows of a batch to differ, or
+    /// the largest logit to move, cannot leave that to a random draw.
+    struct Pattern {
+        amplitude: f32,
+        phase: f32,
+    }
+
+    impl Pattern {
+        fn new(amplitude: f32) -> Self {
+            Self {
+                amplitude,
+                phase: 0.0,
+            }
+        }
+    }
+
+    impl burn::module::ModuleMapper for Pattern {
+        #[allow(clippy::cast_precision_loss)]
+        fn map_float<const D: usize>(
+            &mut self,
+            param: burn::module::Param<Tensor<D>>,
+        ) -> burn::module::Param<Tensor<D>> {
+            let (id, tensor, mapper) = param.consume();
+            let shape = tensor.dims();
+            self.phase += 1.0;
+            let values: Vec<f32> = (0..shape.iter().product::<usize>())
+                .map(|i| (i as f32 * 0.7 + self.phase).sin() * self.amplitude)
+                .collect();
+            let patterned =
+                Tensor::from_data(TensorData::new(values, shape.to_vec()), &tensor.device());
+            burn::module::Param::from_mapped_value(id, patterned, mapper)
+        }
+    }
+
+    /// Twenty-four observation rows that move the largest logit around.
+    fn spread() -> Vec<[f32; 4]> {
+        (0..24_u8)
+            .map(|k| {
+                let x = f32::from(k);
+                [
+                    x * 0.37 - 4.0,
+                    3.0 - x * 0.21,
+                    (x * 1.3).sin() * 3.0,
+                    x * 0.11,
+                ]
+            })
+            .collect()
+    }
+
+    /// Row-major host logits of `head` for `obs`.
+    fn host_logits(head: &PpgCategoricalPolicyHead, obs: Tensor<2>) -> Vec<f32> {
+        PpgAuxValueHead::logits(head, obs)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 read")
+    }
+
+    /// The index of the largest value, and its lead over the next one.
+    fn argmax_and_lead(row: &[f32]) -> (usize, f32) {
+        let (mut best, mut second) = ((0, f32::NEG_INFINITY), f32::NEG_INFINITY);
+        for (i, &l) in row.iter().enumerate() {
+            if l > best.1 {
+                second = best.1;
+                best = (i, l);
+            } else if l > second {
+                second = l;
+            }
+        }
+        (best.0, best.1 - second)
+    }
+
+    /// The sampler reads each row's own logits. With logits far enough apart
+    /// that the Gumbel noise cannot reorder them, the sample is the row's
+    /// argmax, and the rows here have different ones. A sampler that read
+    /// one row for every row, or the wrong width, returns another index.
+    #[test]
+    fn test_ppg_policies_categorical_sampler_reads_each_rows_own_logits() {
+        // The noise is `-ln(-ln u)` for `u` in `[1e-20, 1)`, so it lies in
+        // about `[-3.9, 16.7]`: a lead of 21 cannot be overturned.
+        const SAFE_LEAD: f32 = 21.0;
+
+        let device = Device::flex();
+        let head = ppg_head(4, &device).map(&mut Pattern::new(150.0));
+        let spread = spread();
+        let logits = host_logits(&head, rows(&device, &spread));
+        let out = head.sample_with_logprob(rows(&device, &spread), &mut StdRng::seed_from_u64(2));
+
+        let mut decided = std::collections::BTreeSet::new();
+        let mut checked = 0;
+        for (row, logits) in logits.chunks(4).enumerate() {
+            let (argmax, lead) = argmax_and_lead(logits);
+            if lead < SAFE_LEAD {
+                continue;
+            }
+            let sampled = <PpgCategoricalPolicyHead as PpoPolicy<2>>::action_row_from_tensor(
+                &out.action,
+                row,
+            );
+            #[allow(clippy::cast_precision_loss)]
+            let expected = argmax as f32;
+            assert_eq!(sampled, [expected], "row {row}: logits {logits:?}");
+            decided.insert(argmax);
+            checked += 1;
+        }
+        assert!(
+            checked >= 6 && decided.len() >= 2,
+            "{checked} rows had a safe lead, over {} distinct actions",
+            decided.len()
+        );
+    }
+
+    /// A batch of three rows gives, for each row, what that row gives alone:
+    /// the same sampled index from the same random stream, and the same
+    /// log-probability and entropy from `evaluate`. A wrong stride in the
+    /// sampler's row slice or in the batched `gather` breaks one of them.
+    #[test]
+    fn test_ppg_policies_categorical_batch_rows_agree_with_single_rows() {
+        let device = Device::flex();
+        let head = ppg_head(3, &device).map(&mut Pattern::new(0.6));
+
+        let mut rng = StdRng::seed_from_u64(11);
+        let batch = head.sample_with_logprob(rows(&device, &ROWS), &mut rng);
+        let batch_idx: Vec<f32> = (0..3)
+            .flat_map(|row| {
+                <PpgCategoricalPolicyHead as PpoPolicy<2>>::action_row_from_tensor(
+                    &batch.action,
+                    row,
+                )
+            })
+            .collect();
+        let sampled_lp = host(batch.log_prob);
+        let eval = head.evaluate(rows(&device, &ROWS), batch.action.clone());
+        let (eval_lp, eval_ent) = (host(eval.log_prob), host(eval.entropy));
+
+        // The sampler draws row by row, so one stream serves both.
+        let mut rng = StdRng::seed_from_u64(11);
+        for row in 0..3 {
+            let one = head.sample_with_logprob(rows(&device, &ROWS[row..=row]), &mut rng);
+            let idx =
+                <PpgCategoricalPolicyHead as PpoPolicy<2>>::action_row_from_tensor(&one.action, 0);
+            assert_eq!(idx, [batch_idx[row]], "row {row}: sampled index");
+
+            let action = <PpgCategoricalPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(
+                &idx, 1, &device,
+            );
+            let single = head.evaluate(rows(&device, &ROWS[row..=row]), action);
+            let (lp, ent) = (host(single.log_prob)[0], host(single.entropy)[0]);
+            assert!((lp - eval_lp[row]).abs() < 1e-5, "row {row}: log-prob");
+            assert!((lp - sampled_lp[row]).abs() < 1e-5, "row {row}: sampled");
+            assert!((ent - eval_ent[row]).abs() < 1e-5, "row {row}: entropy");
+        }
+        assert!(
+            (eval_ent[0] - eval_ent[1]).abs() > 1e-6 || (eval_ent[1] - eval_ent[2]).abs() > 1e-6,
+            "the rows must differ, or a mixed-up row would pass: {eval_ent:?}"
+        );
+    }
+
+    /// With every logit zero the policy is uniform over `n` actions: the
+    /// entropy is `ln n` and every action's log-probability is `-ln n`. With
+    /// one action both are zero and the sample is always that action.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_ppg_policies_categorical_uniform_policy_has_the_closed_form_entropy() {
+        let device = Device::flex();
+        for n in [1_usize, 2, 5] {
+            let head = ppg_head(n, &device).map(&mut Zero);
+            let mut rng = StdRng::seed_from_u64(5);
+            let out = head.sample_with_logprob(rows(&device, &ROWS), &mut rng);
+            let ln_n = (n as f32).ln();
+            for (row, (lp, ent)) in host(out.log_prob)
+                .into_iter()
+                .zip(host(out.entropy))
+                .enumerate()
+            {
+                assert!((ent - ln_n).abs() < 1e-5, "n {n}, row {row}: entropy {ent}");
+                assert!((lp + ln_n).abs() < 1e-5, "n {n}, row {row}: log-prob {lp}");
+            }
+            if n == 1 {
+                let indices: Vec<f32> = (0..3)
+                    .flat_map(|row| {
+                        <PpgCategoricalPolicyHead as PpoPolicy<2>>::action_row_from_tensor(
+                            &out.action,
+                            row,
+                        )
+                    })
+                    .collect();
+                assert_eq!(indices, [0.0, 0.0, 0.0]);
+            }
+        }
+    }
+
+    /// The deterministic row is the index of the largest logit of the first
+    /// row, for observations that put the largest logit in different places.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_ppg_policies_categorical_deterministic_row_is_the_argmax_of_the_logits() {
+        let device = Device::flex();
+        let head = ppg_head(4, &device).map(&mut Pattern::new(1.5));
+        let mut modes = std::collections::BTreeSet::new();
+        for row in spread() {
+            let logits = host_logits(&head, rows(&device, &[row]));
+            let (argmax, _) = argmax_and_lead(&logits);
+            assert_eq!(
+                head.deterministic_env_row(rows(&device, &[row])),
+                [argmax as f32],
+                "logits {logits:?}"
+            );
+            modes.insert(argmax);
+        }
+        assert!(modes.len() > 1, "every observation had one mode: {modes:?}");
     }
 }
