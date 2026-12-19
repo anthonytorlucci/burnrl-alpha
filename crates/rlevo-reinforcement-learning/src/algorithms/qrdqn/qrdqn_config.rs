@@ -13,7 +13,7 @@
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
 use burn::tensor::{Device, Tensor, TensorData};
-use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
+use rlevo_core::config::{self, ConfigError, Validate};
 
 use crate::replay::{PrioritizedReplaySettings, UniformReplayConfig};
 use crate::target::TargetUpdate;
@@ -104,24 +104,23 @@ pub struct QrDqnTrainingConfig {
     /// Huber threshold `$\kappa$` used by the quantile Huber loss. Values below
     /// `$\kappa$` are treated quadratically, above `$\kappa$` linearly. Default `1.0`.
     ///
-    /// # Valid domain: finite, strictly positive, with `$0.5 \cdot \kappa^2$` finite in `f32`
+    /// # Valid domain: finite and strictly positive
     ///
-    /// [`validate`](Validate::validate) rejects `$\kappa \leq 0$`; every non-finite `$\kappa$`
+    /// [`validate`](Validate::validate) rejects `$\kappa \leq 0$` and every non-finite `$\kappa$`
     /// (`NaN` and `$\pm\infty$` alike, as
-    /// [`ConstraintKind::NotFinite`]); and every
-    /// *finite* `$\kappa$` large enough that `$0.5 \cdot \kappa^2$` overflows `f32` — the last
-    /// accepted value is `$\approx 2.6087635e19$` (`$\sqrt{2\,\text{f32::MAX}}$`).
+    /// [`ConstraintKind::NotFinite`](rlevo_core::config::ConstraintKind::NotFinite)).
     ///
-    /// Two independent `NaN` sources motivate the bounds. Dabney et al. (2018) Eq. (10) is
+    /// Dabney et al. (2018) Eq. (10) is
     /// `$\rho^\kappa_\tau(u) = |\tau - \mathbb{1}\{u<0\}| \cdot L_\kappa(u) / \kappa$`, so
-    /// `$\kappa$` is a **divisor** and `$\kappa = 0$` evaluates `$0/0$`. Separately, `huber`
-    /// evaluates *both* branches eagerly and selects with a multiplicative mask:
-    /// `$\text{linear} = (|u| - 0.5\cdot\kappa)\cdot\kappa \approx -0.5\kappa^2$` for the
-    /// small-residual elements the mask is about to discard. Once `$0.5 \cdot \kappa^2$` overflows
-    /// to `$-\infty$`, the discard is `$0 \cdot (-\infty)$` = `NaN` — so a huge-but-finite
-    /// `$\kappa$` poisons every element even though the mask selects the quadratic branch
-    /// everywhere. The upper bound is therefore the precondition of that eager branch, not a magic
-    /// constant; it is verified against the measured boundary in `rejects_overflowing_kappa`.
+    /// `$\kappa$` is a **divisor** and `$\kappa = 0$` evaluates `$0/0$`.
+    ///
+    /// There is no upper bound. A `$\kappa$` above `$\sqrt{2\,\text{f32::MAX}} \approx 2.6e19$`,
+    /// where `$0.5 \cdot \kappa^2$` overflows `f32`, used to be rejected: the Huber loss blended
+    /// its two branches with a 0/1 mask, and the linear branch of a small residual, `$-\infty$` at
+    /// that size, turned the blend into `$0 \cdot (-\infty)$` = `NaN`. The loss now selects a
+    /// branch per element, so the value it does not take is dropped. A `$\kappa$` that large is
+    /// still a modelling mistake: every residual is in the quadratic branch and the loss is
+    /// `$0.5u^2/\kappa$`, which is subnormal for ordinary residuals by `f32::MAX`.
     ///
     /// # What an invalid `$\kappa$` actually costs
     ///
@@ -271,32 +270,6 @@ impl Validate for QrDqnTrainingConfig {
         // every non-finite `$\kappa$` — `NaN`, `$-\infty$`, and `$+\infty$` alike — which
         // `config::positive` reports as `NotFinite`, a distinct kind from `$\kappa = 0$`'s.
         config::positive(C, "kappa", f64::from(self.kappa))?;
-        // The upper bound is not a range check but the precondition of `huber`'s eagerly-evaluated
-        // linear branch: it computes `$(\lvert u\rvert - 0.5\kappa)\kappa$` for *every* element and
-        // then discards the small-residual ones by multiplying by a 0.0 mask. Once `$0.5\kappa^2$`
-        // overflows f32 to `$-\infty$`, that discard is `$0 \cdot (-\infty) = \text{NaN}$`, so a
-        // huge-but-finite `$\kappa$` poisons the whole loss even though the mask selects the
-        // quadratic branch everywhere. Expressing the guard as "the branch must not overflow"
-        // rather than a hardcoded threshold keeps it correct if `huber` changes; the resulting
-        // cutoff is `$\sqrt{2\,\text{f32::MAX}} \approx 2.6087635 \times 10^{19}$`, measured to be
-        // exact to the ULP (see `rejects_overflowing_kappa`). Its remaining job is the
-        // **huge-but-finite** `$\kappa$`: `$+\infty$` is now rejected one line above by
-        // `config::positive` as `NotFinite`, but a finite `$\kappa$` whose `$0.5\kappa^2$`
-        // overflows f32 passes every generic predicate and is caught only here. Do not remove this
-        // guard.
-        if !(0.5 * self.kappa * self.kappa).is_finite() {
-            return Err(ConfigError {
-                config: C,
-                field: "kappa",
-                kind: ConstraintKind::Custom(
-                    "the Huber threshold is too large: the quantile Huber \
-                     loss evaluates its linear branch `(|u| − 0.5·κ)·κ` for \
-                     every element before masking, so `0.5·κ²` must stay \
-                     finite in f32 (κ ≤ √(2·f32::MAX) ≈ 2.6e19) or the \
-                     masked-out elements become `0 · (−∞)` = NaN",
-                ),
-            });
-        }
         if let Some(per) = &self.prioritized_replay {
             per.validate()?;
         }
@@ -314,6 +287,7 @@ impl Validate for QrDqnTrainingConfig {
 mod tests {
     use super::*;
     use crate::MAX_BUFFER_CAPACITY;
+    use rlevo_core::config::ConstraintKind;
 
     #[test]
     fn test_qrdqn_config_defaults_are_200_quantiles_with_kappa_1() {
@@ -394,8 +368,7 @@ mod tests {
         assert_eq!(
             err.kind,
             ConstraintKind::NotPositive { got: 0.0 },
-            "κ = 0 must be rejected by the strict-positivity half of the guard, \
-             not incidentally by the overflow half"
+            "κ = 0 must be rejected as NotPositive"
         );
     }
 
@@ -417,14 +390,13 @@ mod tests {
         );
     }
 
-    /// `NaN` and `$-\infty$` are caught by `config::positive`, but as `NotFinite` — a *different*
+    /// A non-finite `$\kappa$` is caught by `config::positive`, but as `NotFinite`, a *different*
     /// kind from `$\kappa = 0$`'s `NotPositive`, because "not a number" and "not above zero" are
-    /// different complaints. Asserted per value rather than in one loop with `$+\infty$`:
-    /// `$+\infty$` is also `NotFinite` now, but it reaches that verdict having previously been the
-    /// overflow guard's job (see `rejects_overflowing_kappa`).
+    /// different complaints. `$+\infty$` is in the list: it is greater than zero, so only the
+    /// finiteness half of the predicate stops it.
     #[test]
     fn test_qrdqn_config_rejects_non_finite_kappa() {
-        for bad in [f32::NAN, f32::NEG_INFINITY] {
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
             let err = QrDqnTrainingConfig {
                 kappa: bad,
                 ..Default::default()
@@ -443,84 +415,19 @@ mod tests {
         }
     }
 
-    /// A huge-but-*finite* `$\kappa$` is as fatal as `$\kappa = 0$` and was the hole the first
-    /// `is_finite` guard left open. `huber` evaluates its linear branch
-    /// `$(|u| - 0.5\cdot\kappa)\cdot\kappa$` for every element before masking, so once
-    /// `$0.5\cdot\kappa^2$` overflows f32 to `$-\infty$` the masked-out elements become
-    /// `$0 \cdot (-\infty)$` = NaN, even though the mask selects the quadratic branch everywhere.
-    ///
-    /// The rejected values below bracket the measured NaN boundary: on the `Flex` backend
-    /// `quantile_huber_loss_per_sample` returns a finite loss at `$\kappa$` = `2.608_763_5e19` and
-    /// `NaN` at the very next `f32`, `2.608_763_7e19` — i.e. the guard
-    /// `$!(0.5\kappa^2)\text{.is\_finite}()$` is exact to the ULP, not merely conservative.
+    /// A finite `$\kappa$` has no upper bound, including one whose `$0.5\kappa^2$` overflows
+    /// `f32`. Those were rejected while the Huber loss blended its branches and returned `NaN`
+    /// there; the loss selects now, and its own tests show a finite loss and gradient at these
+    /// values (`test_quantile_loss_and_gradient_are_finite_at_an_overflowing_kappa`).
     #[test]
-    fn test_qrdqn_config_rejects_overflowing_kappa() {
-        // Bit-search the exact f32 boundary rather than transcribing a literal:
-        // `$\sqrt{2\,\text{f32::MAX}}$` is not representable by a computation that stays in f32,
-        // and a transcribed decimal could land on either side of the true cutoff as the rounding of
-        // the literal drifts. f32 bit patterns of positive finite values are monotonic, so a plain
-        // binary search over `to_bits` finds it.
-        let (mut lo, mut hi) = (1.0_f32.to_bits(), f32::MAX.to_bits());
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            let k = f32::from_bits(mid);
-            if (0.5 * k * k).is_finite() {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let last_ok = f32::from_bits(lo);
-        assert!(
-            (2.608_763e19..2.608_764e19).contains(&last_ok),
-            "the cutoff must be √(2·f32::MAX) ≈ 2.6087635e19, got {last_ok:e}"
-        );
-
-        for bad in [f32::from_bits(lo + 1), 2.7e19, 1e20, f32::MAX] {
-            let err = QrDqnTrainingConfig {
-                kappa: bad,
-                ..Default::default()
-            }
-            .validate()
-            .expect_err("kappa whose 0.5·κ² overflows f32 makes the loss NaN");
-            assert_eq!(err.field, "kappa", "the error must name the kappa field");
-            assert!(
-                matches!(err.kind, ConstraintKind::Custom(_)),
-                "{bad} overflows the Huber linear branch and must be rejected by \
-                 the Custom overflow guard, not as NotPositive; got {:?}",
-                err.kind
-            );
-        }
-
-        // `$+\infty$` used to be listed above, because `config::positive` waved it through
-        // (`f64::INFINITY > 0.0`) and this overflow guard was the only thing that stopped it. That
-        // verdict now applies one line earlier: `$+\infty$` is not a config *value* at all, so it
-        // is now `NotFinite`. Still rejected, still at the same chokepoint — but the overflow guard
-        // is no longer load-bearing for it, and the four huge-but-*finite* `$\kappa$` above are the
-        // cases only it catches.
-        let err = QrDqnTrainingConfig {
-            kappa: f32::INFINITY,
-            ..Default::default()
-        }
-        .validate()
-        .expect_err("an infinite Huber threshold is not a config value");
-        assert_eq!(err.field, "kappa", "the error must name the kappa field");
-        assert_eq!(
-            err.kind,
-            ConstraintKind::NotFinite { got: f64::INFINITY },
-            "+∞ must be rejected as NotFinite by config::positive, ahead of the \
-             overflow guard"
-        );
-
-        // The bound must not be over-tight: `$\kappa$` far above any sane setting, but whose linear
-        // branch still fits in f32, stays accepted.
-        for good in [1.0_f32, 1e9, 1e18, last_ok] {
+    fn test_qrdqn_config_accepts_a_kappa_whose_linear_branch_overflows() {
+        for kappa in [1.0_f32, 1e9, 2.6e19, 2.7e19, 1e20, f32::MAX] {
             QrDqnTrainingConfig {
-                kappa: good,
+                kappa,
                 ..Default::default()
             }
             .validate()
-            .expect("a κ whose 0.5·κ² is finite must validate");
+            .unwrap_or_else(|err| panic!("a finite positive κ must validate, {kappa}: {err:?}"));
         }
     }
 
