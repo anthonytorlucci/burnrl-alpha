@@ -1147,7 +1147,7 @@ mod tests {
     struct DecreasingXTerrain;
 
     impl TerrainGenerator for DecreasingXTerrain {
-        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+        fn generate(&self, _rng: &mut dyn rand::Rng) -> Vec<[f32; 2]> {
             // 5.0 -> 1.0 is a backwards step.
             vec![[-10.0, 0.0], [5.0, 0.0], [1.0, 0.0]]
         }
@@ -1158,7 +1158,7 @@ mod tests {
     struct TooFewPointsTerrain;
 
     impl TerrainGenerator for TooFewPointsTerrain {
-        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+        fn generate(&self, _rng: &mut dyn rand::Rng) -> Vec<[f32; 2]> {
             vec![[-10.0, 0.0]]
         }
     }
@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     impl TerrainGenerator for ValidThenInvalidTerrain {
-        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+        fn generate(&self, _rng: &mut dyn rand::Rng) -> Vec<[f32; 2]> {
             let n: usize = self
                 .calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1192,7 +1192,7 @@ mod tests {
     struct OneBadPointTerrain([f32; 2]);
 
     impl TerrainGenerator for OneBadPointTerrain {
-        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+        fn generate(&self, _rng: &mut dyn rand::Rng) -> Vec<[f32; 2]> {
             vec![[-10.0, 0.0], self.0, [190.0, 0.0]]
         }
     }
@@ -2468,7 +2468,6 @@ mod ground_tests {
     //! spawn pad, and every terrain point was divided by 30 before it was
     //! built: a pit was 0.07 deep with the slab for a floor, and the course
     //! ended 6 units from the spawn point with the slab running on to 100.
-    use rand::rngs::StdRng;
     use rapier2d::prelude::*;
     use rlevo_core::environment::{Environment, EpisodeStatus};
 
@@ -2484,7 +2483,7 @@ mod ground_tests {
     struct PitAndStump;
 
     impl TerrainGenerator for PitAndStump {
-        fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+        fn generate(&self, _rng: &mut dyn rand::Rng) -> Vec<[f32; 2]> {
             vec![
                 [-10.0, 0.0],
                 [30.0, 0.0],

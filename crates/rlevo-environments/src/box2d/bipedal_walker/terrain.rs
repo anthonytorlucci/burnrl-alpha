@@ -22,8 +22,7 @@
 //! pit is as deep as its points say, and there is nothing past the first and
 //! last points.
 
-use rand::RngExt;
-use rand::rngs::StdRng;
+use rand::{Rng, RngExt};
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 
 /// World-space x at which terrain generation ends (the terminal cap point).
@@ -86,8 +85,18 @@ fn positive_finite(config: &'static str, field: &'static str, got: f32) -> Resul
 
 /// Pluggable terrain generator.
 ///
-/// Implementations produce a polyline of (x, y) height samples that are used to
-/// build the ground collider in the rapier world.
+/// Implementations produce a polyline of height samples that are used to
+/// build the ground collider in the rapier world. A sample is `[x, y]`: the
+/// position along the course, then the height.
+///
+/// A generator is `Send + Sync` because the environment that holds it is: a
+/// population is evaluated with one `BipedalWalker` per thread, and each
+/// owns its generator. A generator that holds only its parameters, as the
+/// three here do, meets the bound with nothing written.
+///
+/// It draws from the generator it is handed and from no other source, so
+/// that the environment's seed decides the terrain. Any [`Rng`] will do:
+/// the environment passes its own seeded one, and a test can pass another.
 ///
 /// # Invariants
 ///
@@ -127,12 +136,13 @@ fn positive_finite(config: &'static str, field: &'static str, got: f32) -> Resul
 /// }
 /// ```
 pub trait TerrainGenerator: std::fmt::Debug + Send + Sync {
-    /// Generate terrain height samples as a list of world-space (x, y) points.
+    /// Generate terrain height samples as a list of world-space `[x, y]`
+    /// points, drawing whatever randomness it needs from `rng`.
     ///
     /// Points are ordered left-to-right and satisfy the trait
     /// [`# Invariants`](TerrainGenerator#invariants): at least two points,
     /// non-decreasing x, and a first point with negative x.
-    fn generate(&self, rng: &mut StdRng) -> Vec<[f32; 2]>;
+    fn generate(&self, rng: &mut dyn Rng) -> Vec<[f32; 2]>;
 }
 
 /// Flat terrain: a straight horizontal ground plane at y = 0.
@@ -143,7 +153,7 @@ pub trait TerrainGenerator: std::fmt::Debug + Send + Sync {
 pub struct FlatTerrain;
 
 impl TerrainGenerator for FlatTerrain {
-    fn generate(&self, _rng: &mut StdRng) -> Vec<[f32; 2]> {
+    fn generate(&self, _rng: &mut dyn Rng) -> Vec<[f32; 2]> {
         // 200-unit-wide flat surface at y = 0, spanning `$x \in [-10, 190]$`.
         (0..=200).map(|i| [i as f32 - 10.0, 0.0]).collect()
     }
@@ -162,7 +172,7 @@ impl TerrainGenerator for FlatTerrain {
 /// Fields are private and validated at construction: use
 /// [`RoughTerrain::new`] for caller-supplied values, or [`Default`] for the
 /// standard settings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RoughTerrain {
     /// Half-amplitude of height variation in world units.
     roughness: f32,
@@ -220,7 +230,7 @@ impl Validate for RoughTerrain {
 }
 
 impl TerrainGenerator for RoughTerrain {
-    fn generate(&self, rng: &mut StdRng) -> Vec<[f32; 2]> {
+    fn generate(&self, rng: &mut dyn Rng) -> Vec<[f32; 2]> {
         let n: usize = 200;
         let mut pts: Vec<[f32; 2]> = Vec::with_capacity(n + 1);
         // First point at world x = -10 (< 0); the first SPAWN_PAD steps are flat
@@ -256,7 +266,7 @@ impl TerrainGenerator for RoughTerrain {
 /// Fields are private and validated at construction: use
 /// [`HardcoreTerrain::new`] for caller-supplied values, or [`Default`] for the
 /// standard settings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct HardcoreTerrain {
     /// Controls how often pits appear. At each site the pit branch is taken
     /// when a uniform draw is less than `pit_frequency / 10`.
@@ -325,19 +335,16 @@ impl Validate for HardcoreTerrain {
 }
 
 impl TerrainGenerator for HardcoreTerrain {
-    fn generate(&self, rng: &mut StdRng) -> Vec<[f32; 2]> {
+    fn generate(&self, rng: &mut dyn Rng) -> Vec<[f32; 2]> {
         /// World-space x at which the obstacle region begins (ahead of the pad).
         const OBSTACLE_START_X: f32 = 10.0;
 
         let span: f32 = TERRAIN_END_X - OBSTACLE_START_X;
         // The smallest obstacle advance is a stump (STUMP_WIDTH), so bound the
         // iteration count by that; each iteration pushes at most 4 points, plus
-        // the pad and the terminal cap (§2.1: the old `n + 20` capacity estimate
-        // assumed at most one point per unit of `span`, but a pit or stump
-        // iteration advances `x` by a whole obstacle width while still pushing
-        // 4 points — undercounting the true point/x-advance ratio and
-        // under-reserving `pts`, forcing reallocation partway through
-        // generation).
+        // the pad and the terminal cap. One point per unit of `span` would
+        // under-reserve: a pit or stump pushes 4 points and a stump advances
+        // `x` by only half a unit.
         let max_iters: usize = (span / STUMP_WIDTH).ceil() as usize;
         let mut pts: Vec<[f32; 2]> = Vec::with_capacity(SPAWN_PAD + max_iters * 4 + 1);
 
@@ -378,11 +385,8 @@ impl TerrainGenerator for HardcoreTerrain {
         // Terminal cap: append the end point ONLY if the last obstacle did not
         // already reach or overshoot TERRAIN_END_X. A wide pit near the boundary
         // can push the last point past 190; unconditionally appending [190, 0]
-        // then would land LEFT of it and build a backwards, overlapping cuboid
-        // (§1.1: for certain seeds the unconditional terminal push broke the
-        // strictly-increasing-x invariant, producing non-monotonic terrain
-        // that Box2D would build as a backwards/self-overlapping collider —
-        // this conditional is the fix).
+        // then would land LEFT of it and build a backwards, overlapping
+        // cuboid: for some seeds that broke the non-decreasing-x invariant.
         if pts
             .last()
             .is_some_and(|&[last_x, _]| last_x < TERRAIN_END_X)
@@ -399,8 +403,110 @@ mod tests {
     // the determinism checks compare two runs that must agree bit-for-bit.
     #![allow(clippy::float_cmp)]
 
+    use std::convert::Infallible;
+
     use super::*;
-    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use rand::{SeedableRng, TryRng};
+
+    /// A generator that is not `StdRng`: it passes every draw to one and
+    /// counts them.
+    struct Counted {
+        inner: StdRng,
+        draws: usize,
+    }
+
+    impl Counted {
+        fn seeded(seed: u64) -> Self {
+            Self {
+                inner: StdRng::seed_from_u64(seed),
+                draws: 0,
+            }
+        }
+    }
+
+    impl TryRng for Counted {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            self.draws += 1;
+            self.inner.try_next_u32()
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            self.draws += 1;
+            self.inner.try_next_u64()
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            self.draws += 1;
+            self.inner.try_fill_bytes(dst)
+        }
+    }
+
+    /// One of each generator, at its defaults and away from them.
+    fn generators() -> Vec<Box<dyn TerrainGenerator>> {
+        vec![
+            Box::new(FlatTerrain),
+            Box::new(RoughTerrain::default()),
+            Box::new(RoughTerrain::new(1.5, 0.7).expect("valid")),
+            Box::new(HardcoreTerrain::default()),
+            Box::new(HardcoreTerrain::new(4.0, 5.0).expect("valid")),
+        ]
+    }
+
+    /// The terrain is a function of the stream and not of the type that
+    /// carries it: a generator of another type over the same stream gives
+    /// the same points and leaves the stream where `StdRng` leaves it.
+    #[test]
+    fn test_a_generator_draws_the_same_from_any_rng_over_one_stream() {
+        for terrain in generators() {
+            for seed in [0, 1, 42] {
+                let mut plain = StdRng::seed_from_u64(seed);
+                let mut counted = Counted::seeded(seed);
+                let from_plain = terrain.generate(&mut plain);
+                let from_counted = terrain.generate(&mut counted);
+                assert_eq!(from_plain, from_counted, "{terrain:?} seed {seed}");
+                assert_eq!(
+                    plain.random::<u64>(),
+                    counted.inner.random::<u64>(),
+                    "{terrain:?} seed {seed}: the stream is left in one place"
+                );
+            }
+        }
+    }
+
+    /// A generator with nothing random about it draws nothing, so it does
+    /// not move the environment's stream; one that is random does draw.
+    #[test]
+    fn test_only_a_random_terrain_draws() {
+        let draws = |terrain: &dyn TerrainGenerator| {
+            let mut rng = Counted::seeded(7);
+            terrain.generate(&mut rng);
+            rng.draws
+        };
+        assert_eq!(draws(&FlatTerrain), 0);
+        assert_eq!(draws(&RoughTerrain::new(0.0, 1.0).expect("valid")), 0);
+        assert!(draws(&RoughTerrain::default()) > 0);
+        assert!(draws(&HardcoreTerrain::default()) > 0);
+    }
+
+    /// The generators are plain parameters: copied, and sent to the thread
+    /// of the environment that holds one.
+    #[test]
+    fn test_the_generators_are_copy_send_and_sync() {
+        fn plain<T: Copy + Send + Sync + 'static>() {}
+        fn shared<T: Send + Sync + ?Sized>() {}
+        plain::<FlatTerrain>();
+        plain::<RoughTerrain>();
+        plain::<HardcoreTerrain>();
+        shared::<dyn TerrainGenerator>();
+
+        let rough = RoughTerrain::new(0.3, 2.0).expect("valid");
+        let copy = rough;
+        assert_eq!(rough.roughness(), copy.roughness());
+        assert_eq!(rough.step(), copy.step());
+    }
 
     #[test]
     fn test_flat_terrain_is_flat() {
@@ -414,7 +520,7 @@ mod tests {
 
     #[test]
     fn test_flat_terrain_extent() {
-        // §7.2: exact extent — 201 points spanning world `$x \in [-10, 190]$`.
+        // exact extent — 201 points spanning world `$x \in [-10, 190]$`.
         let mut rng = StdRng::seed_from_u64(0);
         let pts = FlatTerrain.generate(&mut rng);
         assert_eq!(pts.len(), 201, "flat terrain must have 201 points");
@@ -434,7 +540,7 @@ mod tests {
 
     #[test]
     fn test_rough_terrain_has_variation_past_pad() {
-        // §7.2: a default rough terrain must produce at least one non-flat
+        // a default rough terrain must produce at least one non-flat
         // point beyond the spawn pad.
         let mut rng = StdRng::seed_from_u64(42);
         let pts = RoughTerrain::default().generate(&mut rng);
@@ -479,7 +585,7 @@ mod tests {
 
     #[test]
     fn test_hardcore_x_non_decreasing_all_seeds() {
-        // §7.1: regression test for the §1.1 non-monotonic-terrain defect. A
+        // regression test for the non-monotonic-terrain defect. A
         // wide pit near the boundary could previously push x past 190; the
         // unconditional terminal push of [190, 0] then landed LEFT of it,
         // breaking monotonicity. Sweep many seeds so at least one hits that
@@ -501,7 +607,7 @@ mod tests {
 
     #[test]
     fn test_flat_pad_spans_spawn_point_rough() {
-        // §1.2: every point at or before the spawn point (and a margin ahead)
+        // every point at or before the spawn point (and a margin ahead)
         // must be flat, so the hull never spawns into an obstacle.
         let mut rng = StdRng::seed_from_u64(3);
         let pts = RoughTerrain::default().generate(&mut rng);
@@ -515,7 +621,7 @@ mod tests {
 
     #[test]
     fn test_flat_pad_spans_spawn_point_hardcore() {
-        // §1.2: same invariant for hardcore across several seeds.
+        // same invariant for hardcore across several seeds.
         for seed in 0..64u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let pts = HardcoreTerrain::default().generate(&mut rng);
@@ -537,7 +643,7 @@ mod tests {
 
     #[test]
     fn test_rough_new_rejects_invalid_roughness() {
-        // §7.3: negative and non-finite roughness are rejected; zero is legal.
+        // negative and non-finite roughness are rejected; zero is legal.
         assert!(
             RoughTerrain::new(-1.0, 1.0).is_err(),
             "negative roughness must be rejected"
@@ -558,7 +664,7 @@ mod tests {
 
     #[test]
     fn test_rough_new_rejects_invalid_step() {
-        // §7.3: non-positive and non-finite step are rejected.
+        // non-positive and non-finite step are rejected.
         assert_eq!(
             RoughTerrain::new(1.0, 0.0).unwrap_err().field,
             "step",
@@ -583,7 +689,7 @@ mod tests {
 
     #[test]
     fn test_rough_zero_roughness_is_flat() {
-        // §7.3 corollary: zero roughness yields all-flat terrain (no panic).
+        // zero roughness yields all-flat terrain (no panic).
         let mut rng = StdRng::seed_from_u64(1);
         let pts = RoughTerrain::new(0.0, 1.0)
             .expect("valid")
@@ -663,7 +769,7 @@ mod tests {
 
     #[test]
     fn test_rough_step_spacing_non_unit() {
-        // §7.3 extra: a non-unit step must set the x-spacing exactly and keep
+        // a non-unit step must set the x-spacing exactly and keep
         // x monotonic.
         let step: f32 = 0.5;
         let mut rng = StdRng::seed_from_u64(9);
@@ -679,7 +785,7 @@ mod tests {
 
     #[test]
     fn test_new_rejects_nan_fields() {
-        // §7.3 extra: field-specific NaN cases for both generators.
+        // field-specific NaN cases for both generators.
         assert!(
             RoughTerrain::new(1.0, f32::NAN).is_err(),
             "NaN step must be rejected"
