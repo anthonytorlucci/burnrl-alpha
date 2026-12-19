@@ -193,6 +193,10 @@ path = "examples/harness/tabular_bandit.rs"
 name = "neuroevolution_vs_gradient"
 path = "examples/harness/neuroevolution_vs_gradient.rs"
 
+[[example]]
+name = "bipedal_course"
+path = "examples/harness/bipedal_course.rs"
+
 # Random-baseline-vs-learned benches. Each prints a reward/success quality
 # comparison, then times per-step rollout throughput for both policies.
 # Every agent's network is one of the RL crate's defaults.

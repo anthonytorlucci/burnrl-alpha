@@ -11,6 +11,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **A `bipedal_course` example** (`cargo run --release -p rlevo --example
+  bipedal_course`): CMA-ES and SAC train on `BipedalWalker` through
+  `rlevo::harness` under one budget, and the table gives how far and how
+  fast each gets along the default course, against the speed that covers
+  it. The environment reports no position, so an agent wrapper works the
+  distance out from the rewards and reports it through `emit_metrics`.
 - **An environment can be drawn, for any viewer: `Scene` and
   `SceneSource`** (`rlevo_core::render`). A `Scene` is a frame as named
   parts of geometry, `+y` up: points, line strips and boxes (each
