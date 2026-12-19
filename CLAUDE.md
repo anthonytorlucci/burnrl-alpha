@@ -77,7 +77,7 @@ cannot quietly end up run by nothing.
 
 | Command | Runs | Where |
 |---------|------|-------|
-| `cargo xtask test-fast` | every crate's default test set, with the features its test targets need | `crate-tests.yml`, the pull-request gate |
+| `cargo xtask test-fast` | every crate's default test set, with the features its test targets need, and a second time under `--release` for a crate with code gated on `not(debug_assertions)` | `crate-tests.yml`, the pull-request gate |
 | `cargo xtask test-heavy` | the `#[ignore]`d long tests a CPU can run | `weekly-tests.yml` |
 | `cargo xtask test-gpu` | the `#[ignore]`d tests needing a wgpu adapter | local only — never CI |
 

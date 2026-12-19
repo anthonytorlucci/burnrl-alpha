@@ -264,30 +264,46 @@ impl PixelGridState {
 /// wrapper, a deserialized checkpoint, a hand-built state — crashing the
 /// process instead of surfacing a normal error.
 ///
-/// The guard must stay *ahead of the divide*. On a target with 32-bit `usize`,
-/// a `cell` near `usize::MAX` makes `crow * CELL_PX + dr` wrap, which can land
-/// `base` back inside `0..PIXEL_COUNT` and silently corrupt a pixel belonging
-/// to a valid cell. Bounds-checking each write instead of rejecting the cell
-/// would not close that.
+/// No arithmetic is done on `cell`. Its block's offset comes from
+/// [`CELL_ORIGINS`] through a bounds-checked lookup, and an index with no
+/// entry returns before anything is written. Computing the offset from `cell`
+/// and then checking it would not be equivalent: on a target with 32-bit
+/// `usize`, a `cell` near `usize::MAX` makes the row and offset products wrap,
+/// which can land the offset back inside `0..PIXEL_COUNT` and silently corrupt
+/// a pixel belonging to a valid cell. No test on a 64-bit target can show that
+/// wrap, so the function is written to have no product that could.
 fn paint_cell(pixels: &mut [u8], cell: usize, color: [u8; CHANNELS]) {
     debug_assert!(
         cell < CELL_COUNT,
         "cell {cell} out of range [0, {CELL_COUNT})"
     );
-    if cell >= CELL_COUNT {
+    let Some(&origin) = CELL_ORIGINS.get(cell) else {
         return; // total in release: leave the block unpainted
-    }
-    let crow = cell / GRID_SIDE;
-    let ccol = cell % GRID_SIDE;
+    };
     for dr in 0..CELL_PX {
         for dc in 0..CELL_PX {
-            let h = crow * CELL_PX + dr;
-            let w = ccol * CELL_PX + dc;
-            let base = (h * IMG_SIDE + w) * CHANNELS;
+            let base = origin + (dr * IMG_SIDE + dc) * CHANNELS;
             pixels[base..base + CHANNELS].copy_from_slice(&color);
         }
     }
 }
+
+/// Offset into a row-major `[H, W, C]` pixel buffer of each cell's top-left
+/// pixel, indexed by cell.
+///
+/// Built at compile time from in-range cells only, so every entry, and every
+/// offset [`paint_cell`] derives from one, is inside `0..PIXEL_COUNT`.
+const CELL_ORIGINS: [usize; CELL_COUNT] = {
+    let mut origins = [0; CELL_COUNT];
+    let mut cell = 0;
+    while cell < CELL_COUNT {
+        let crow = cell / GRID_SIDE;
+        let ccol = cell % GRID_SIDE;
+        origins[cell] = (crow * CELL_PX * IMG_SIDE + ccol * CELL_PX) * CHANNELS;
+        cell += 1;
+    }
+    origins
+};
 
 // ---------------------------------------------------------------------------
 // Observations
@@ -1052,8 +1068,7 @@ mod tests {
     /// `debug_assertions` — this runs in every build. The `project`-based
     /// out-of-range tests below are release-only because `paint_cell`'s
     /// `debug_assert!` fires first; asserting the predicate alone needs no such
-    /// gate, and CI runs this crate in debug. `project` is therefore never
-    /// called on these fixtures.
+    /// gate. `project` is therefore never called on these fixtures.
     #[test]
     fn is_valid_rejects_out_of_range() {
         let last = CELL_COUNT_U32 - 1;
@@ -1081,10 +1096,59 @@ mod tests {
         }
     }
 
+    /// Painting every cell covers the frame exactly once: each cell's block is
+    /// `CELL_PX` square, starts where the cell sits in the grid, and overlaps
+    /// no other. This pins `CELL_ORIGINS`, the only place a cell index becomes
+    /// a pixel offset.
+    #[test]
+    fn painting_every_cell_tiles_the_frame() {
+        let mut pixels = vec![0u8; PIXEL_COUNT];
+        for cell in 0..CELL_COUNT {
+            // A colour per cell, never the background's zero.
+            let tag = u8::try_from(cell + 1).expect("CELL_COUNT fits in u8");
+            paint_cell(&mut pixels, cell, [tag; CHANNELS]);
+        }
+        for h in 0..IMG_SIDE {
+            for w in 0..IMG_SIDE {
+                let cell = (h / CELL_PX) * GRID_SIDE + w / CELL_PX;
+                let want = u8::try_from(cell + 1).expect("CELL_COUNT fits in u8");
+                let base = (h * IMG_SIDE + w) * CHANNELS;
+                assert_eq!(
+                    pixels[base..base + CHANNELS],
+                    [want; CHANNELS],
+                    "pixel ({h}, {w}) belongs to cell {cell}"
+                );
+            }
+        }
+    }
+
+    /// An index with no cell paints nothing, at any size up to `usize::MAX`.
+    ///
+    /// **Build configuration:** release only, like the `project` tests below:
+    /// in debug, `paint_cell`'s `debug_assert!` fires first.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn paint_cell_writes_nothing_for_an_index_with_no_cell() {
+        for cell in [
+            CELL_COUNT,
+            CELL_COUNT + 1,
+            u32::MAX as usize,
+            usize::MAX / 2,
+            usize::MAX,
+        ] {
+            let mut pixels = vec![0u8; PIXEL_COUNT];
+            paint_cell(&mut pixels, cell, AGENT_RGB);
+            assert!(
+                pixels.iter().all(|&p| p == 0),
+                "cell {cell} must leave the frame untouched"
+            );
+        }
+    }
+
     /// `true` when any pixel in the frame carries `color`.
     #[cfg(not(debug_assertions))]
     fn frame_contains_block(obs: &PixelObservation, color: [u8; CHANNELS]) -> bool {
-        obs.pixels().chunks_exact(CHANNELS).any(|px| px == color)
+        obs.pixels().as_chunks::<CHANNELS>().0.contains(&color)
     }
 
     /// `true` when any pixel in the frame carries the agent color.
@@ -1115,7 +1179,8 @@ mod tests {
     /// `debug_assertions` is OFF, i.e. it runs under `cargo test --release` and
     /// NOT under a plain `cargo test`. The release path is the one the guard
     /// exists for; in debug, `paint_cell`'s `debug_assert!` fires first and the
-    /// test would fail by design. Debug `cargo test` does not cover this.
+    /// test would fail by design. Debug `cargo test` does not cover this; the
+    /// fast tier's release run of this crate does (`cargo xtask test-fast`).
     #[cfg(not(debug_assertions))]
     #[test]
     fn project_is_total_for_out_of_range_cell() {
