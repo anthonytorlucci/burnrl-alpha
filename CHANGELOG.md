@@ -545,6 +545,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     the default lengths, where both are Gymnasium's test. With other
     lengths the old goal ended an episode early for a long arm and never
     for an arm with `link_length_1 + link_length_2 <= 1`.
+- **`QrDqnTrainingConfig::kappa` has no upper bound**
+  (`rlevo-reinforcement-learning`). A finite `kappa` above about `2.6e19`,
+  where `0.5 * kappa^2` overflows `f32`, was a `ConfigError`, because the
+  quantile Huber loss returned `NaN` there: it blended its quadratic and
+  linear branches with a 0/1 mask, and `0 * -inf` in the branch an element
+  did not take is `NaN`. The loss now selects a branch per element. Its
+  value and gradient are unchanged, bit for bit, wherever they were finite,
+  and are finite at any finite positive `kappa`, on Flex and on wgpu. Zero,
+  negative and non-finite `kappa` are still refused. The loss function
+  itself, which is crate-private, now panics by name on a zero quantile
+  count, a batch-length or `taus`-length mismatch, or an invalid `kappa`,
+  where Burn's own shape assertion or a silent `NaN` came before.
 
 ## [0.6.1] – 2026-11-01
 

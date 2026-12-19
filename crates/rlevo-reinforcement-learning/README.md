@@ -106,10 +106,10 @@ Distributional-specific hyperparameters:
 | `num_quantiles` | 200 | Dabney et al. (2018) |
 | `kappa` (Huber threshold) | 1.0 | Dabney et al. (2018) |
 
-`kappa` must be **strictly positive and small enough that $0.5\kappa^2$ stays finite
-in `f32`** ($\kappa$ ⩽ $\sqrt{\ }$(2$\cdot$`f32::MAX`) $\approx$ 2.6e19) — Eq. (10) divides by $\kappa$, and the Huber
-loss evaluates its $-0.5\kappa^2$ linear branch eagerly before masking it out, so
-`validate()` rejects `0.0`, negatives, `NaN`, $\pm\infty$, and any overflowing $\kappa$. An
+`kappa` must be **finite and strictly positive**: Eq. (10) divides by $\kappa$, so
+`validate()` rejects `0.0`, negatives, `NaN` and $\pm\infty$. There is no upper bound; the
+Huber loss selects a branch per element, so a $\kappa$ large enough that $0.5\kappa^2$
+overflows `f32` no longer returns `NaN`, though it is not a useful setting. An
 invalid $\kappa$ does not corrupt weights: `FiniteLossGuard` skips the update, so
 training stalls silently instead. The paper's $\kappa$ = 0
 variant (QR-DQN-0) is the *unsmoothed* Eq. (8) quantile loss, a separate
