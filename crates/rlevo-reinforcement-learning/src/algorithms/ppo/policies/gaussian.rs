@@ -728,8 +728,18 @@ impl PpoPolicy<2> for TanhGaussianPolicyHead {
 
     /// Rebuilds a `(n_rows, action_dim)` tensor from row-major pre-squash
     /// `f32` data. `action_dim` is inferred as `flat.len() / n_rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `flat` does not divide into `n_rows` rows of one width.
     fn action_tensor_from_flat(flat: &[f32], n_rows: usize, device: &Device) -> Self::ActionTensor {
         let action_dim = flat.len() / n_rows.max(1);
+        assert_eq!(
+            n_rows * action_dim,
+            flat.len(),
+            "gaussian: {} action components do not divide into {n_rows} rows",
+            flat.len(),
+        );
         Tensor::<2>::from_data(
             TensorData::new(flat.to_vec(), vec![n_rows, action_dim]),
             device,
@@ -868,6 +878,118 @@ mod tests {
         assert!(
             (got - expected).abs() < 1e-4,
             "expected {expected}, got {got}"
+        );
+    }
+
+    /// A head of two action components with a different `log_std` on each,
+    /// neither of them zero.
+    fn two_sigma_head(device: &Device) -> TanhGaussianPolicyHead {
+        let mut head: TanhGaussianPolicyHead = TanhGaussianPolicyHeadConfig {
+            obs_dim: 3,
+            hidden: 8,
+            action_dim: 2,
+            log_std_init: 0.0,
+            log_std: Bounds::new(-20.0, 2.0),
+            action_scale: 1.0,
+        }
+        .try_init(device)
+        .expect("valid head config");
+        let t: Tensor<1> =
+            Tensor::from_data(TensorData::new(TWO_LOG_STD.to_vec(), vec![2]), device);
+        head.log_std = Param::from_tensor(t);
+        head
+    }
+
+    const TWO_LOG_STD: [f32; 2] = [-0.7, 0.4];
+
+    /// The log-probability of a batch, against the density written out by
+    /// hand for each row: three rows, two components, a different `sigma` on
+    /// each component and a different offset from the mean in every cell. A
+    /// sign error on the `log sigma` term, a `sigma` applied to the wrong
+    /// component, or a sum over the wrong axis each move a row.
+    #[test]
+    fn test_ppo_gaussian_policy_batch_log_prob_matches_the_density_by_hand() {
+        let device = Device::flex();
+        let head = two_sigma_head(&device);
+        let obs_flat = vec![0.1_f32, -0.2, 0.3, 1.5, 0.0, -0.9, -0.4, 0.8, 0.2];
+        let obs = || Tensor::<2>::from_data(TensorData::new(obs_flat.clone(), vec![3, 3]), &device);
+        let offsets = [[0.3_f32, -1.1], [0.0, 0.6], [-0.8, 0.25]];
+
+        let mean = head
+            .mean(obs())
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 read");
+        let z: Vec<f32> = mean
+            .iter()
+            .zip(offsets.iter().flatten())
+            .map(|(m, d)| m + d)
+            .collect();
+        let actions =
+            <TanhGaussianPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(&z, 3, &device);
+        assert_eq!(actions.dims(), [3, 2]);
+
+        let eval = head.evaluate(obs(), actions);
+        let log_prob = eval
+            .log_prob
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 read");
+        let half_log_2pi = 0.5 * (2.0 * std::f32::consts::PI).ln();
+        for (row, offsets) in offsets.iter().enumerate() {
+            let expected: f32 = offsets
+                .iter()
+                .zip(TWO_LOG_STD)
+                .map(|(d, log_std)| -0.5 * (d / log_std.exp()).powi(2) - log_std - half_log_2pi)
+                .sum();
+            assert!(
+                (log_prob[row] - expected).abs() < 1e-4,
+                "row {row}: expected {expected}, got {}",
+                log_prob[row]
+            );
+        }
+    }
+
+    /// `action_tensor_from_flat` and `action_row_from_tensor` are inverses
+    /// over a batch: each row comes back as it went in.
+    #[test]
+    fn test_ppo_gaussian_policy_action_rows_round_trip() {
+        let device = Device::flex();
+        let flat = [0.5_f32, -1.25, 2.0, 0.0, -0.125, 7.5];
+        let actions =
+            <TanhGaussianPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(&flat, 3, &device);
+        assert_eq!(actions.dims(), [3, 2]);
+        for row in 0..3 {
+            assert_eq!(
+                <TanhGaussianPolicyHead as PpoPolicy<2>>::action_row_from_tensor(&actions, row),
+                flat[row * 2..row * 2 + 2]
+            );
+        }
+
+        let empty =
+            <TanhGaussianPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(&[], 0, &device);
+        assert_eq!(empty.dims(), [0, 0], "no rows of no components is a batch");
+    }
+
+    #[test]
+    #[should_panic(expected = "5 action components do not divide into 2 rows")]
+    fn test_ppo_gaussian_policy_action_tensor_rejects_a_ragged_buffer() {
+        let _ = <TanhGaussianPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(
+            &[0.0; 5],
+            2,
+            &Device::flex(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "3 action components do not divide into 0 rows")]
+    fn test_ppo_gaussian_policy_action_tensor_rejects_components_with_no_rows() {
+        let _ = <TanhGaussianPolicyHead as PpoPolicy<2>>::action_tensor_from_flat(
+            &[0.0; 3],
+            0,
+            &Device::flex(),
         );
     }
 

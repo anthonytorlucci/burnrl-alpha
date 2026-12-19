@@ -121,9 +121,11 @@ pub(crate) fn show<Act, G>(
 /// Sixteen steps, of which three carry a `NaN` reward and one a `NaN` next
 /// observation: twelve are stored, making three rollouts that train. Then
 /// eight steps whose reward is `f32::MAX`, which overflows the advantage
-/// recursion: two rollouts, both discarded. That leaves 24 environment
+/// recursion: two rollouts, both discarded. Then four actions asked for on
+/// a `NaN` observation, with no step taken. That leaves 24 environment
 /// steps, 5 iterations, 3 dropped transitions, 1 dropped observation,
-/// 2 discarded rollouts, and no skipped update.
+/// 2 discarded rollouts, 4 degenerate action selections, and no skipped
+/// update.
 pub(crate) fn exercise_rollout_counters<Act, G>(agent: &mut G, rng: &mut StdRng)
 where
     G: Agent<MaskObservation, Act>,
@@ -152,6 +154,10 @@ where
             NEXT_ROW,
             EpisodeStatus::Running,
         );
+    }
+    let nan = MaskObservation::new(NAN_ROW);
+    for _ in 0..4 {
+        let _ = agent.act(&nan, rng);
     }
 }
 

@@ -31,7 +31,7 @@ use rlevo_core::action::DiscreteAction;
 use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::fitness::{Metric, UPDATE_TARGET};
 
-use crate::algorithms::shared::{FiniteLossGuard, Slot, rl_counter};
+use crate::algorithms::shared::{FiniteLossGuard, FiniteObsGuard, Slot, rl_counter};
 use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
@@ -158,6 +158,9 @@ where
     /// [`Self::dropped_transitions`], [`Self::dropped_observations`] and
     /// [`Self::discarded_rollouts`].
     rollout_guard: RolloutGuard,
+    /// Counts and reports the actions chosen from a non-finite observation
+    /// (ADR 0114).
+    act_obs_guard: FiniteObsGuard,
     /// Whether the [`Agent`] impl explores and learns (`true`, the state a
     /// new agent starts in) or acts greedily and learns nothing; see
     /// [`Agent::set_training`].
@@ -310,6 +313,7 @@ where
             aux_main_value_guard: FiniteLossGuard::new("ppg/aux_main_value_loss"),
             aux_total_guard: FiniteLossGuard::new("ppg/aux_total_loss"),
             rollout_guard: RolloutGuard::new("ppg/rollout"),
+            act_obs_guard: FiniteObsGuard::act("ppg/act"),
         })
     }
 
@@ -507,6 +511,27 @@ where
         self.rollout_guard.discarded_rollouts()
     }
 
+    /// Actions chosen from a non-finite observation (ADR 0114).
+    ///
+    /// [`Agent::act`] checks the observation it is given, while training and
+    /// while evaluating. A network cannot make a meaningful choice from a
+    /// `NaN`: the categorical head answers with action `0`.
+    /// The agent returns that action unchanged, since any substitute would
+    /// make a broken run look healthy, and counts it here; a warning names
+    /// the count on a decade schedule. A non-zero count means the
+    /// environment is emitting non-finite observations.
+    #[must_use]
+    pub fn degenerate_action_selections(&self) -> u64 {
+        self.act_obs_guard.count()
+    }
+
+    /// Counts and reports `obs` if it is non-finite. Called once by each
+    /// [`Agent::act`], before the network sees the observation.
+    fn report_observation(&self, obs: &O) {
+        let mut scratch = Vec::new();
+        self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
+    }
+
     /// What every head's [`Agent::emit_metrics`] reports.
     fn rl_counters(&self) -> Vec<Metric> {
         vec![
@@ -516,6 +541,10 @@ where
             rl_counter("dropped_transitions", self.dropped_transitions()),
             rl_counter("dropped_observations", self.dropped_observations()),
             rl_counter("discarded_rollouts", self.discarded_rollouts()),
+            rl_counter(
+                "degenerate_action_selections",
+                self.degenerate_action_selections(),
+            ),
         ]
     }
 
@@ -1007,9 +1036,7 @@ where
 
         // Snapshot `$\pi_{old}$` once, against the current (post-policy-phase) policy. Stored flat
         // row-major so minibatch slicing is a trivial copy.
-        let old_logits_flat = self.compute_old_logits_flat(total_steps);
-        let num_actions = old_logits_flat.len() / total_steps;
-        debug_assert_eq!(old_logits_flat.len(), total_steps * num_actions);
+        let (old_logits_flat, num_actions) = self.compute_old_logits_flat(total_steps);
 
         let mut main_v_acc = 0.0_f32;
         let mut aux_v_acc = 0.0_f32;
@@ -1124,13 +1151,16 @@ where
     /// Computes `$\pi_{old}$` logits for every step in the auxiliary buffer.
     ///
     /// Returns a row-major flat `Vec<f32>` of length
-    /// `total_steps * num_actions`. Batched through the policy in chunks to
-    /// keep autodiff-graph memory bounded; every forward pass is immediately
-    /// converted to CPU data, so the graph is discarded between chunks.
-    fn compute_old_logits_flat(&self, total_steps: usize) -> Vec<f32> {
+    /// `total_steps * num_actions`, and `num_actions`, read from the shape
+    /// of the logits the policy returned. Batched through the policy in
+    /// chunks to keep autodiff-graph memory bounded; every forward pass is
+    /// immediately converted to CPU data, so the graph is discarded between
+    /// chunks.
+    fn compute_old_logits_flat(&self, total_steps: usize) -> (Vec<f32>, usize) {
         const CHUNK: usize = 1024;
         let numel_per_obs: usize = row_len::<O>();
         let mut out: Vec<f32> = Vec::new();
+        let mut num_actions = 0_usize;
 
         let mut start = 0_usize;
         while start < total_steps {
@@ -1142,11 +1172,12 @@ where
             }
             let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.device);
             let logits = PpgAuxValueHead::logits(self.policy(), obs_batch);
+            num_actions = logits.dims()[1];
             let logits_data = logits.into_data().convert::<f32>();
             out.extend_from_slice(logits_data.as_slice::<f32>().expect("f32 logits"));
             start = end;
         }
-        out
+        (out, num_actions)
     }
 
     /// Truncates the rollout's last step when the driver ends its episode
@@ -1182,10 +1213,15 @@ where
 /// the step before it becomes such a truncation too. Its next observation
 /// may be non-finite if the step is `Terminated`, since nothing reads it.
 /// If a finished rollout still holds a non-finite advantage, return or
-/// log-probability, the agent discards the rollout: it neither keeps it nor runs a phase on it
-/// (ADR 0113).
+/// log-probability, the agent discards the rollout: it neither keeps it
+/// nor runs a phase on it (ADR 0113).
 ///
-/// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
+/// `act` returns the head's action for a non-finite observation as the head
+/// produced it, and counts it
+/// ([`degenerate_action_selections`](PpgAgent::degenerate_action_selections),
+/// ADR 0114).
+///
+/// [`emit_metrics`](Agent::emit_metrics) reports seven [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
 /// ([`step`](PpgAgent::step)), `rl/iterations`
 /// ([`iteration`](PpgAgent::iteration)), `rl/skipped_updates`
@@ -1193,11 +1229,18 @@ where
 /// `rl/dropped_transitions`
 /// ([`dropped_transitions`](PpgAgent::dropped_transitions)),
 /// `rl/dropped_observations`
-/// ([`dropped_observations`](PpgAgent::dropped_observations)) and
+/// ([`dropped_observations`](PpgAgent::dropped_observations)),
 /// `rl/discarded_rollouts`
-/// ([`discarded_rollouts`](PpgAgent::discarded_rollouts)).
+/// ([`discarded_rollouts`](PpgAgent::discarded_rollouts)) and
+/// `rl/degenerate_action_selections`
+/// ([`degenerate_action_selections`](PpgAgent::degenerate_action_selections)).
 ///
 /// # Panics
+///
+/// `act` panics when the head's
+/// [`num_actions`](crate::algorithms::ppg::policies::PpgCategoricalPolicyHead::num_actions)
+/// is not `A::ACTION_COUNT`. Nothing ties the two at construction, since the
+/// agent does not name its action type, so the first `act` checks it.
 ///
 /// `on_transition` panics, while training, when no [`act`](Agent::act)
 /// preceded it: there is no sample to record.
@@ -1209,6 +1252,15 @@ where
     A: DiscreteAction,
 {
     fn act(&mut self, obs: &O, rng: &mut dyn Rng) -> A {
+        let num_actions = self.policy().num_actions();
+        assert_eq!(
+            num_actions,
+            A::ACTION_COUNT,
+            "PpgAgent: the policy head chooses among {num_actions} actions, but the action type \
+             has ACTION_COUNT = {}",
+            A::ACTION_COUNT,
+        );
+        self.report_observation(obs);
         if self.training {
             let sample = self.sample(obs, rng);
             let action = crate::algorithms::ppo::policies::categorical::discrete_action_from_row::<A>(
@@ -2173,6 +2225,7 @@ mod tests {
                 ("dropped_transitions", 3),
                 ("dropped_observations", 1),
                 ("discarded_rollouts", 2),
+                ("degenerate_action_selections", 4),
             ],
         );
         assert_eq!(
@@ -2183,9 +2236,92 @@ mod tests {
                 agent.dropped_transitions(),
                 agent.dropped_observations(),
                 agent.discarded_rollouts(),
+                agent.degenerate_action_selections(),
             ),
-            (24, 5, 0, 3, 1, 2)
+            (24, 5, 0, 3, 1, 2, 4)
         );
+    }
+
+    // -------- actions chosen from a non-finite observation (ADR 0114) --------
+
+    /// `act` counts an observation holding a `NaN`, while training and while
+    /// evaluating, and counts nothing for a finite one. The action is
+    /// returned as the head produced it: index `0`, which is what a row of
+    /// `NaN` logits gives, with nothing put in its place.
+    #[test]
+    fn test_ppg_act_counts_a_non_finite_observation() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut agent = mask_ppg_agent(1);
+        let (finite, nan) = (
+            MaskObservation::new(FINITE_ROW),
+            MaskObservation::new(NAN_ROW),
+        );
+        for training in [true, false] {
+            Agent::<MaskObservation, Act>::set_training(&mut agent, training);
+            let before = agent.degenerate_action_selections();
+            for _ in 0..5 {
+                let _: Act = agent.act(&finite, &mut rng);
+            }
+            assert_eq!(agent.degenerate_action_selections(), before);
+            for seen in 1..=3 {
+                let action: Act = agent.act(&nan, &mut rng);
+                assert_eq!(action.to_index(), 0, "training {training}");
+                assert_eq!(agent.degenerate_action_selections(), before + seen);
+            }
+        }
+        assert_eq!(agent.degenerate_action_selections(), 6);
+    }
+
+    /// A head whose action count is not the action type's is refused at the
+    /// first `act`, by name.
+    #[test]
+    #[should_panic(expected = "chooses among 3 actions, but the action type has ACTION_COUNT = 2")]
+    fn test_ppg_act_rejects_a_head_of_another_width() {
+        let device = Device::flex();
+        let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 4,
+            num_actions: 3,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let value = TestValue::init(&device);
+        let mut agent =
+            MaskAgent::new(policy, value, PpgConfig::default(), device, 1).expect("valid config");
+        let _: Act = agent.act(
+            &MaskObservation::new(FINITE_ROW),
+            &mut StdRng::seed_from_u64(0),
+        );
+    }
+
+    /// The auxiliary phase reads the action count from the logits the policy
+    /// returns, for a head of any width.
+    #[test]
+    fn test_ppg_old_logits_carry_the_head_width() {
+        for num_actions in [2_usize, 5] {
+            let device = Device::flex();
+            let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+                obs_dim: 2,
+                hidden: 4,
+                num_actions,
+            }
+            .try_init(&device)
+            .expect("valid head config");
+            let value = TestValue::init(&device);
+            let mut agent = MaskAgent::new(policy, value, PpgConfig::default(), device, 1)
+                .expect("valid config");
+            agent.aux_buffer.push_slice(
+                vec![
+                    MaskObservation::new(FINITE_ROW),
+                    MaskObservation::new(NEXT_ROW),
+                    MaskObservation::new(FINITE_ROW),
+                ],
+                vec![0.0; 3],
+            );
+            let (flat, width) = agent.compute_old_logits_flat(3);
+            assert_eq!(width, num_actions);
+            assert_eq!(flat.len(), 3 * num_actions);
+        }
     }
 
     // -------- non-finite rollout data (ADR 0113) --------

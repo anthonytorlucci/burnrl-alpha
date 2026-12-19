@@ -11,6 +11,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **PPO and PPG count the actions they choose from a non-finite
+  observation** (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`):
+  `PpoAgent` and `PpgAgent` gain `degenerate_action_selections()`, reported
+  through `emit_metrics` as `rl/degenerate_action_selections`, the counter
+  the six off-policy agents already report. `act` checks the observation
+  while training and while evaluating, and returns the head's action
+  unchanged (ADR 0114).
 - **PPO and PPG count the rollout data they refuse**
   (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`):
   `PpoAgent` and `PpgAgent` gain `dropped_transitions()`,
@@ -667,6 +674,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **PPO and PPG refuse a policy head whose width is not the action
+  type's** (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`): the
+  first `act` panics, naming both counts, when a categorical head's
+  `num_actions()` is not `ACTION_COUNT` or the Gaussian head's
+  `action_dim()` is not `COMPONENTS`. A wider categorical head used to run
+  until it sampled an index the action type lacks, and a narrower one ran
+  for good without the actions it has no logit for (ADR 0114).
+- **PPG's auxiliary phase reads the action count from the logits**, where
+  it divided a buffer length by a step count, and the two categorical
+  samplers read their row width the same way. The Gaussian head's
+  `action_tensor_from_flat` names a buffer that does not divide into its
+  rows, where Burn's shape assertion did (ADR 0114).
 - **One non-finite reward no longer costs PPO or PPG a rollout**
   (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`): a `NaN` or
   infinite reward or observation made every advantage of its rollout
