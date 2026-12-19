@@ -2287,7 +2287,7 @@ mod tests {
     // property of the emitted events, and a latch/counter-only assertion
     // cannot distinguish "fires at 1, 10, 100" from "fires every time" once
     // the counter itself is the thing being asserted on. The subscriber is
-    // the crate's one hand-rolled capture, in `bootstrap_mask`: `tracing` is
+    // the crate's one hand-rolled capture, in `test_support`: `tracing` is
     // already a direct dependency of this crate, so no capture dependency is
     // needed (rules §8).
     // -----------------------------------------------------------------
@@ -2341,10 +2341,10 @@ mod tests {
     /// thread, in order.
     ///
     /// Through the crate's one capture
-    /// ([`capture_events`](crate::algorithms::bootstrap_mask::capture_events)),
+    /// ([`capture_events`](crate::test_support::capture_events)),
     /// whose docs say why a subscriber scoped to this thread would not do.
     fn capture_warnings(f: impl FnOnce()) -> Vec<CapturedEvent> {
-        crate::algorithms::bootstrap_mask::capture_events(
+        crate::test_support::capture_events(
             |event| {
                 (*event.metadata().level() == tracing::Level::WARN).then(|| {
                     let mut captured = CapturedEvent::default();

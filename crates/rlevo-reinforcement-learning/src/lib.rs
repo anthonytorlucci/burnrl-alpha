@@ -95,11 +95,6 @@ pub mod algorithms {
 
     pub(crate) mod shared;
 
-    /// Shared test scaffolding for the truncation-vs-termination bootstrap
-    /// guard in the six off-policy agents.
-    #[cfg(test)]
-    pub(crate) mod bootstrap_mask;
-
     pub mod dqn {
         //! Deep Q-Network algorithm.
 
@@ -215,4 +210,6 @@ pub mod algorithms {
 
 pub mod replay;
 pub mod target;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod utils;

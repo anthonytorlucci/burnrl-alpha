@@ -1220,10 +1220,8 @@ mod tests {
 
     // -------- non-finite-loss guard (ADR 0056) --------
 
-    use crate::algorithms::bootstrap_mask::{
-        MaskContinuousAction, MaskObservation, TinySacActor, tiny_critic,
-    };
     use crate::algorithms::ddpg::ddpg_model::MlpCritic;
+    use crate::test_support::{MaskContinuousAction, MaskObservation, TinySacActor, tiny_critic};
     use burn::module::{Module, ModuleMapper, Param};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -1244,7 +1242,7 @@ mod tests {
     }
 
     /// Builds a `MaskObservation` from two feature values (its fields are
-    /// private to `bootstrap_mask`).
+    /// private to `test_support`).
     fn make_obs(a: f32, b: f32) -> MaskObservation {
         MaskObservation::new([a, b])
     }
@@ -2127,16 +2125,16 @@ mod driven_tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
-    use crate::algorithms::bootstrap_mask::{
+    use crate::algorithms::ddpg::ddpg_model::MlpCritic;
+    use crate::test_support::{
         ContinuousMaskEnv, MaskContinuousAction, MaskObservation, drive, tiny_critic,
     };
-    use crate::algorithms::ddpg::ddpg_model::MlpCritic;
 
     /// Episodes end every `PERIOD` steps; `STEPS` spans three whole episodes.
     const PERIOD: usize = 3;
     const STEPS: usize = 9;
 
-    use crate::algorithms::bootstrap_mask::TinySacActor;
+    use crate::test_support::TinySacActor;
 
     /// Drives the agent through its `Agent` hooks against a clock env whose
     /// episodes all end with `end_status`, and returns the bootstrap masks
@@ -2211,7 +2209,7 @@ mod driven_tests {
     /// with the count its accessor returns.
     #[test]
     fn test_sac_emit_metrics_reports_each_counter_under_its_name() {
-        use crate::algorithms::bootstrap_mask::{assert_rl_counters, exercise_counters};
+        use crate::test_support::{assert_rl_counters, exercise_counters};
 
         let device = Device::flex();
         let config = SacTrainingConfig {

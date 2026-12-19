@@ -250,4 +250,41 @@ mod tests {
         assert_eq!(buf.obs_at(2).0, [0.0, 0.5]);
         assert_eq!(buf.obs_at(4).0, [2.0, 2.5]);
     }
+
+    #[test]
+    #[should_panic(expected = "returns len 1")]
+    fn test_ppg_aux_buffer_push_slice_rejects_mismatched_lengths() {
+        let mut buf: AuxRolloutBuffer<TestObs> = AuxRolloutBuffer::new();
+        buf.push_slice(vec![TestObs([0.0, 0.5]), TestObs([1.0, 1.5])], vec![0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "aux buffer index out of range")]
+    fn test_ppg_aux_buffer_obs_at_rejects_an_index_past_the_end() {
+        let mut buf: AuxRolloutBuffer<TestObs> = AuxRolloutBuffer::new();
+        push(&mut buf, 2);
+        push(&mut buf, 3);
+        let _ = buf.obs_at(5);
+    }
+
+    /// One epoch's indices are every global step exactly once, for any seed,
+    /// and two seeds give two orders.
+    #[test]
+    fn test_ppg_aux_buffer_indices_shuffled_is_a_permutation() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        let mut buf: AuxRolloutBuffer<TestObs> = AuxRolloutBuffer::new();
+        push(&mut buf, 7);
+        push(&mut buf, 9);
+        let mut orders = Vec::new();
+        for seed in 0..4_u64 {
+            let order = buf.indices_shuffled(&mut StdRng::seed_from_u64(seed));
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..16).collect::<Vec<usize>>(), "seed {seed}");
+            orders.push(order);
+        }
+        assert_ne!(orders[0], orders[1]);
+    }
 }

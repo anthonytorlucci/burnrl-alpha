@@ -127,6 +127,7 @@ use rlevo_core::bounds::Bounds;
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 
 use crate::algorithms::ppo::ppo_policy::{LogProbEntropy, PolicyOutput, PpoPolicy};
+use crate::algorithms::shared::clamp_preserving_nan;
 
 /// Construction-time knobs for [`TanhGaussianPolicyHead`].
 #[derive(Debug, Clone)]
@@ -212,12 +213,15 @@ const MAX_LOG_STD_SPAN: f32 = 40.0;
 /// split: a 2-dim head crossing the floor on dim 0 and the ceiling on dim 1 emitted one warning
 /// naming only the floor.
 ///
-/// Both fields use [`Ordering::Relaxed`]: each flag guards nothing but itself,
+/// A third flag latches the first read of a `NaN` dimension, which is neither
+/// a floor nor a ceiling crossing and has its own warning.
+///
+/// Every field uses [`Ordering::Relaxed`]: each flag guards nothing but itself,
 /// and the only requirement is that exactly one `swap` per flag observes
-/// `false`. The two flags are independent, so no ordering between them is
+/// `false`. The flags are independent, so no ordering between them is
 /// needed either.
 ///
-/// `Default` starts both unlatched, which is the correct state for a freshly
+/// `Default` starts all of them unlatched, which is the correct state for a freshly
 /// built head and for one restored from a record (see the field docs on
 /// [`TanhGaussianPolicyHead::clamp_warned`]).
 #[derive(Debug, Default)]
@@ -226,6 +230,8 @@ struct ClampWarnLatch {
     below: AtomicBool,
     /// Set once the raw `$\log \sigma$` has been observed above `log_std_max`.
     above: AtomicBool,
+    /// Set once a dimension of the raw parameter has been read as `NaN`.
+    nan: AtomicBool,
 }
 
 impl TanhGaussianPolicyHeadConfig {
@@ -447,10 +453,15 @@ impl TanhGaussianPolicyHead {
     /// clamped and the other did not, the sample's stored log-probability and
     /// its re-evaluation under the same weights would disagree, silently
     /// biasing the PPO importance ratio from the very first minibatch.
+    ///
+    /// A `NaN` dimension stays `NaN` on every backend (ADR 0066). `log_std`
+    /// is a parameter, so a `NaN` in it is there for the rest of the run, and
+    /// a clamp that turned it into `log_std_min` would give that dimension a
+    /// finite, plausible `$\sigma$` in sampling and evaluation alike, with nothing
+    /// downstream to disagree.
     fn clamped_log_std(&self, batch: usize) -> Tensor<2> {
         let row: Tensor<2> = self.log_std.val().unsqueeze_dim::<2>(0);
-        row.repeat_dim(0, batch)
-            .clamp(self.log_std_min, self.log_std_max)
+        clamp_preserving_nan(row.repeat_dim(0, batch), self.log_std_min, self.log_std_max)
     }
 
     /// Reads the raw `$\log \sigma$` vector to the host, warns **once per bound** if it
@@ -484,7 +495,15 @@ impl TanhGaussianPolicyHead {
         let mut raw_max = f32::NEG_INFINITY;
         let mut below_dims: Vec<usize> = Vec::new();
         let mut above_dims: Vec<usize> = Vec::new();
+        // A `NaN` dim is named on its own. Every other test in this loop is
+        // blind to one: `f32::min` and `f32::max` return the other operand,
+        // and both comparisons below are false.
+        let mut nan_dims: Vec<usize> = Vec::new();
         for (dim, &v) in raw.iter().enumerate() {
+            if v.is_nan() {
+                nan_dims.push(dim);
+                continue;
+            }
             raw_min = raw_min.min(v);
             raw_max = raw_max.max(v);
             if v < self.log_std_min {
@@ -553,10 +572,40 @@ impl TanhGaussianPolicyHead {
             );
         }
 
+        if !nan_dims.is_empty() {
+            if !self.clamp_warned.nan.swap(true, Ordering::Relaxed) {
+                let action_dim = raw.len();
+                tracing::warn!(
+                    dims = ?nan_dims,
+                    action_dim = action_dim,
+                    "PPO Gaussian log_std is NaN on action dims {nan_dims:?} of \
+                     {action_dim}. log_std is a single state-independent \
+                     parameter, so this is permanent: every sample and every \
+                     log-probability on those dims is NaN from here on, and \
+                     each policy update will be skipped for a non-finite loss. \
+                     A NaN reaches a parameter through a non-finite gradient \
+                     from a finite loss, which the loss guard cannot see. \
+                     Restart with a smaller learning rate or gradient \
+                     clipping; min_log_std and max_log_std report NaN while \
+                     this holds.",
+                );
+            }
+            // Not the extrema of the finite dims: those would report a
+            // healthy-looking range for a head that can no longer act.
+            return (f32::NAN, f32::NAN);
+        }
+
         (
             raw_min.clamp(self.log_std_min, self.log_std_max),
             raw_max.clamp(self.log_std_min, self.log_std_max),
         )
+    }
+
+    /// Whether the one-shot warning for a `NaN` dimension has fired for this
+    /// head. Exposed for tests, as the two clamp latches are.
+    #[cfg(test)]
+    pub(crate) fn nan_warning_fired(&self) -> bool {
+        self.clamp_warned.nan.load(Ordering::Relaxed)
     }
 
     /// Whether the one-shot **floor** clamp warning has already fired for this
@@ -1376,7 +1425,7 @@ mod tests {
     // tests below therefore assert on the events.
     //
     // The subscriber is the crate's one hand-rolled capture, in
-    // `bootstrap_mask`: `tracing` is already a direct dependency of this
+    // `test_support`: `tracing` is already a direct dependency of this
     // crate, so adding `tracing-test`/`tracing-subscriber` to its dev-deps
     // would be a workspace dependency change (rules §8) for no capability
     // gain.
@@ -1429,10 +1478,10 @@ mod tests {
     /// thread, in order.
     ///
     /// Through the crate's one capture
-    /// ([`capture_events`](crate::algorithms::bootstrap_mask::capture_events)),
+    /// ([`capture_events`](crate::test_support::capture_events)),
     /// whose docs say why a subscriber scoped to this thread would not do.
     fn capture_warnings(f: impl FnOnce()) -> Vec<CapturedEvent> {
-        crate::algorithms::bootstrap_mask::capture_events(
+        crate::test_support::capture_events(
             |event| {
                 (*event.metadata().level() == tracing::Level::WARN).then(|| {
                     let mut captured = CapturedEvent::default();
@@ -1491,6 +1540,44 @@ mod tests {
         for _ in 0..64 {
             assert_eq!(head.min_log_std(), Some(-20.0));
             assert!(head.clamp_warning_below_fired());
+        }
+    }
+
+    /// A `NaN` dimension is reported, not skipped. Both extrema read `NaN`
+    /// while it is there: the range of the dimension that still works would
+    /// look healthy. The density keeps the `NaN` too, where a clamp that
+    /// moved it to `log_std_min` would give that dimension a finite sigma.
+    #[test]
+    fn test_ppo_gaussian_policy_reports_a_nan_log_std_dimension() {
+        let device = Device::flex();
+        let cfg = TanhGaussianPolicyHeadConfig {
+            action_dim: 2,
+            ..bounded_cfg()
+        };
+        let mut head: TanhGaussianPolicyHead = cfg.try_init(&device).expect("valid head config");
+        let t: Tensor<1> =
+            Tensor::from_data(TensorData::new(vec![0.5_f32, f32::NAN], vec![2]), &device);
+        head.log_std = Param::from_tensor(t);
+
+        assert!(head.min_log_std().expect("a gaussian head").is_nan());
+        assert!(head.max_log_std().expect("a gaussian head").is_nan());
+        assert!(head.nan_warning_fired());
+        assert!(
+            !head.clamp_warning_below_fired() && !head.clamp_warning_above_fired(),
+            "a NaN dimension is not a clamp crossing"
+        );
+
+        let clamped = head
+            .clamped_log_std(3)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 host read");
+        for row in clamped.chunks(2) {
+            assert!(
+                (row[0] - 0.5).abs() < f32::EPSILON && row[1].is_nan(),
+                "{row:?}"
+            );
         }
     }
 

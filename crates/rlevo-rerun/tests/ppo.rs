@@ -166,7 +166,17 @@ fn ppo_updates_are_recorded_per_trial() {
             .map(str::to_string)
             .collect();
         let mut expected: BTreeSet<String> = per_update.iter().map(ToString::to_string).collect();
-        expected.extend(["env_steps", "iterations", "skipped_updates"].map(String::from));
+        expected.extend(
+            [
+                "env_steps",
+                "iterations",
+                "skipped_updates",
+                "dropped_transitions",
+                "dropped_observations",
+                "discarded_rollouts",
+            ]
+            .map(String::from),
+        );
         assert_eq!(
             recorded, expected,
             "a categorical head has no log-std bounds"

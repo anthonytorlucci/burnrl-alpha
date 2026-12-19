@@ -1922,10 +1922,10 @@ mod driven_tests {
     const PERIOD: usize = 3;
     const STEPS: usize = 9;
 
-    use crate::algorithms::bootstrap_mask::{
+    use crate::algorithms::dqn::dqn_model::MlpDistributionalQ;
+    use crate::test_support::{
         DiscreteMaskEnv, MaskDiscreteAction, MaskObservation, atom_net, drive,
     };
-    use crate::algorithms::dqn::dqn_model::MlpDistributionalQ;
 
     /// Drives the agent through its `Agent` hooks against a clock env whose
     /// episodes all end with `end_status`, and returns the bootstrap masks
@@ -2032,7 +2032,7 @@ mod driven_tests {
     /// with the count its accessor returns.
     #[test]
     fn test_qrdqn_emit_metrics_reports_each_counter_under_its_name() {
-        use crate::algorithms::bootstrap_mask::{assert_rl_counters, exercise_counters};
+        use crate::test_support::{assert_rl_counters, exercise_counters};
 
         let device = Device::flex();
         let config = QrDqnTrainingConfig {

@@ -31,6 +31,7 @@ use rlevo_core::bounds::Bounds;
 use rlevo_core::config::{self, ConfigError, Validate};
 
 use crate::algorithms::sac::sac_model::{SampleOutput, SquashedGaussianPolicy};
+use crate::algorithms::shared::clamp_preserving_nan;
 
 /// Construction-time knobs for [`SquashedGaussianPolicyHead`].
 #[derive(Debug, Clone)]
@@ -163,7 +164,9 @@ impl SquashedGaussianPolicyHead {
         let h = self.features(obs);
         let mean = self.mean.forward(h.clone());
         let raw_log_std = self.log_std.forward(h);
-        let log_std = raw_log_std.clamp(self.log_std_min, self.log_std_max);
+        // A `NaN` stays `NaN` on every backend (ADR 0066), so the loss
+        // guards see a diverged head instead of a floor-width Gaussian.
+        let log_std = clamp_preserving_nan(raw_log_std, self.log_std_min, self.log_std_max);
         (mean, log_std)
     }
 
