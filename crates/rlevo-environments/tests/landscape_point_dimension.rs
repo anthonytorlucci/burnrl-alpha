@@ -7,6 +7,9 @@
 //! a sum runs over whatever coordinates it was given, and a 2-D formula reads
 //! `x[0]` and `x[1]` and ignores the rest.
 //!
+//! A point with a `NaN` coordinate is the other input a landscape must not
+//! answer with a number: all 23 give `NaN` for it.
+//!
 //! This file is also what pins that the impls need no cargo feature. They
 //! once sat behind `bench`; it is built with the crate's default features,
 //! where `bench` is off, so gating one again stops it compiling.
@@ -69,44 +72,92 @@ fn assert_checks_point_length<L: Landscape + RefUnwindSafe>(name: &str, landscap
     }
 }
 
-/// Runs [`assert_checks_point_length`] over `landscape => dim` rows.
-macro_rules! assert_each_checks_point_length {
-    ($($landscape:expr => $dim:expr),+ $(,)?) => {$(
-        assert_checks_point_length(stringify!($landscape), &$landscape, $dim);
+/// Asserts a `NaN` in any one coordinate makes the value `NaN`, whatever
+/// the other coordinates are.
+///
+/// A landscape that answers such a point with a number has dropped the
+/// coordinate, and the number can be a good one: a penalty sum that skips
+/// the `NaN` term, or a threshold that reads it as a bit. Downstream, fitness
+/// hygiene can only demote a candidate whose fitness is not a number.
+fn assert_nan_coordinate_gives_nan<L: Landscape + RefUnwindSafe>(
+    name: &str,
+    landscape: &L,
+    dim: usize,
+) {
+    for fill in [0.0, 0.5, 5.0] {
+        for at in 0..dim {
+            let mut point = vec![fill; dim];
+            point[at] = f64::NAN;
+            let value = landscape.evaluate(&point);
+            assert!(
+                value.is_nan(),
+                "{name}: NaN at coordinate {at} of {point:?} must give NaN, got {value}"
+            );
+        }
+    }
+}
+
+/// Runs `$check(name, &landscape, dim)` over every n-D landscape.
+macro_rules! each_nd_landscape {
+    ($check:ident) => {
+        each_nd_landscape![$check;
+            Sphere::new(3).expect("valid dim") => 3,
+            Ackley::new(3).expect("valid dim") => 3,
+            Rastrigin::new(3).expect("valid dim") => 3,
+            Rosenbrock::new(3).expect("valid dim") => 3,
+            Griewank::new(3).expect("valid dim") => 3,
+            Schwefel::new(3).expect("valid dim") => 3,
+            Michalewicz::new(3).expect("valid dim") => 3,
+            Penalized1::new(3).expect("valid dim") => 3,
+            LunacekBiRastrigin::new(3).expect("valid dim") => 3,
+            Needle::new(3).expect("valid dim") => 3,
+            Eggholder::new(3).expect("valid dim") => 3,
+            Alpine1::new(3).expect("valid dim") => 3,
+            RosenbrockFlat::new(3).expect("valid dim") => 3,
+            Deb1::new(2).expect("valid dim") => 2,
+            ConcatenatedTrap::new(2, 2).expect("valid block shape") => 4,
+        ]
+    };
+    ($check:ident; $($landscape:expr => $dim:expr),+ $(,)?) => {$(
+        $check(stringify!($landscape), &$landscape, $dim);
+    )+};
+}
+
+/// Runs `$check(name, &landscape, 2)` over every fixed 2-D landscape.
+macro_rules! each_2d_landscape {
+    ($check:ident) => {
+        each_2d_landscape![$check;
+            Branin::new(),
+            Himmelblau::new(),
+            SixHumpCamel::new(),
+            Easom::new(),
+            GoldsteinPrice::new(),
+            CrossInTray::new(),
+            Bukin6::new(),
+            Trefethen::new(),
+        ]
+    };
+    ($check:ident; $($landscape:expr),+ $(,)?) => {$(
+        $check(stringify!($landscape), &$landscape, 2);
     )+};
 }
 
 #[test]
 fn every_nd_landscape_checks_the_length_of_its_point() {
-    assert_each_checks_point_length![
-        Sphere::new(3).expect("valid dim") => 3,
-        Ackley::new(3).expect("valid dim") => 3,
-        Rastrigin::new(3).expect("valid dim") => 3,
-        Rosenbrock::new(3).expect("valid dim") => 3,
-        Griewank::new(3).expect("valid dim") => 3,
-        Schwefel::new(3).expect("valid dim") => 3,
-        Michalewicz::new(3).expect("valid dim") => 3,
-        Penalized1::new(3).expect("valid dim") => 3,
-        LunacekBiRastrigin::new(3).expect("valid dim") => 3,
-        Needle::new(3).expect("valid dim") => 3,
-        Eggholder::new(3).expect("valid dim") => 3,
-        Alpine1::new(3).expect("valid dim") => 3,
-        RosenbrockFlat::new(3).expect("valid dim") => 3,
-        Deb1::new(2).expect("valid dim") => 2,
-        ConcatenatedTrap::new(2, 2).expect("valid block shape") => 4,
-    ];
+    each_nd_landscape!(assert_checks_point_length);
 }
 
 #[test]
 fn every_2d_landscape_checks_the_length_of_its_point() {
-    assert_each_checks_point_length![
-        Branin::new() => 2,
-        Himmelblau::new() => 2,
-        SixHumpCamel::new() => 2,
-        Easom::new() => 2,
-        GoldsteinPrice::new() => 2,
-        CrossInTray::new() => 2,
-        Bukin6::new() => 2,
-        Trefethen::new() => 2,
-    ];
+    each_2d_landscape!(assert_checks_point_length);
+}
+
+#[test]
+fn every_nd_landscape_gives_nan_for_a_nan_coordinate() {
+    each_nd_landscape!(assert_nan_coordinate_gives_nan);
+}
+
+#[test]
+fn every_2d_landscape_gives_nan_for_a_nan_coordinate() {
+    each_2d_landscape!(assert_nan_coordinate_gives_nan);
 }

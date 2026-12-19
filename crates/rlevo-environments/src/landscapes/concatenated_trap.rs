@@ -2,7 +2,8 @@
 //!
 //! The genome is `$\text{num\_blocks} \cdot \text{block\_size}$` binary genes, partitioned into
 //! contiguous, non-overlapping blocks of `k = block_size` bits each. Genes are interpreted as bits
-//! via a `>= 0.5` threshold. Each block contributes a cost that depends only on its *unitation* `u`
+//! via a `>= 0.5` threshold; a `NaN` gene is no bit, and the cost of a genome that has one is `NaN`.
+//! Each block contributes a cost that depends only on its *unitation* `u`
 //! (the number of 1-bits in the block), and the total objective is the sum across blocks:
 //!
 //! ```math
@@ -140,11 +141,17 @@ impl Landscape for ConcatenatedTrap {
     /// all-ones, else `u + 1` for unitation `u`) is summed. Lower is better;
     /// the all-ones genome scores `0`.
     ///
+    /// Returns `NaN` if any gene is `NaN`: the threshold is false for it, so
+    /// it would otherwise read as a 0-bit and score as a valid genome.
+    ///
     /// # Panics
     ///
     /// Panics if `x.len() != self.dim()`.
     fn evaluate(&self, x: &[f64]) -> f64 {
         assert_eq!(x.len(), self.dim(), "input dimension mismatch");
+        if x.iter().any(|gene| gene.is_nan()) {
+            return f64::NAN;
+        }
         let total: usize = x
             .chunks_exact(self.block_size)
             .map(|block| {
@@ -269,6 +276,28 @@ mod tests {
             block.evaluate(&a) + block.evaluate(&b),
             epsilon = 1e-6,
         );
+    }
+
+    /// `NaN >= 0.5` is false, so a `NaN` gene read as a 0-bit and the genome
+    /// scored as a valid one.
+    #[test]
+    fn a_nan_gene_gives_nan() {
+        let trap = ConcatenatedTrap::new(2, 2).expect("valid block shape");
+        for fill in [0.0, 1.0] {
+            for at in 0..trap.dim() {
+                let mut x = vec![fill; trap.dim()];
+                x[at] = f64::NAN;
+                assert!(trap.evaluate(&x).is_nan(), "f({x:?}) must be NaN");
+            }
+        }
+    }
+
+    /// An infinite gene is on one side of the threshold, so it is a bit.
+    #[test]
+    fn an_infinite_gene_is_a_bit() {
+        let trap = ConcatenatedTrap::new(1, 2).expect("valid block shape");
+        assert_relative_eq!(trap.evaluate(&[f64::INFINITY, 1.0]), 0.0);
+        assert_relative_eq!(trap.evaluate(&[f64::NEG_INFINITY, 0.0]), 1.0);
     }
 
     #[test]
