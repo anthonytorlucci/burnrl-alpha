@@ -42,10 +42,10 @@ use crate::algorithms::ppg::losses::policy_kl_categorical;
 use crate::algorithms::ppg::ppg_config::PpgConfig;
 use crate::algorithms::ppg::ppg_policy::PpgAuxValueHead;
 use crate::algorithms::ppo::losses::{
-    approx_kl, clip_fraction, clipped_surrogate, clipped_value_loss, normalize_advantages,
+    approx_kl, clip_fraction, clipped_surrogate_loss, clipped_value_loss, normalize_advantages,
     unclipped_value_loss,
 };
-use crate::algorithms::ppo::ppo_agent::{ActOutcome, PpoUpdateStats};
+use crate::algorithms::ppo::ppo_agent::{ActOutcome, ONE_CHUNK, PpoUpdateStats};
 use crate::algorithms::ppo::ppo_config::annealed_learning_rate;
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
@@ -876,14 +876,20 @@ where
                 // so a panic in the forward/loss/backward region leaves the
                 // slot intact.
                 let eval = self.policy().evaluate(obs_batch.clone(), actions);
-                let pg =
-                    clipped_surrogate(eval.log_prob.clone(), old_lp.clone(), advs, cfg.clip_coef);
+                let pg = clipped_surrogate_loss(
+                    eval.log_prob.clone(),
+                    old_lp.clone(),
+                    advs,
+                    cfg.clip_coef,
+                )
+                .expect(ONE_CHUNK);
                 let entropy_mean = eval.entropy.mean();
                 let policy_loss = pg.clone() - entropy_mean.clone().mul_scalar(cfg.entropy_coef);
                 let policy_loss_val = policy_loss.clone().into_scalar::<f32>();
 
-                let kl = approx_kl(eval.log_prob.clone(), old_lp.clone());
-                let cf = clip_fraction(eval.log_prob.clone(), old_lp, cfg.clip_coef);
+                let kl = approx_kl(eval.log_prob.clone(), old_lp.clone()).expect(ONE_CHUNK);
+                let cf =
+                    clip_fraction(eval.log_prob.clone(), old_lp, cfg.clip_coef).expect(ONE_CHUNK);
                 kl_sum += kl;
                 kl_count += 1;
 
@@ -906,7 +912,8 @@ where
                     clipped_value_loss(new_v, old_v, returns, cfg.clip_coef)
                 } else {
                     unclipped_value_loss(new_v, returns)
-                };
+                }
+                .expect(ONE_CHUNK);
                 let v_loss_scaled = v_loss.clone().mul_scalar(cfg.value_coef);
                 let v_loss_val = v_loss.into_scalar::<f32>();
                 // ADR 0056: same guard type for the value site, counted
@@ -1075,7 +1082,7 @@ where
                 // Main value-net update. As in the policy phase, all fallible
                 // work runs on a borrow ahead of `step_with`.
                 let new_v = self.value().forward(obs_t.clone());
-                let v_loss = unclipped_value_loss(new_v, returns_t.clone());
+                let v_loss = unclipped_value_loss(new_v, returns_t.clone()).expect(ONE_CHUNK);
                 let v_loss_val = v_loss.clone().into_scalar::<f32>();
                 // ADR 0056: skip backward + step on a non-finite
                 // main-value loss; exclude it from the reported mean.
@@ -1090,9 +1097,13 @@ where
 
                 // Policy-net update: aux-value MSE + `$\beta$` `$\cdot$` KL distillation.
                 let aux_v_pred = PpgAuxValueHead::aux_value(self.policy(), obs_t.clone());
-                let aux_v_loss = unclipped_value_loss(aux_v_pred, returns_t);
+                let aux_v_loss = unclipped_value_loss(aux_v_pred, returns_t).expect(ONE_CHUNK);
                 let new_logits = PpgAuxValueHead::logits(self.policy(), obs_t);
-                let kl = policy_kl_categorical(old_logits_t, new_logits);
+                // Both come from this head: the old logits were read from it
+                // at `num_actions` a row when the phase began, and are
+                // gathered here for the rows of this chunk.
+                let kl = policy_kl_categorical(old_logits_t, new_logits)
+                    .expect("old and new logits are one head's, over one chunk");
                 let aux_v_loss_val = aux_v_loss.clone().into_scalar::<f32>();
                 let kl_val = kl.clone().into_scalar::<f32>();
                 let total = aux_v_loss + kl.mul_scalar(cfg.beta_clone);

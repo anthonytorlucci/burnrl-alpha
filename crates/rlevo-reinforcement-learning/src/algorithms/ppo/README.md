@@ -38,7 +38,7 @@ critical subset):
 | 4 | Linear LR annealing | `ppo_config::annealed_learning_rate` |
 | 5 | GAE advantages | `rollout::compute_gae` |
 | 6 | Batch-level advantage normalization | `losses::normalize_advantages` |
-| 7 | Clipped surrogate objective | `losses::clipped_surrogate` |
+| 7 | Clipped surrogate objective | `losses::clipped_surrogate_loss` |
 | 8 | Clipped value loss | `losses::clipped_value_loss` |
 | 9 | Entropy bonus | `ppo_agent::PpoAgent::update` |
 | 12 | Separate policy / value networks | `PpoAgent` fields |
