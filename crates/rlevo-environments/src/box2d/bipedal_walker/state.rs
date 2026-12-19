@@ -230,4 +230,59 @@ mod tests {
             "a non-finite cached observation must invalidate the state"
         );
     }
+
+    /// Every slot of the cached observation is read, and each of the three
+    /// non-finite values is refused in each: a check narrowed to some slots,
+    /// or to `NaN` alone, fails here.
+    #[test]
+    fn is_valid_false_on_a_non_finite_value_in_any_slot() {
+        let state = reset_state();
+        let finite = state.last_obs.values;
+        for slot in 0..finite.len() {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut values = finite;
+                values[slot] = bad;
+                let mut state = state.clone();
+                state.last_obs = BipedalWalkerObservation::new(values);
+                assert!(!state.is_valid(), "slot {slot} holding {bad}");
+            }
+            // The largest finite values are finite.
+            for extreme in [f32::MAX, f32::MIN] {
+                let mut values = finite;
+                values[slot] = extreme;
+                let mut state = state.clone();
+                state.last_obs = BipedalWalkerObservation::new(values);
+                assert!(state.is_valid(), "slot {slot} holding {extreme}");
+            }
+        }
+    }
+
+    /// Each of the nine handles is read: one left as the placeholder the
+    /// build starts from makes the state invalid.
+    #[test]
+    fn is_valid_false_on_any_one_invalid_handle() {
+        let bodies: [fn(&mut BipedalWalkerState) -> &mut RigidBodyHandle; 5] = [
+            |s| &mut s.hull_handle,
+            |s| &mut s.leg1_upper_handle,
+            |s| &mut s.leg1_lower_handle,
+            |s| &mut s.leg2_upper_handle,
+            |s| &mut s.leg2_lower_handle,
+        ];
+        let joints: [fn(&mut BipedalWalkerState) -> &mut ImpulseJointHandle; 4] = [
+            |s| &mut s.hip1_joint,
+            |s| &mut s.knee1_joint,
+            |s| &mut s.hip2_joint,
+            |s| &mut s.knee2_joint,
+        ];
+        for (i, body) in bodies.iter().enumerate() {
+            let mut state = reset_state();
+            *body(&mut state) = RigidBodyHandle::invalid();
+            assert!(!state.is_valid(), "body {i}");
+        }
+        for (i, joint) in joints.iter().enumerate() {
+            let mut state = reset_state();
+            *joint(&mut state) = ImpulseJointHandle::invalid();
+            assert!(!state.is_valid(), "joint {i}");
+        }
+    }
 }
