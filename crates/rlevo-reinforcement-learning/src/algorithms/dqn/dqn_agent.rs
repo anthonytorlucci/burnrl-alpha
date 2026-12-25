@@ -80,6 +80,10 @@ where
     A: DiscreteAction,
 {
     policy_net: Slot<M>,
+    /// Plain-device snapshot of `policy_net`, refreshed after every applied
+    /// gradient step. Serves greedy action selection, double-Q action choice,
+    /// and target Polyak updates without building an autodiff graph.
+    policy_snapshot: M,
     target_net: M,
     optimizer: ModuleOptimizer,
     buffer: ReplayKind<DiscreteTransition<O>>,
@@ -209,7 +213,8 @@ where
         let device = device.autodiff();
         let plain_device = device.clone().without_autodiff();
         let policy_net = policy_net.train();
-        let target_net = policy_net.valid();
+        let policy_snapshot = policy_net.valid();
+        let target_net = policy_snapshot.clone();
         let adam = config.optimizer.clone();
         let optimizer = match &config.clip_grad {
             Some(clip) => adam.with_grad_clipping(Some(clip.clone())).init(),
@@ -225,6 +230,7 @@ where
         Ok(Self {
             training: true,
             policy_net: Slot::new(policy_net),
+            policy_snapshot,
             target_net,
             optimizer,
             buffer,
@@ -417,38 +423,17 @@ where
     /// Panics if the policy network was lost to a panic inside an earlier
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// [`Slot`].
-    // Action indices only. `argmax` yields a non-negative index below
-    // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
-    // sign; where an index round-trips through f32 it stays far below the 2^24
-    // exact-integer limit. `from_index` bounds-checks on the way back.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn act_greedy(&self, obs: &O) -> A {
-        // Function-local scratch, deliberately: `act_greedy` takes `&self` and
-        // so cannot use the `obs_scratch` field `remember` uses. Sharing one
-        // buffer through a `RefCell` or a `Mutex` is NOT the fix — agents must
-        // stay `Sync` for the evolution layer's parallel evaluation, and a
-        // `RefCell` would forfeit exactly that. The known, accepted cost is one
-        // `Vec` allocation per call, and only for f32 feature-vector
-        // observations (<= 24 elements anywhere in this workspace): the four
-        // integer-backed image observation types override `row_is_finite` and
-        // never touch `scratch`, so for them this `Vec` is never allocated into
-        // (ADR 0067 §Decision 2).
-        let mut scratch = Vec::new();
-        self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        let q_values: Tensor<2> = self.policy().forward(batched);
-        let idx = q_values.argmax(1).into_scalar::<i64>();
-        A::from_index(idx as usize)
+        let _ = self.policy();
+        self.act_greedy_with(&self.policy_snapshot, obs)
     }
 
     /// Snapshots the policy network without autodiff ([`valid`](burn::module::Module::valid)).
     ///
     /// Returns a frozen inference handle for use with
-    /// [`act_greedy_with`](Self::act_greedy_with). Action selection never needs
-    /// gradients, so running it on the plain device avoids the per-call
-    /// autodiff graph construction that `act_greedy`
-    /// incurs. Snapshot once after training, then reuse across many steps —
-    /// the snapshot goes stale if the policy is updated again.
+    /// [`act_greedy_with`](Self::act_greedy_with). Snapshot once after
+    /// training, then reuse across many steps — the snapshot goes stale if the
+    /// policy is updated again.
     ///
     /// # Panics
     ///
@@ -456,14 +441,16 @@ where
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
     pub fn inference_net(&self) -> M {
-        self.policy().valid()
+        let _ = self.policy();
+        self.policy_snapshot.clone()
     }
 
     /// Greedy action selection against a pre-snapshotted plain-device network.
     ///
-    /// Equivalent to `act_greedy` but runs on the
-    /// plain device via [`inference_net`](Self::inference_net), which
-    /// is dramatically cheaper for repeated single-observation inference.
+    /// Equivalent to `act_greedy`, evaluated against a caller-held frozen
+    /// snapshot from [`inference_net`](Self::inference_net). `act_greedy`
+    /// itself also runs on the plain device via the agent's cached snapshot
+    /// (ADR 0117).
     ///
     /// # Non-finite observations
     ///
@@ -805,7 +792,7 @@ where
         // --- Target ---
         let next_q_target_inner: Tensor<2> = self.target_net.forward(next_tensor_inner.clone());
         let next_q_max_inner: Tensor<1> = if self.config.double_q {
-            let next_q_policy_inner: Tensor<2> = self.policy().valid().forward(next_tensor_inner);
+            let next_q_policy_inner: Tensor<2> = self.policy_snapshot.forward(next_tensor_inner);
             let next_actions: Tensor<2, Int> = next_q_policy_inner.argmax(1);
             next_q_target_inner
                 .gather(1, next_actions)
@@ -859,6 +846,7 @@ where
         let grads = GradientsParams::from_grads(grads, self.policy());
         self.policy_net
             .step_with(&mut self.optimizer, self.config.learning_rate, grads);
+        self.policy_snapshot = self.policy().valid();
 
         // One target-update mechanism, gated on gradient updates (ADR 0058 / 0059). `fires_at`
         // yields the `$\tau$` to apply on this update, or `None`. A hard copy is the degenerate
@@ -868,7 +856,7 @@ where
             // value, so on `Err` the `?` returns before this reassignment and
             // the field keeps its prior weights — no silent hard-sync (the
             // invariant now holds via early return, and equally for a panic).
-            self.target_net = polyak_update(&self.policy().valid(), self.target_net.clone(), tau)?;
+            self.target_net = polyak_update(&self.policy_snapshot, self.target_net.clone(), tau)?;
         }
 
         // PER priority writeback (Schaul Alg. 1 lines 11-12): the DQN priority signal is the
@@ -1225,6 +1213,7 @@ mod tests {
 
         // Poison a *clone* of the live policy so its `ParamId`s are preserved.
         let poisoned = agent.policy().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy_net = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(0);
@@ -1274,6 +1263,7 @@ mod tests {
 
         // Poison a *clone* of the live policy so its `ParamId`s are preserved.
         let poisoned = agent.policy().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy_net = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(0);
@@ -1471,6 +1461,7 @@ mod tests {
 
         // Poison a *clone* of the live policy so its `ParamId`s are preserved.
         let poisoned = agent.policy().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy_net = Slot::new(poisoned);
         assert!(
             agent
@@ -1500,6 +1491,7 @@ mod tests {
         );
 
         // Restore a healthy policy; the next attempt is update 2, which fires.
+        agent.policy_snapshot = healthy_policy.valid();
         agent.policy_net = Slot::new(healthy_policy);
         agent
             .learn_step(&mut rng)
@@ -1826,14 +1818,19 @@ mod tests {
             params_are_plain(agent.target_net()),
             "the target starts plain"
         );
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "the policy snapshot starts plain"
+        );
         // Element-wise: this fixture's equal weights make a summed checksum
         // cancel (see `weights`).
-        let before = weights(agent.target_net());
+        let target_before = weights(agent.target_net());
+        let snapshot_before = weights(&agent.policy_snapshot);
         let mut rng = StdRng::seed_from_u64(0);
         agent.learn_step(&mut rng).expect("learn").expect("a step");
         assert_ne!(
             weights(agent.target_net()),
-            before,
+            target_before,
             "precondition: the Polyak update ran"
         );
         assert!(
@@ -1841,8 +1838,82 @@ mod tests {
             "the Polyak update leaves the target plain"
         );
         assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "the refreshed policy snapshot stays plain"
+        );
+        assert_ne!(
+            weights(&agent.policy_snapshot),
+            snapshot_before,
+            "the policy snapshot must refresh after a gradient step"
+        );
+        assert_eq!(
+            weights(&agent.policy_snapshot),
+            weights(&agent.policy().valid()),
+            "the cached policy snapshot must match the live policy weights"
+        );
+        assert!(
             params_are_plain(&agent.inference_net()),
             "`inference_net` is a plain snapshot"
+        );
+    }
+
+    #[test]
+    fn test_dqn_agent_act_greedy_uses_plain_device_without_autodiff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Module, Debug)]
+        struct TestPlainAssertNet {
+            inner: TestNet,
+            #[module(skip)]
+            require_plain: Arc<AtomicBool>,
+            #[module(skip)]
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl DqnModel<2> for TestPlainAssertNet {
+            fn forward(&self, observations: Tensor<2>) -> Tensor<2> {
+                if self.require_plain.load(Ordering::Relaxed) {
+                    assert!(
+                        !observations.device().is_autodiff(),
+                        "DQN greedy inference must run on the plain device without autodiff"
+                    );
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.forward(observations)
+            }
+        }
+
+        let device = Device::flex();
+        let require_plain = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let net = TestPlainAssertNet {
+            inner: TestNet::constant(&device, 1.0),
+            require_plain: Arc::clone(&require_plain),
+            calls: Arc::clone(&calls),
+        };
+        let mut agent = DqnAgent::<TestPlainAssertNet, TestObs, TestAction, 2>::new(
+            net,
+            DqnTrainingConfig::default(),
+            device,
+        )
+        .expect("valid config");
+        agent.set_training(false);
+
+        require_plain.store(true, Ordering::Relaxed);
+        let obs = TestObs([0.5, -0.25]);
+        let mut rng = StdRng::seed_from_u64(0);
+        let act_eval = agent.act(&obs, &mut rng);
+        let snap = agent.inference_net();
+        let act_with = agent.act_greedy_with(&snap, &obs);
+        assert_eq!(
+            act_eval, act_with,
+            "eval act must agree with act_greedy_with"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "both act and act_greedy_with must run one forward pass"
         );
     }
 }

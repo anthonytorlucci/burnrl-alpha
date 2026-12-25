@@ -114,6 +114,10 @@ where
     A: BoundedAction,
 {
     actor: Slot<Actor>,
+    /// Plain-device snapshot of `actor`, refreshed after every applied actor
+    /// gradient step. Serves action selection, `inference_net`, and target
+    /// Polyak updates without building an autodiff graph.
+    actor_snapshot: Actor,
     target_actor: Actor,
     critic_1: Slot<Critic>,
     critic_2: Slot<Critic>,
@@ -252,7 +256,8 @@ where
         let actor = actor.train();
         let critic_1 = critic_1.train();
         let critic_2 = critic_2.train();
-        let target_actor = actor.valid();
+        let actor_snapshot = actor.valid();
+        let target_actor = actor_snapshot.clone();
         let target_critic_1 = critic_1.valid();
         let target_critic_2 = critic_2.valid();
         let adam = config.optimizer.clone();
@@ -279,6 +284,7 @@ where
         Ok(Self {
             training: true,
             actor: Slot::new(actor),
+            actor_snapshot,
             target_actor,
             critic_1: Slot::new(critic_1),
             critic_2: Slot::new(critic_2),
@@ -510,11 +516,12 @@ where
         // feature-vector observations (`$\leq 24$` elements in this workspace). The four
         // integer-backed observation types override `row_is_finite` without touching `scratch`, so
         // this `Vec` is never allocated into for them (ADR 0067, Decision 2).
+        let _ = self.actor.get();
         let mut scratch: Vec<f32> = Vec::new();
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
 
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        let raw: Tensor<2> = self.actor.get().forward(batched);
+        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
+        let raw: Tensor<2> = self.actor_snapshot.forward(batched);
         let data = raw.into_data().convert::<f32>();
         let slice = data.as_slice::<f32>().expect("actor output is f32");
         let mean: Vec<f32> = slice.iter().take(A::COMPONENTS).copied().collect();
@@ -543,15 +550,16 @@ where
     /// actor optimizer step (see the type-level docs); the agent must then be
     /// rebuilt.
     pub fn inference_net(&self) -> Actor {
-        self.actor.get().valid()
+        let _ = self.actor.get();
+        self.actor_snapshot.clone()
     }
 
     /// Deterministic action against a pre-snapshotted inner actor.
     ///
     /// Equivalent to `act(obs, false, _)` (the unnoised, bound-clipped policy
-    /// mean) but runs on the plain device via
-    /// [`inference_net`](Self::inference_net), avoiding the per-call autodiff
-    /// graph construction that [`act`](Self::act) incurs.
+    /// mean) evaluated against a caller-held frozen snapshot from
+    /// [`inference_net`](Self::inference_net). [`act`](Self::act) itself also
+    /// runs on the plain device via the agent's cached snapshot (ADR 0117).
     ///
     /// # Behavior on a non-finite observation
     ///
@@ -1001,6 +1009,7 @@ where
                 let actor_grads = GradientsParams::from_grads(grads, self.actor.get());
                 self.actor
                     .step_with(&mut self.actor_opt, self.config.actor_lr, actor_grads);
+                self.actor_snapshot = self.actor.get().valid();
 
                 self.last_actor_loss = actor_loss_value;
                 actor_loss_opt = Some(actor_loss_value);
@@ -1033,8 +1042,11 @@ where
         // live network (the invariant now holds via early return, and equally
         // for a panic).
         if let Some(tau) = self.config.target_update.fires_at(self.critic_updates) {
+            // Poison check for critic-only steps where `policy_frequency` did
+            // not fire (ADR 0058 / `Slot::get` contract).
+            let _ = self.actor.get();
             self.target_actor =
-                polyak_update(&self.actor.get().valid(), self.target_actor.clone(), tau)?;
+                polyak_update(&self.actor_snapshot, self.target_actor.clone(), tau)?;
             self.target_critic_1 = polyak_update(
                 &self.critic_1.get().valid(),
                 self.target_critic_1.clone(),
@@ -2082,18 +2094,40 @@ mod tests {
             assert!(params_are_plain(net), "{name} starts plain");
         }
         assert!(
+            params_are_plain(&agent.actor_snapshot),
+            "the actor snapshot starts plain"
+        );
+        assert!(
             params_are_plain(&agent.target_actor),
             "the target actor starts plain"
         );
         // Compared value by value: a sum can stay put while every parameter
-        // moves (see `param_checksum`).
-        let before = crate::algorithms::shared::param_values(&agent.target_critic_1);
+        // moves (see `param_checksum`). Run `policy_frequency` steps so the
+        // actor update and snapshot refresh fire as well as the critic updates.
+        let before_critic = crate::algorithms::shared::param_values(&agent.target_critic_1);
+        let before_snapshot = crate::algorithms::shared::param_values(&agent.actor_snapshot);
         let mut rng = StdRng::seed_from_u64(0);
-        agent.learn_step(&mut rng).expect("learn").expect("a step");
+        for _ in 0..agent.config.policy_frequency {
+            agent.learn_step(&mut rng).expect("learn").expect("a step");
+        }
         assert_ne!(
             crate::algorithms::shared::param_values(&agent.target_critic_1),
-            before,
+            before_critic,
             "precondition: the Polyak update ran"
+        );
+        assert!(
+            params_are_plain(&agent.actor_snapshot),
+            "the refreshed actor snapshot stays plain"
+        );
+        assert_ne!(
+            crate::algorithms::shared::param_values(&agent.actor_snapshot),
+            before_snapshot,
+            "the actor snapshot must refresh after an actor update"
+        );
+        assert_eq!(
+            crate::algorithms::shared::param_values(&agent.actor_snapshot),
+            crate::algorithms::shared::param_values(&agent.actor.get().valid()),
+            "the cached actor snapshot must match the live actor weights"
         );
         for (net, name) in [
             (&agent.target_critic_1, "target critic 1"),
@@ -2111,6 +2145,77 @@ mod tests {
         assert!(
             params_are_plain(&agent.inference_net()),
             "`inference_net` is a plain snapshot"
+        );
+    }
+
+    #[test]
+    fn test_td3_agent_select_uses_plain_device_without_autodiff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Module, Debug)]
+        struct TestPlainAssertActor {
+            inner: MlpActor,
+            #[module(skip)]
+            require_plain: Arc<AtomicBool>,
+            #[module(skip)]
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl DeterministicPolicy<2> for TestPlainAssertActor {
+            fn forward(&self, obs: Tensor<2>) -> Tensor<2> {
+                if self.require_plain.load(Ordering::Relaxed) {
+                    assert!(
+                        !obs.device().is_autodiff(),
+                        "TD3 act must run on the plain device without autodiff"
+                    );
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.forward(obs)
+            }
+        }
+
+        let device = Device::flex();
+        let require_plain = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let actor = TestPlainAssertActor {
+            inner: tiny_actor(&device),
+            require_plain: Arc::clone(&require_plain),
+            calls: Arc::clone(&calls),
+        };
+        let critic_1 = tiny_critic(&device);
+        let critic_2 = tiny_critic(&device);
+        let config = Td3TrainingConfig {
+            learning_starts: 0,
+            ..Default::default()
+        };
+        let mut agent = Td3Agent::<
+            TestPlainAssertActor,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(actor, critic_1, critic_2, config, device)
+        .expect("valid config");
+
+        require_plain.store(true, Ordering::Relaxed);
+        let obs = make_obs(0.4, -0.3);
+        let mut rng = StdRng::seed_from_u64(0);
+        let _train_act = agent.act(&obs, &mut rng);
+        agent.set_training(false);
+        let eval_act = agent.act(&obs, &mut rng);
+        let snap = agent.inference_net();
+        let act_with = agent.act_with(&snap, &obs);
+        assert!(
+            (eval_act.as_slice()[0] - act_with.as_slice()[0]).abs() < 1e-6,
+            "eval act ({:?}) must match act_with ({:?})",
+            eval_act.as_slice(),
+            act_with.as_slice()
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "train act, eval act, and act_with must each run one plain forward"
         );
     }
 }

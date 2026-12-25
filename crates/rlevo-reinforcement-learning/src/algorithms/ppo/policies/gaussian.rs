@@ -446,8 +446,9 @@ impl TanhGaussianPolicyHead {
     }
 
     /// The `$\log \sigma$` used by *every* density computation: the learned parameter
-    /// clamped to `[log_std_min, log_std_max]` and broadcast from `(A,)` to
-    /// `(batch, A)`.
+    /// clamped to `[log_std_min, log_std_max]` and shaped `(1, A)` so downstream
+    /// elementwise ops broadcast across the batch without materialising a
+    /// `(batch, A)` copy.
     ///
     /// Sampling and log-prob evaluation must both go through this. If one path
     /// clamped and the other did not, the sample's stored log-probability and
@@ -459,9 +460,9 @@ impl TanhGaussianPolicyHead {
     /// a clamp that turned it into `log_std_min` would give that dimension a
     /// finite, plausible `$\sigma$` in sampling and evaluation alike, with nothing
     /// downstream to disagree.
-    fn clamped_log_std(&self, batch: usize) -> Tensor<2> {
+    fn clamped_log_std(&self) -> Tensor<2> {
         let row: Tensor<2> = self.log_std.val().unsqueeze_dim::<2>(0);
-        clamp_preserving_nan(row.repeat_dim(0, batch), self.log_std_min, self.log_std_max)
+        clamp_preserving_nan(row, self.log_std_min, self.log_std_max)
     }
 
     /// Reads the raw `$\log \sigma$` vector to the host, warns **once per bound** if it
@@ -629,17 +630,20 @@ impl TanhGaussianPolicyHead {
         self.clamp_warned.above.load(Ordering::Relaxed)
     }
 
-    /// Computes per-row Gaussian log-prob and entropy of `z` under the
-    /// current policy (no tanh Jacobian; it cancels in the PPO ratio).
-    fn log_prob_entropy(&self, obs: Tensor<2>, z: Tensor<2>) -> LogProbEntropy {
+    /// Computes per-row Gaussian log-prob and entropy of `z` from precomputed
+    /// `mean` `(batch, A)`, `log_std` `(1, A)`, and `std` `(1, A)` (no tanh
+    /// Jacobian; it cancels in the PPO ratio).
+    fn log_prob_entropy_from_params(
+        mean: Tensor<2>,
+        log_std: Tensor<2>,
+        std: Tensor<2>,
+        z: Tensor<2>,
+    ) -> LogProbEntropy {
         let [batch, _] = z.dims();
-        let mean = self.mean(obs);
-        let log_std = self.clamped_log_std(batch);
-        let std = log_std.clone().exp();
 
         // `$\log N(z\mid \mu, \sigma) = -0.5((z-\mu)/\sigma)^2 - \log\sigma - 0.5\log 2\pi$`
         let centered = z - mean;
-        let scaled = centered.clone() / std.clone();
+        let scaled = centered / std;
         let scaled_sq = scaled.clone() * scaled;
         let log_2pi = (2.0_f32 * std::f32::consts::PI).ln();
         let per_dim: Tensor<2> = scaled_sq.mul_scalar(-0.5) - log_std.clone() - log_2pi * 0.5;
@@ -647,10 +651,26 @@ impl TanhGaussianPolicyHead {
         let log_prob = per_dim.sum_dim(1).squeeze_dim::<1>(1);
 
         // Gaussian entropy per dim: `$0.5\log(2\pi e) + \log\sigma$`.
+        // `log_std` is `(1, action_dim)`, so reduce once and expand the `(1,)`
+        // scalar across the batch.
         let log_2pi_e = log_2pi + 1.0;
         let entropy_per_dim = log_std + log_2pi_e * 0.5;
-        let entropy = entropy_per_dim.sum_dim(1).squeeze_dim::<1>(1);
+        let entropy_1 = entropy_per_dim.sum_dim(1).squeeze_dim::<1>(1);
+        let entropy = if batch == 1 {
+            entropy_1
+        } else {
+            entropy_1.repeat_dim(0, batch)
+        };
         LogProbEntropy { log_prob, entropy }
+    }
+
+    /// Computes per-row Gaussian log-prob and entropy of `z` under the
+    /// current policy (no tanh Jacobian; it cancels in the PPO ratio).
+    fn log_prob_entropy(&self, obs: Tensor<2>, z: Tensor<2>) -> LogProbEntropy {
+        let mean = self.mean(obs);
+        let log_std = self.clamped_log_std();
+        let std = log_std.clone().exp();
+        Self::log_prob_entropy_from_params(mean, log_std, std, z)
     }
 }
 
@@ -669,10 +689,6 @@ impl PpoPolicy<2> for TanhGaussianPolicyHead {
     /// `z` is stored in the rollout buffer, not the tanh-squashed env action
     /// `$a = \text{scale} \cdot \tanh(z)$`. See the module-level note on why the tanh Jacobian is
     /// omitted.
-    // `rand`'s standard-normal sampler yields f64; the tensor being filled is f32.
-    // Narrowing to the tensor's own dtype is the intent, and the sample is finite
-    // by construction.
-    #[allow(clippy::cast_possible_truncation)]
     fn sample_with_logprob(
         &self,
         obs: Tensor<2>,
@@ -682,22 +698,21 @@ impl PpoPolicy<2> for TanhGaussianPolicyHead {
         let [batch, _] = obs.dims();
         let action_dim = self.action_dim;
 
-        // Draw `$\epsilon$` ~ N(0, 1) on CPU for reproducibility.
-        let mut eps_vec: Vec<f32> = Vec::with_capacity(batch * action_dim);
+        // Draw `$\epsilon$` ~ N(0, 1) directly as `f32` on CPU for reproducibility.
         let normal = StandardNormal;
-        for _ in 0..(batch * action_dim) {
-            let x: f64 = normal.sample(rng);
-            eps_vec.push(x as f32);
-        }
+        let eps_vec: Vec<f32> = (0..(batch * action_dim))
+            .map(|_| normal.sample(rng))
+            .collect();
         let eps: Tensor<2> =
             Tensor::from_data(TensorData::new(eps_vec, vec![batch, action_dim]), &device);
 
-        let mean = self.mean(obs.clone());
-        let std = self.clamped_log_std(batch).exp();
+        let mean = self.mean(obs);
+        let log_std = self.clamped_log_std();
+        let std = log_std.clone().exp();
         // `$z = \mu + \sigma\epsilon$`
-        let z = mean + std * eps;
+        let z = mean.clone() + std.clone() * eps;
 
-        let lp_ent = self.log_prob_entropy(obs, z.clone());
+        let lp_ent = Self::log_prob_entropy_from_params(mean, log_std, std, z.clone());
         PolicyOutput {
             action: z,
             log_prob: lp_ent.log_prob,
@@ -719,11 +734,14 @@ impl PpoPolicy<2> for TanhGaussianPolicyHead {
     /// (`$\text{scale} \cdot \tanh(z)$`) is produced separately by
     /// [`raw_to_env_row`](Self::raw_to_env_row).
     fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
-        let data = action.clone().into_data().convert::<f32>();
-        let slice = data.as_slice::<f32>().expect("gaussian action is f32");
         let [_, action_dim] = action.dims();
-        let start = row * action_dim;
-        slice[start..start + action_dim].to_vec()
+        action
+            .clone()
+            .slice([row..row + 1, 0..action_dim])
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("gaussian action is f32")
     }
 
     /// Rebuilds a `(n_rows, action_dim)` tensor from row-major pre-squash
@@ -1690,17 +1708,20 @@ mod tests {
         );
 
         let clamped = head
-            .clamped_log_std(3)
+            .clamped_log_std()
             .into_data()
             .convert::<f32>()
             .try_into_vec::<f32>()
             .expect("f32 host read");
-        for row in clamped.chunks(2) {
-            assert!(
-                (row[0] - 0.5).abs() < f32::EPSILON && row[1].is_nan(),
-                "{row:?}"
-            );
-        }
+        assert_eq!(
+            clamped.len(),
+            2,
+            "clamped_log_std must preserve both action dimensions"
+        );
+        assert!(
+            (clamped[0] - 0.5).abs() < f32::EPSILON && clamped[1].is_nan(),
+            "{clamped:?}"
+        );
     }
 
     /// A `log_std` inside the bounds must stay silent — the warning is reserved
@@ -2088,5 +2109,180 @@ mod tests {
             "the latch is shared, not copied: a warning fired after the snapshot \
              must still silence it"
         );
+    }
+
+    /// Broadcast `clamped_log_std` (`(1, A)`) must still produce `(batch,)`
+    /// entropy across batch sizes, match `evaluate` from `sample_with_logprob`,
+    /// preserve `log_std` gradients against an explicit `(batch, A)` repeat,
+    /// and slice the requested row in `action_row_from_tensor` (#177, #485).
+    #[test]
+    fn test_ppo_gaussian_policy_broadcast_entropy_shape_grads_and_row_slice() {
+        let device = Device::flex().autodiff();
+        let cfg = TanhGaussianPolicyHeadConfig {
+            obs_dim: 4,
+            hidden: 8,
+            action_dim: 3,
+            log_std_init: -0.25,
+            log_std: Bounds::new(-20.0, 2.0),
+            action_scale: 1.5,
+        };
+        let head = cfg.try_init(&device).expect("valid config");
+
+        for batch in [1_usize, 4, 16] {
+            let obs_vec: Vec<f32> = (0..(batch * 4))
+                .map(|i| f32::from(u8::try_from(i).expect("index fits in u8")) * 0.05 - 0.5)
+                .collect();
+            let obs: Tensor<2> =
+                Tensor::from_data(TensorData::new(obs_vec, vec![batch, 4]), &device);
+            let mut rng = StdRng::seed_from_u64(42 + batch as u64);
+            let sampled = head.sample_with_logprob(obs.clone(), &mut rng);
+            assert_eq!(
+                sampled.entropy.dims(),
+                [batch],
+                "sample_with_logprob entropy must have shape [{batch}]"
+            );
+            assert_eq!(
+                sampled.log_prob.dims(),
+                [batch],
+                "sample_with_logprob log_prob must have shape [{batch}]"
+            );
+
+            let action_detached = sampled.action.clone().detach();
+            let eval = head.evaluate(obs.clone(), action_detached.clone());
+            assert_eq!(
+                eval.entropy.dims(),
+                [batch],
+                "evaluate entropy must have shape [{batch}]"
+            );
+
+            let s_lp = sampled
+                .log_prob
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            let e_lp = eval
+                .log_prob
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            let s_ent = sampled
+                .entropy
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            let e_ent = eval
+                .entropy
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            for i in 0..batch {
+                assert!(
+                    (s_lp[i] - e_lp[i]).abs() < 1e-5,
+                    "batch={batch} row={i}: sample log_prob {} vs eval {}",
+                    s_lp[i],
+                    e_lp[i]
+                );
+                assert!(
+                    (s_ent[i] - e_ent[i]).abs() < 1e-5,
+                    "batch={batch} row={i}: sample entropy {} vs eval {}",
+                    s_ent[i],
+                    e_ent[i]
+                );
+            }
+
+            if batch == 4 {
+                assert_broadcast_grads_and_row_slice(
+                    &head,
+                    obs,
+                    action_detached,
+                    &sampled.action,
+                    eval.log_prob,
+                    eval.entropy,
+                    batch,
+                );
+            }
+        }
+    }
+
+    fn assert_broadcast_grads_and_row_slice(
+        head: &TanhGaussianPolicyHead,
+        obs: Tensor<2>,
+        action_detached: Tensor<2>,
+        sampled_action: &Tensor<2>,
+        eval_log_prob: Tensor<1>,
+        eval_entropy: Tensor<1>,
+        batch: usize,
+    ) {
+        // Verify `log_std` gradient under broadcast matches an explicit
+        // `(batch, action_dim)` repeat reference.
+        let loss_bcast = (eval_log_prob + eval_entropy).mean();
+        let grad_bcast = head
+            .log_std
+            .grad(&loss_bcast.backward())
+            .expect("broadcast log_std grad")
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 grad");
+
+        let mean = head.mean(obs);
+        let log_std_rep = clamp_preserving_nan(
+            head.log_std
+                .val()
+                .unsqueeze_dim::<2>(0)
+                .repeat_dim(0, batch),
+            head.log_std_min,
+            head.log_std_max,
+        );
+        let std_rep = log_std_rep.clone().exp();
+        let scaled = (action_detached - mean) / std_rep;
+        let log_2pi = (2.0_f32 * std::f32::consts::PI).ln();
+        let lp_ref =
+            ((scaled.clone() * scaled).mul_scalar(-0.5) - log_std_rep.clone() - log_2pi * 0.5)
+                .sum_dim(1)
+                .squeeze_dim::<1>(1);
+        let ent_ref = (log_std_rep + f32::midpoint(log_2pi, 1.0))
+            .sum_dim(1)
+            .squeeze_dim::<1>(1);
+        let loss_ref = (lp_ref + ent_ref).mean();
+        let grad_ref = head
+            .log_std
+            .grad(&loss_ref.backward())
+            .expect("repeat log_std grad")
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 grad");
+        for (dim, (g, r)) in grad_bcast.iter().zip(&grad_ref).enumerate() {
+            assert!(
+                (g - r).abs() < 1e-5,
+                "log_std grad dim {dim}: broadcast={g} vs repeat={r}"
+            );
+        }
+
+        // Verify `action_row_from_tensor` slices the requested row.
+        let full = sampled_action
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        for row in 0..batch {
+            let sliced = <TanhGaussianPolicyHead as PpoPolicy<2>>::action_row_from_tensor(
+                sampled_action,
+                row,
+            );
+            assert_eq!(
+                sliced,
+                full[row * 3..(row + 1) * 3],
+                "row {row} slice must match row {row} of the full action tensor"
+            );
+        }
     }
 }
