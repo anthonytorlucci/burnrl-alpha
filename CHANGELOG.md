@@ -679,6 +679,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **PPG policy-phase and update-event parity with PPO**
+  (`rlevo_reinforcement_learning::algorithms::ppg`):
+  `PpgAgent::policy_phase_update` now computes `explained_variance` and
+  first-minibatch `old_approx_kl` (previously hardcoded to `0.0`), and
+  `PpgAgent::log_update` now emits `rl/old_approx_kl`,
+  `rl/explained_variance`, and (when an auxiliary phase runs)
+  `rl/aux_main_value_loss`. `PpgAgent` no longer clones `PpgConfig` or
+  `PpoTrainingConfig` per phase, avoids the single-element `Vec<f32>`
+  allocation on discrete evaluation `Agent::act`, logs a warning when an
+  empty auxiliary buffer is ready, and derives `PartialEq` on
+  `AuxPhaseStats`. `upload_rows` uses a stack-allocated `[usize; BOR]`
+  shape array across all RL agents.
 - **RL inference runs on cached plain-device snapshots without building
   autodiff graphs** (`rlevo_reinforcement_learning::algorithms`): all eight
   RL agents (`DQN`, `C51`, `QR-DQN`, `DDPG`, `TD3`, `SAC`, `PPO`, `PPG`)
