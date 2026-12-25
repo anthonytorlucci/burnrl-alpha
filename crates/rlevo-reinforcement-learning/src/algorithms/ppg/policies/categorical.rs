@@ -99,6 +99,22 @@ impl PpgCategoricalPolicyHead {
         let h = tanh(self.fc1.forward(obs));
         tanh(self.fc2.forward(h))
     }
+
+    /// Deterministic discrete action index — the argmax over policy logits —
+    /// without allocating a single-element `Vec<f32>`.
+    // Action indices only. `argmax` yields a non-negative index in
+    // `0..self.num_actions`, so the i64 -> usize cast cannot wrap or lose a
+    // sign.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn greedy_action_index(&self, obs: Tensor<2>) -> usize {
+        let logits = PpgAuxValueHead::logits(self, obs);
+        let idx: Tensor<2, Int> = logits.argmax(1);
+        let data = idx.into_data().convert::<i64>();
+        let slice = data
+            .as_slice::<i64>()
+            .expect("TensorData::convert::<i64> above guarantees i64 storage");
+        slice[0] as usize
+    }
 }
 
 impl PpgAuxValueHead<2> for PpgCategoricalPolicyHead {
@@ -267,12 +283,7 @@ impl PpoPolicy<2> for PpgCategoricalPolicyHead {
     // exact-integer limit. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_precision_loss)]
     fn deterministic_env_row(&self, obs: Tensor<2>) -> Vec<f32> {
-        // Deterministic action = argmax over logits (the categorical mode).
-        let logits = PpgAuxValueHead::logits(self, obs);
-        let idx: Tensor<2, Int> = logits.argmax(1);
-        let data = idx.into_data().convert::<i64>();
-        let slice = data.as_slice::<i64>().expect("argmax index is i64");
-        vec![slice[0] as f32]
+        vec![self.greedy_action_index(obs) as f32]
     }
 }
 
@@ -733,6 +744,41 @@ mod tests {
                     "{name}[{i}] grad mismatch: fused={x} vs separate={y}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_ppg_policies_categorical_greedy_action_index_selects_argmax_for_each_action() {
+        use burn::module::Param;
+        use burn::tensor::TensorData;
+
+        let device = Device::flex();
+        let mut head: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 4,
+            num_actions: 3,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let obs: Tensor<2> = Tensor::zeros([1, 2], &device);
+
+        for target in 0..3_usize {
+            let mut bias = vec![-10.0_f32; 3];
+            bias[target] = 10.0;
+            head.logits_head.bias = Some(Param::from_tensor(Tensor::from_data(
+                TensorData::new(bias, vec![3]),
+                &device,
+            )));
+            assert_eq!(
+                head.greedy_action_index(obs.clone()),
+                target,
+                "greedy_action_index must select argmax action {target}"
+            );
+            assert_eq!(
+                head.deterministic_env_row(obs.clone()),
+                vec![f32::from(u8::try_from(target).expect("fits in u8"))],
+                "deterministic_env_row must agree with greedy_action_index for action {target}"
+            );
         }
     }
 }

@@ -68,7 +68,7 @@ pub(crate) struct ActOutcome {
 
 /// Summary of one PPO update (across all epochs and minibatches), which the
 /// [`Agent`] impl logs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct PpoUpdateStats {
     /// Mean clipped-surrogate loss across minibatches.
     pub policy_loss: f32,

@@ -370,9 +370,9 @@ pub(crate) fn upload_rows<O: Observation, const BOR: usize>(
 ) -> Tensor<BOR> {
     assert_batch_rank::<O, BOR>();
     debug_assert_eq!(buf.len(), n * row_len::<O>());
-    let mut shape: Vec<usize> = Vec::with_capacity(BOR);
-    shape.push(n);
-    shape.extend_from_slice(O::SHAPE);
+    let mut shape = [0_usize; BOR];
+    shape[0] = n;
+    shape[1..].copy_from_slice(O::SHAPE);
     Tensor::from_data(TensorData::new(buf, shape), device)
 }
 

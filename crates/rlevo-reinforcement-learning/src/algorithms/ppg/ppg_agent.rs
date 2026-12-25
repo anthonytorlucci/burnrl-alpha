@@ -42,8 +42,8 @@ use crate::algorithms::ppg::losses::policy_kl_categorical;
 use crate::algorithms::ppg::ppg_config::PpgConfig;
 use crate::algorithms::ppg::ppg_policy::PpgAuxValueHead;
 use crate::algorithms::ppo::losses::{
-    approx_kl, clip_fraction, clipped_surrogate_loss, clipped_value_loss, normalize_advantages,
-    unclipped_value_loss,
+    approx_kl, clip_fraction, clipped_surrogate_loss, clipped_value_loss, explained_variance,
+    normalize_advantages, old_approx_kl, unclipped_value_loss,
 };
 use crate::algorithms::ppo::ppo_agent::{
     ActOutcome, FINISHED_ROLLOUT, ONE_CHUNK, OPEN_STEP, PpoUpdateStats, ROOM_FOR_A_STEP,
@@ -54,7 +54,7 @@ use crate::algorithms::ppo::ppo_value::PpoValue;
 use crate::algorithms::ppo::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
 
 /// Summary of one auxiliary phase (across `e_aux` epochs and its minibatches).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AuxPhaseStats {
     /// Mean main-value MSE across minibatches.
     pub main_value_loss: f32,
@@ -232,11 +232,12 @@ where
     /// pre-snapshotted network on the plain device — no sampling, no autodiff
     /// graph.
     ///
-    /// Equivalent to `act_greedy` (the categorical mode is the argmax over
-    /// logits, and `raw_to_env_row` is the identity for the discrete head),
-    /// evaluated against a caller-held frozen snapshot from
-    /// [`inference_net`](Self::inference_net). `act_greedy` itself also runs
-    /// on the plain device via the agent's cached snapshot (ADR 0117).
+    /// Equivalent to evaluating [`Agent::act`] in evaluation mode (the
+    /// categorical mode is the argmax over logits, and `raw_to_env_row` is the
+    /// identity for the discrete head), evaluated against a caller-held frozen
+    /// snapshot from [`inference_net`](Self::inference_net). `Agent::act`
+    /// itself also runs on the plain device via the agent's cached snapshot
+    /// (ADR 0117).
     pub fn act_greedy_env_row_with(&self, net: &P, obs: &O) -> Vec<f32> {
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         net.deterministic_env_row(batched)
@@ -629,7 +630,8 @@ where
     /// estimate). All values are pushed into the rollout buffer via
     /// [`record_step`](Self::record_step).
     ///
-    /// For evaluation use `act_greedy` (no exploration noise) or
+    /// For evaluation use [`Agent::act`] with `set_training(false)` (no
+    /// exploration noise) or
     /// [`act_greedy_env_row_with`](Self::act_greedy_env_row_with) (against a
     /// caller-held frozen snapshot); both run on the plain device without
     /// autodiff graph overhead (ADR 0117).
@@ -666,7 +668,7 @@ where
     /// ([`UPDATE_TARGET`]): every field but `step` is a metric under `rl/`.
     ///
     /// The step, iteration and skipped-update counts are not repeated here;
-    /// they are the counters `emit_metrics` reports. The two auxiliary
+    /// they are the counters `emit_metrics` reports. The three auxiliary
     /// fields are `Option`s, `None` on an iteration with no auxiliary phase,
     /// so that iteration records nothing for them: a `0.0` there would be
     /// read as a loss of zero.
@@ -678,37 +680,18 @@ where
             "rl/value_loss" = stats.value_loss,
             "rl/entropy" = stats.entropy,
             "rl/approx_kl" = stats.approx_kl,
+            "rl/old_approx_kl" = stats.old_approx_kl,
             "rl/clip_frac" = stats.clip_frac,
+            "rl/explained_variance" = stats.explained_variance,
             "rl/epochs_run" = stats.epochs_run,
             "rl/min_log_std" = stats.min_log_std,
             "rl/max_log_std" = stats.max_log_std,
             "rl/learning_rate" = self.current_learning_rate(),
+            "rl/aux_main_value_loss" = aux.map(|a| a.main_value_loss),
             "rl/aux_value_loss" = aux.map(|a| a.aux_value_loss),
             "rl/aux_policy_kl" = aux.map(|a| a.policy_kl),
             "ppg update"
         );
-    }
-
-    /// Greedy (deterministic) action for one observation — the categorical mode.
-    ///
-    /// Returns the env-space action row for the argmax over the policy logits,
-    /// with no sampling. This is the policy to use for evaluation;
-    /// [`act`](Self::act) samples from the categorical and so injects
-    /// exploration noise that is only appropriate during training.
-    ///
-    /// PPG v1 is discrete-only (see
-    /// [`ppg_policy`](crate::algorithms::ppg::ppg_policy)), so the "mode" is the
-    /// highest-logit action; a future Gaussian head would instead return the
-    /// distribution mean.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the policy network was lost to a panic inside an earlier
-    /// optimizer step. Such an agent is poisoned and must be rebuilt — see
-    /// [`Slot`].
-    fn act_greedy(&self, obs: &O) -> Vec<f32> {
-        let _ = self.policy();
-        self.act_greedy_env_row_with(&self.policy_snapshot, obs)
     }
 
     /// Pushes one step into the rollout buffer.
@@ -836,9 +819,8 @@ where
     // below f32's 2^24 (f64's 2^53) exact-integer limit.
     #[allow(clippy::cast_precision_loss)]
     fn policy_phase_update(&mut self, rng: &mut (impl Rng + ?Sized)) -> PpoUpdateStats {
-        let cfg = self.config.ppo.clone();
         let batch_size = self.buffer.len();
-        let mb_size = (batch_size / cfg.num_minibatches.max(1)).max(1);
+        let mb_size = (batch_size / self.config.ppo.num_minibatches.max(1)).max(1);
         // Read before `self.iteration += 1` below, so this is the rate for the
         // phase about to run. Retained for the auxiliary phase, which belongs to
         // this policy phase and must not anneal ahead of it.
@@ -850,6 +832,7 @@ where
         let mut entropy_acc = 0.0_f32;
         let mut clip_frac_acc = 0.0_f32;
         let mut last_kl = 0.0_f32;
+        let mut first_old_kl = 0.0_f32;
         let mut mb_count = 0_usize;
         let mut epochs_run = 0_usize;
         // Denominators for the two gated means: only minibatches whose loss was
@@ -858,7 +841,7 @@ where
         let mut policy_healthy = 0_usize;
         let mut value_healthy = 0_usize;
 
-        'epochs: for _epoch in 0..cfg.update_epochs {
+        'epochs: for _epoch in 0..self.config.ppo.update_epochs {
             epochs_run += 1;
             let indices = self.buffer.indices_shuffled(rng);
             let mut kl_sum = 0.0_f32;
@@ -881,7 +864,7 @@ where
                     .expect(FINISHED_ROLLOUT);
                 let actions: P::ActionTensor =
                     P::action_tensor_from_flat(&action_flat, chunk.len(), &self.device);
-                let advs = if cfg.normalize_advantages {
+                let advs = if self.config.ppo.normalize_advantages {
                     normalize_advantages(advs_raw)
                 } else {
                     advs_raw
@@ -895,16 +878,30 @@ where
                     eval.log_prob.clone(),
                     old_lp.clone(),
                     advs,
-                    cfg.clip_coef,
+                    self.config.ppo.clip_coef,
                 )
                 .expect(ONE_CHUNK);
                 let entropy_mean = eval.entropy.mean();
-                let policy_loss = pg.clone() - entropy_mean.clone().mul_scalar(cfg.entropy_coef);
+                let policy_loss = pg.clone()
+                    - entropy_mean
+                        .clone()
+                        .mul_scalar(self.config.ppo.entropy_coef);
                 let policy_loss_val = policy_loss.clone().into_scalar::<f32>();
 
                 let kl = approx_kl(eval.log_prob.clone(), old_lp.clone()).expect(ONE_CHUNK);
-                let cf =
-                    clip_fraction(eval.log_prob.clone(), old_lp, cfg.clip_coef).expect(ONE_CHUNK);
+                let cf = clip_fraction(
+                    eval.log_prob.clone(),
+                    old_lp.clone(),
+                    self.config.ppo.clip_coef,
+                )
+                .expect(ONE_CHUNK);
+                // Capture the pre-update (k1) KL on the very first minibatch,
+                // before any gradient step has perturbed the policy, matching
+                // `PpoAgent::update`.
+                if mb_count == 0 {
+                    first_old_kl =
+                        old_approx_kl(eval.log_prob.clone(), old_lp.clone()).expect(ONE_CHUNK);
+                }
                 kl_sum += kl;
                 kl_count += 1;
 
@@ -923,13 +920,13 @@ where
 
                 // Value update.
                 let new_v = self.value().forward(obs_batch);
-                let v_loss = if cfg.clip_value_loss {
-                    clipped_value_loss(new_v, old_v, returns, cfg.clip_coef)
+                let v_loss = if self.config.ppo.clip_value_loss {
+                    clipped_value_loss(new_v, old_v, returns, self.config.ppo.clip_coef)
                 } else {
                     unclipped_value_loss(new_v, returns)
                 }
                 .expect(ONE_CHUNK);
-                let v_loss_scaled = v_loss.clone().mul_scalar(cfg.value_coef);
+                let v_loss_scaled = v_loss.clone().mul_scalar(self.config.ppo.value_coef);
                 let v_loss_val = v_loss.into_scalar::<f32>();
                 // ADR 0056: same guard type for the value site, counted
                 // separately from the policy site — its own per-site total
@@ -958,7 +955,7 @@ where
             };
             last_kl = mean_kl;
 
-            if let Some(target) = cfg.target_kl
+            if let Some(target) = self.config.ppo.target_kl
                 && mean_kl > 1.5 * target
             {
                 break 'epochs;
@@ -971,6 +968,13 @@ where
         if value_healthy > 0 {
             self.value_snapshot = self.value().valid();
         }
+
+        // Value-net health over the whole rollout, computed before the buffer
+        // is cleared, matching `PpoAgent::update`. Returns/values are the
+        // CPU-resident slices the buffer already holds, so this adds no
+        // forward pass.
+        let ev = explained_variance(self.buffer.returns(), self.buffer.values())
+            .expect("the rollout buffer holds one value for each return");
 
         // Wired only because PPG reports through PPO's `PpoUpdateStats`; PPG has
         // no continuous head in v1, so both of these are always `None`. A future
@@ -1002,11 +1006,9 @@ where
             },
             entropy: entropy_acc / denom,
             approx_kl: last_kl,
-            // PPG does not yet surface the v6 PPO diagnostics; left at their
-            // neutral defaults so the shared struct stays consistent.
-            old_approx_kl: 0.0,
+            old_approx_kl: first_old_kl,
             clip_frac: clip_frac_acc / denom,
-            explained_variance: 0.0,
+            explained_variance: ev,
             epochs_run,
             min_log_std,
             max_log_std,
@@ -1024,7 +1026,11 @@ where
     ///   snapshot taken at the *start* of the auxiliary phase (i.e. the
     ///   policy that has just finished `n_iteration` policy-phase updates).
     ///
-    /// Drains the buffer afterwards. Otherwise, no-op.
+    /// Drains the buffer afterwards. If the buffer reports ready with zero
+    /// buffered steps (impossible under normal `Agent` driving, where
+    /// `num_steps >= 1`, but reachable if empty slices are pushed directly),
+    /// logs a `tracing::warn!`, clears the buffer, and returns `None`.
+    /// Otherwise, no-op.
     ///
     /// # Learning rate
     ///
@@ -1058,11 +1064,18 @@ where
         if !self.aux_buffer.is_ready(self.config.n_iteration) {
             return None;
         }
-        let cfg = self.config.clone();
+        let e_aux = self.config.e_aux;
+        let mb_size = self.config.aux_batch_size.max(1);
+        let beta_clone = self.config.beta_clone;
         // The accompanying policy phase's rate, not the next one's.
         let lr = self.policy_phase_lr;
         let total_steps = self.aux_buffer.len_steps();
         if total_steps == 0 {
+            tracing::warn!(
+                site = "ppg/maybe_aux_phase",
+                n_iteration = self.config.n_iteration,
+                "auxiliary buffer is ready with zero buffered steps; clearing and skipping auxiliary phase"
+            );
             self.aux_buffer.clear();
             return None;
         }
@@ -1082,10 +1095,9 @@ where
         let mut main_v_healthy = 0_usize;
         let mut aux_total_healthy = 0_usize;
 
-        for _epoch in 0..cfg.e_aux {
+        for _epoch in 0..e_aux {
             epochs_run += 1;
             let indices = self.aux_buffer.indices_shuffled(rng);
-            let mb_size = cfg.aux_batch_size.max(1);
 
             for chunk in indices.chunks(mb_size) {
                 if chunk.is_empty() {
@@ -1134,12 +1146,12 @@ where
                     .expect("old and new logits are one head's, over one chunk");
                 let aux_v_loss_val = aux_v_loss.clone().into_scalar::<f32>();
                 let kl_val = kl.clone().into_scalar::<f32>();
-                let total = aux_v_loss + kl.mul_scalar(cfg.beta_clone);
+                let total = aux_v_loss + kl.mul_scalar(beta_clone);
                 // ADR 0056: `$\text{total} = \text{aux\_v\_loss} + \beta \cdot \text{kl}$` is never
                 // read host-side, so guard on the host-*derived* scalar built from its two
                 // already-read summands — no extra device→host sync. Both accumulators this site
                 // feeds are excluded on a skip.
-                let total_val = aux_v_loss_val + kl_val * cfg.beta_clone;
+                let total_val = aux_v_loss_val + kl_val * beta_clone;
                 if self.aux_total_guard.check(total_val) {
                     let grads = total.backward();
                     let grads_params = GradientsParams::from_grads(grads, self.policy());
@@ -1222,7 +1234,11 @@ where
                 out.reserve_exact(total_steps * num_actions);
             }
             let logits_data = logits.into_data().convert::<f32>();
-            out.extend_from_slice(logits_data.as_slice::<f32>().expect("f32 logits"));
+            out.extend_from_slice(
+                logits_data
+                    .as_slice::<f32>()
+                    .expect("TensorData::convert::<f32> above guarantees f32 storage"),
+            );
         }
         (out, num_actions)
     }
@@ -1318,9 +1334,12 @@ where
             self.pending = Some(sample);
             action
         } else {
-            crate::algorithms::ppo::policies::categorical::discrete_action_from_row::<A>(
-                &self.act_greedy(obs),
-            )
+            let batched: Tensor<2> = upload_one::<O, 2>(obs, &self.plain_device);
+            debug_assert!(
+                !batched.device().is_autodiff(),
+                "PPG evaluation Agent::act must upload onto plain_device (ADR 0117)"
+            );
+            A::from_index(self.policy_snapshot.greedy_action_index(batched))
         }
     }
 
@@ -2229,7 +2248,7 @@ mod tests {
             {
                 assert!(
                     !obs.device().is_autodiff(),
-                    "PPG act_greedy must run on plain_device (#177)"
+                    "PPG act_greedy_env_row_with must run on plain_device (#177)"
                 );
             }
             self.inner.deterministic_env_row(obs)
@@ -2322,12 +2341,12 @@ mod tests {
         );
 
         // 2. Greedy eval and value_of: plain device (#177).
-        let greedy = agent.act_greedy(&obs);
         let snap = agent.inference_net();
+        let greedy = agent.act_greedy_env_row_with(&snap, &obs);
         assert_eq!(
-            greedy,
-            agent.act_greedy_env_row_with(&snap, &obs),
-            "act_greedy must agree with act_greedy_env_row_with"
+            greedy.len(),
+            1,
+            "act_greedy_env_row_with must return one action entry"
         );
         assert!(
             agent.value_of(&obs).is_finite(),
@@ -2833,9 +2852,9 @@ mod tests {
 
     /// One update-rate event per iteration, at the update target, every
     /// statistic a number under `rl/`. With an auxiliary phase every second
-    /// iteration, the first event carries neither auxiliary statistic and
-    /// the second carries both: an iteration with no auxiliary phase must
-    /// not report an auxiliary loss of `0.0`.
+    /// iteration, the first event carries none of the three auxiliary
+    /// statistics and the second carries all three: an iteration with no
+    /// auxiliary phase must not report an auxiliary loss of `0.0`.
     #[test]
     fn test_ppg_update_event_carries_auxiliary_statistics_only_when_the_phase_ran() {
         use crate::test_support::{MaskDiscreteAction as Act, capture_update_events, metric_names};
@@ -2887,22 +2906,263 @@ mod tests {
             "rl/clip_frac",
             "rl/entropy",
             "rl/epochs_run",
+            "rl/explained_variance",
             "rl/learning_rate",
+            "rl/old_approx_kl",
             "rl/policy_loss",
             "rl/value_loss",
         ];
         let mut with_aux = every_iteration.to_vec();
-        with_aux.extend(["rl/aux_policy_kl", "rl/aux_value_loss"]);
+        with_aux.extend([
+            "rl/aux_main_value_loss",
+            "rl/aux_policy_kl",
+            "rl/aux_value_loss",
+        ]);
         with_aux.sort_unstable();
 
         assert_eq!(
             events.iter().map(|e| e.step).collect::<Vec<_>>(),
-            [Some(4), Some(8)]
+            [Some(4), Some(8)],
+            "nine steps of a four-step rollout are two updates"
         );
-        assert_eq!(metric_names(&events[0]), every_iteration);
-        assert_eq!(metric_names(&events[1]), with_aux);
+        assert_eq!(
+            metric_names(&events[0]),
+            every_iteration,
+            "non-aux iteration must log all 9 policy-phase metrics and no aux metrics"
+        );
+        assert_eq!(
+            metric_names(&events[1]),
+            with_aux,
+            "aux iteration must log all 9 policy-phase metrics plus all 3 aux metrics"
+        );
         for event in &events {
-            assert_eq!(event.not_numbers, Vec::<String>::new());
+            assert_eq!(
+                event.not_numbers,
+                Vec::<String>::new(),
+                "every logged PPG metric must be numeric"
+            );
+            assert!(
+                event.metrics.values().all(|v| v.is_finite()),
+                "every logged PPG metric must be finite: {event:?}"
+            );
         }
+    }
+
+    /// `policy_phase_update` must compute `explained_variance` and
+    /// `old_approx_kl` rather than hardcoding `0.0` (#509), and
+    /// `PpoUpdateStats` must derive `Default` + `PartialEq` (#491).
+    #[test]
+    fn test_ppg_policy_phase_computes_explained_variance_and_old_approx_kl() {
+        let device = Device::flex();
+        let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            num_actions: 2,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let config = PpgConfig {
+            n_iteration: 1,
+            e_aux: 1,
+            aux_batch_size: 4,
+            ppo: PpoTrainingConfig {
+                num_envs: 1,
+                num_steps: 8,
+                num_minibatches: 2,
+                update_epochs: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut agent = TestAgent::new(policy, TestValue::init(&device), config, device, 4)
+            .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(19);
+
+        // Collect one rollout with varying rewards (so return variance > 0 and
+        // `explained_variance` is non-zero) and shifted rollout log-probs (so
+        // pre-update `old_approx_kl` on minibatch 0 is strictly non-zero and
+        // cannot be confused with a hardcoded `0.0`).
+        let mut obs = TestObs([0.1, -0.2]);
+        for step in 0..8_u8 {
+            let next = TestObs([
+                f32::from(step + 1) * 0.15,
+                -0.2 + f32::from(step + 1) * 0.05,
+            ]);
+            let mut outcome = agent.sample(&obs, &mut rng);
+            outcome.log_prob -= 0.5;
+            let reward = f32::from(step + 1);
+            agent.record_step(obs, &outcome, reward, &next, EpisodeStatus::Running);
+            obs = next;
+        }
+        agent.finalize_rollout(&obs);
+
+        let expected_ev = explained_variance(agent.buffer.returns(), agent.buffer.values())
+            .expect("rollout buffer holds one value per return");
+        assert!(
+            expected_ev.abs() > 1e-6,
+            "test fixture must have non-zero explained variance, got {expected_ev}"
+        );
+
+        // Capture expected first-minibatch pre-update old_approx_kl using two
+        // identically seeded RNGs before `policy_phase_update` mutates policy.
+        let mut shadow_rng = StdRng::seed_from_u64(99);
+        let mut update_rng = StdRng::seed_from_u64(99);
+        let indices = agent.buffer.indices_shuffled(&mut shadow_rng);
+        let first_chunk = &indices[..4];
+        let mb = agent
+            .buffer
+            .minibatch::<2>(first_chunk, &agent.device)
+            .expect("finished rollout");
+        let actions = PpgCategoricalPolicyHead::action_tensor_from_flat(
+            &mb.action_flat,
+            first_chunk.len(),
+            &agent.device,
+        );
+        let eval = agent.policy().evaluate(mb.obs, actions);
+        let expected_old_kl =
+            old_approx_kl(eval.log_prob, mb.log_probs).expect("matching minibatch lengths");
+        assert!(
+            expected_old_kl.abs() > 0.1,
+            "test fixture must have strictly non-zero pre-update old_approx_kl, got {expected_old_kl}"
+        );
+
+        let stats = agent.policy_phase_update(&mut update_rng);
+        assert!(
+            (stats.explained_variance - expected_ev).abs() < 1e-6,
+            "policy_phase_update explained_variance {} must match buffer formula {}",
+            stats.explained_variance,
+            expected_ev
+        );
+        assert!(
+            (stats.old_approx_kl - expected_old_kl).abs() < 1e-6,
+            "policy_phase_update old_approx_kl {} must match pre-update first minibatch {}",
+            stats.old_approx_kl,
+            expected_old_kl
+        );
+        assert_eq!(
+            PpoUpdateStats::default(),
+            PpoUpdateStats::default(),
+            "PpoUpdateStats::default must equal itself"
+        );
+        assert_ne!(
+            stats,
+            PpoUpdateStats::default(),
+            "real update stats must differ from Default::default()"
+        );
+    }
+
+    /// `Agent::act` in evaluation mode must agree with
+    /// `act_greedy_env_row_with` and read the plain-device `policy_snapshot`
+    /// rather than the autodiff `Slot` (ADR 0117), `AuxPhaseStats` must derive
+    /// `PartialEq`, and a ready-but-empty auxiliary buffer must emit a warning,
+    /// clear cleanly, and return `None` (#511).
+    #[test]
+    fn test_ppg_eval_greedy_parity_aux_partial_eq_and_empty_ready_aux_buffer() {
+        use crate::test_support::capture_events;
+
+        struct SetLogitsBias([f32; 2]);
+        impl ModuleMapper for SetLogitsBias {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|tensor| {
+                    if D == 1 && tensor.dims()[0] == 2 {
+                        let device = tensor.device();
+                        let replaced: Tensor<1> =
+                            Tensor::from_data(TensorData::new(self.0.to_vec(), vec![2]), &device);
+                        return replaced.reshape(tensor.shape());
+                    }
+                    tensor
+                })
+            }
+        }
+
+        let device = Device::flex();
+        let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            num_actions: 2,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let config = PpgConfig {
+            n_iteration: 1,
+            e_aux: 1,
+            aux_batch_size: 4,
+            ..Default::default()
+        };
+        let mut agent = TestAgent::new(policy, TestValue::init(&device), config, device, 4)
+            .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(23);
+
+        Agent::<TestObs, Act>::set_training(&mut agent, false);
+        let snap = agent.inference_net();
+        for sign_a in [-2.0_f32, 2.0] {
+            for sign_b in [-2.0_f32, 2.0] {
+                let probe_obs = TestObs([sign_a, sign_b]);
+                let eval_action: Act = agent.act(&probe_obs, &mut rng);
+                let env_row = agent.act_greedy_env_row_with(&snap, &probe_obs);
+                let expected =
+                    crate::algorithms::ppo::policies::categorical::discrete_action_from_row::<Act>(
+                        &env_row,
+                    );
+                assert_eq!(
+                    eval_action, expected,
+                    "eval Agent::act must match act_greedy_env_row_with for {probe_obs:?}"
+                );
+            }
+        }
+
+        // Pin ADR 0117 Decision 5 on the evaluation `Agent::act` branch: force
+        // the autodiff `Slot` to prefer action 0 and the plain `policy_snapshot`
+        // to prefer action 1, then verify `Agent::act` picks action 1.
+        let live_prefers_zero = agent
+            .policy()
+            .clone()
+            .map(&mut SetLogitsBias([100.0, -100.0]));
+        agent.policy = Slot::new(live_prefers_zero);
+        agent.policy_snapshot = agent
+            .policy_snapshot
+            .clone()
+            .map(&mut SetLogitsBias([-100.0, 100.0]));
+        let snap_action: Act = agent.act(&TestObs([0.0, 0.0]), &mut rng);
+        assert_eq!(
+            snap_action,
+            Act::from_index(1),
+            "eval Agent::act must read the plain-device policy_snapshot, not the autodiff Slot"
+        );
+
+        agent
+            .aux_buffer
+            .push_slice(&[], &[])
+            .expect("empty slice has matching lengths");
+        let mut maybe_stats = None;
+        let warnings = capture_events(
+            |event| (*event.metadata().level() == tracing::Level::WARN).then_some(()),
+            || {
+                maybe_stats = agent.maybe_aux_phase(&mut rng);
+            },
+        );
+        assert!(
+            maybe_stats.is_none(),
+            "ready aux buffer with zero steps must skip the phase and return None"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "ready-but-empty aux buffer must emit one tracing::warn! event"
+        );
+        assert_eq!(
+            agent.aux_buffer_slices(),
+            0,
+            "empty-but-ready aux buffer must be cleared"
+        );
+        let aux_a = AuxPhaseStats {
+            main_value_loss: 0.5,
+            aux_value_loss: 0.25,
+            policy_kl: 0.01,
+            epochs_run: 2,
+            minibatches: 4,
+            learning_rate: 1e-3,
+        };
+        assert_eq!(aux_a, aux_a, "AuxPhaseStats must implement PartialEq");
     }
 }
