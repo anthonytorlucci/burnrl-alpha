@@ -1,11 +1,10 @@
 //! Micro benchmarks for the DQN agent.
 //!
-//! Measures `act` on a single `CartPole` observation and full `learn_step`
+//! Measures single-observation `act` (both exploring with `epsilon_start = 1.0`,
+//! which bypasses the Q-network, and evaluation mode via `set_training(false)`,
+//! which runs plain-device greedy Q-network inference) and full `learn_step`
 //! wall-clock at batch size 64 on a replay buffer primed with 2 000 `CartPole`
 //! steps (`cargo bench -p rlevo-reinforcement-learning --bench dqn_bench`).
-//! The agent keeps the default `epsilon_start = 1.0` and never decays it, so
-//! every timed `act` call takes the exploring branch and does not run the
-//! Q-network.
 
 use burn::tensor::Device;
 
@@ -56,6 +55,14 @@ fn bench_act(c: &mut Criterion) {
     c.bench_function("dqn_act_single_obs", |b| {
         b.iter(|| {
             let _: CartPoleAction = agent.act(&obs, &mut rng);
+        });
+    });
+
+    let mut eval_agent = build_agent();
+    eval_agent.set_training(false);
+    c.bench_function("dqn_act_single_obs_eval", |b| {
+        b.iter(|| {
+            let _: CartPoleAction = eval_agent.act(&obs, &mut rng);
         });
     });
 }

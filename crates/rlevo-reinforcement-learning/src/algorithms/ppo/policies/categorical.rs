@@ -201,11 +201,15 @@ impl PpoPolicy<2> for CategoricalPolicyHead {
     // exact-integer limit. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_precision_loss)]
     fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
-        let data = action.clone().into_data().convert::<i64>();
+        let data = action
+            .clone()
+            .slice([row..row + 1, 0..1])
+            .into_data()
+            .convert::<i64>();
         let slice = data
             .as_slice::<i64>()
             .expect("categorical action tensor is i64");
-        vec![slice[row] as f32]
+        vec![slice[0] as f32]
     }
 
     /// Rebuilds the action tensor from a flat `f32` buffer slice of length

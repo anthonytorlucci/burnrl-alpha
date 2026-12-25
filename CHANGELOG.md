@@ -11,6 +11,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`PpgAuxValueHead::aux_value_and_logits`**
+  (`rlevo_reinforcement_learning::algorithms::ppg::ppg_policy`): additive
+  provided method computing auxiliary values and policy logits in a single
+  forward pass; overridden on `PpgCategoricalPolicyHead` to run the shared
+  trunk once per auxiliary minibatch (ADR 0117).
 - **PPO and PPG count the actions they choose from a non-finite
   observation** (`rlevo_reinforcement_learning::algorithms::{ppo, ppg}`):
   `PpoAgent` and `PpgAgent` gain `degenerate_action_selections()`, reported
@@ -674,6 +679,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **RL inference runs on cached plain-device snapshots without building
+  autodiff graphs** (`rlevo_reinforcement_learning::algorithms`): all eight
+  RL agents (`DQN`, `C51`, `QR-DQN`, `DDPG`, `TD3`, `SAC`, `PPO`, `PPG`)
+  now run rollout sampling, greedy evaluation, bootstrap value queries, and
+  PPG's $\pi_{\text{old}}$ snapshot pass on cached `.valid()` snapshots
+  refreshed after applied optimizer updates, with deduplicated single
+  observation uploads in `PpoAgent::sample` / `PpgAgent::sample`, single-trunk
+  auxiliary minibatches in `PpgAgent`, and broadcast `log_std` plus
+  row-sliced action extraction in `TanhGaussianPolicyHead` and both
+  categorical heads ($2.1\times$–$5.3\times$ faster on Flex benchmarks;
+  ADR 0117). Seeded continuous PPO runs (`TanhGaussianPolicyHead`) change
+  trajectories relative to `0.6.1` because `StandardNormal` noise now
+  samples directly via `Distribution<f32>` instead of `f64 as f32`.
 - **PPO's `rl/explained_variance` is the figure CleanRL and
   Stable-Baselines3 report**
   (`rlevo_reinforcement_learning::algorithms::ppo`). It was

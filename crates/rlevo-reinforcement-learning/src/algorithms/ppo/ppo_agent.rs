@@ -145,7 +145,15 @@ where
     O: HostRow,
 {
     policy: Slot<P>,
+    /// Plain-device snapshot of `policy`, refreshed after every update that
+    /// applies at least one policy gradient step. Serves rollout sampling and
+    /// greedy evaluation without building an autodiff graph.
+    policy_snapshot: P,
     value: Slot<V>,
+    /// Plain-device snapshot of `value`, refreshed after every update that
+    /// applies at least one value gradient step. Serves rollout value and
+    /// bootstrap reads without building an autodiff graph.
+    value_snapshot: V,
     policy_optim: ModuleOptimizer,
     value_optim: ModuleOptimizer,
     buffer: RolloutBuffer<O>,
@@ -227,7 +235,8 @@ where
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
     pub fn inference_net(&self) -> P {
-        self.policy().valid()
+        let _ = self.policy();
+        self.policy_snapshot.clone()
     }
 
     /// Deterministic env-space action row for `obs`, evaluated against a
@@ -277,6 +286,8 @@ where
         let plain_device = device.clone().without_autodiff();
         let policy = policy.train();
         let value = value.train();
+        let policy_snapshot = policy.valid();
+        let value_snapshot = value.valid();
         let action_dim = policy.action_dim();
         let capacity = config.batch_size();
 
@@ -299,7 +310,9 @@ where
             pending: None,
             continuation: None,
             policy: Slot::new(policy),
+            policy_snapshot,
             value: Slot::new(value),
+            value_snapshot,
             policy_optim,
             value_optim,
             buffer,
@@ -542,18 +555,21 @@ where
     /// earlier optimizer step. Such an agent is poisoned and must be rebuilt —
     /// see [`Slot`].
     fn sample(&self, obs: &O, rng: &mut (impl Rng + ?Sized)) -> ActOutcome {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
+        let _ = self.policy();
+        let _ = self.value();
+        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
 
-        // Policy forward (autodiff graph is dropped on tensor drop).
-        let sample = self.policy().sample_with_logprob(batched.clone(), rng);
+        // Policy and value forwards run on plain-device snapshots so rollout
+        // collection never builds or discards an autodiff graph (ADR 0117).
+        let sample = self
+            .policy_snapshot
+            .sample_with_logprob(batched.clone(), rng);
         let raw_row = P::action_row_from_tensor(&sample.action, 0);
-        let env_row = self.policy().raw_to_env_row(&raw_row);
+        let env_row = self.policy_snapshot.raw_to_env_row(&raw_row);
 
         let log_prob = sample.log_prob.into_scalar::<f32>();
 
-        // Value forward on a fresh copy of the obs tensor.
-        let value_t: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        let value = self.value().forward(value_t).into_scalar::<f32>();
+        let value = self.value_snapshot.forward(batched).into_scalar::<f32>();
 
         ActOutcome {
             raw_row,
@@ -564,10 +580,10 @@ where
     }
 
     /// The policy's deterministic env row for `obs`: the action an evaluation
-    /// takes. Runs on the training device, so it needs no inference snapshot.
+    /// takes. Runs on the cached plain-device snapshot without autodiff.
     fn greedy_env_row(&self, obs: &O) -> Vec<f32> {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        self.policy().deterministic_env_row(batched)
+        let _ = self.policy();
+        self.act_greedy_env_row_with(&self.policy_snapshot, obs)
     }
 
     /// Logs one update's statistics as an update-rate event
@@ -644,10 +660,12 @@ where
         self.step += 1;
     }
 
-    /// One value-network forward on a single observation.
+    /// One value-network forward on a single observation (plain device, no
+    /// autodiff graph).
     fn value_of(&self, obs: &O) -> f32 {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        self.value().forward(batched).into_scalar::<f32>()
+        let _ = self.value();
+        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
+        self.value_snapshot.forward(batched).into_scalar::<f32>()
     }
 
     /// Finalises the current rollout: computes GAE advantages and bootstrap
@@ -828,6 +846,13 @@ where
             {
                 break 'epochs;
             }
+        }
+
+        if policy_healthy > 0 {
+            self.policy_snapshot = self.policy().valid();
+        }
+        if value_healthy > 0 {
+            self.value_snapshot = self.value().valid();
         }
 
         // Value-net health over the whole rollout, computed before the buffer
@@ -1339,6 +1364,7 @@ mod tests {
 
         // Poison a *clone* of the live policy so its `ParamId`s are preserved.
         let poisoned = agent.policy.get().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(1);
@@ -1390,6 +1416,7 @@ mod tests {
 
         // Poison a *clone* of the live value net so its `ParamId`s are preserved.
         let poisoned = agent.value.get().clone().map(&mut NanInjector);
+        agent.value_snapshot = poisoned.valid();
         agent.value = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(2);
@@ -1433,6 +1460,7 @@ mod tests {
         let mut agent = primed_ppo_agent_with(2, 3);
 
         let poisoned = agent.policy.get().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(0);
@@ -1476,16 +1504,21 @@ mod tests {
         // Updates 1 and 2: value net poisoned, policy healthy. 2 `$\times$` 2 = 4 value skips, 0
         // policy skips.
         for _ in 0..2 {
-            agent.value = Slot::new(healthy_value.clone().map(&mut NanInjector));
+            let poisoned = healthy_value.clone().map(&mut NanInjector);
+            agent.value_snapshot = poisoned.valid();
+            agent.value = Slot::new(poisoned);
             let _ = agent.update(&mut rng);
             // Restore before re-priming: `collect_rollout` forwards the value
             // net for the per-step values and the GAE bootstrap.
+            agent.value_snapshot = healthy_value.valid();
             agent.value = Slot::new(healthy_value.clone());
             collect_rollout(&mut agent, &mut rng);
         }
 
         // Update 3: policy net poisoned, value healthy. 1 `$\times$` 2 = 2 policy skips.
-        agent.policy = Slot::new(healthy_policy.clone().map(&mut NanInjector));
+        let poisoned = healthy_policy.clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
+        agent.policy = Slot::new(poisoned);
         let _ = agent.update(&mut rng);
 
         assert_eq!(
@@ -1504,6 +1537,220 @@ mod tests {
             "the aggregate is the sum of two unequal terms: 2 policy + 4 value = 6 \
              (doubling either site would give 4 or 8)"
         );
+    }
+
+    #[test]
+    fn test_ppo_agent_inference_snapshots_are_plain_and_track_updates() {
+        use crate::algorithms::shared::{param_values, params_are_plain, params_train};
+
+        let mut agent = primed_ppo_agent();
+        assert!(params_train(agent.policy()), "policy trains");
+        assert!(params_train(agent.value()), "value trains");
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "policy_snapshot starts plain"
+        );
+        assert!(
+            params_are_plain(&agent.value_snapshot),
+            "value_snapshot starts plain"
+        );
+        let policy_before = param_values(&agent.policy_snapshot);
+        let value_before = param_values(&agent.value_snapshot);
+
+        let mut rng = StdRng::seed_from_u64(17);
+        let _ = agent.update(&mut rng);
+
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "policy_snapshot remains plain after update"
+        );
+        assert!(
+            params_are_plain(&agent.value_snapshot),
+            "value_snapshot remains plain after update"
+        );
+        assert_ne!(
+            param_values(&agent.policy_snapshot),
+            policy_before,
+            "policy_snapshot must refresh after update"
+        );
+        assert_ne!(
+            param_values(&agent.value_snapshot),
+            value_before,
+            "value_snapshot must refresh after update"
+        );
+        assert_eq!(
+            param_values(&agent.policy_snapshot),
+            param_values(&agent.policy().valid()),
+            "policy_snapshot must match live policy weights"
+        );
+        assert_eq!(
+            param_values(&agent.value_snapshot),
+            param_values(&agent.value().valid()),
+            "value_snapshot must match live value weights"
+        );
+        assert!(
+            params_are_plain(&agent.inference_net()),
+            "inference_net returns a plain snapshot"
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    struct TestCountingObs {
+        values: [f32; 2],
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Observation for TestCountingObs {
+        const SHAPE: &'static [usize] = &[2];
+    }
+
+    impl HostRow for TestCountingObs {
+        fn write_host_row(&self, buf: &mut Vec<f32>) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.extend_from_slice(&self.values);
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct TestPlainPolicy {
+        inner: CategoricalPolicyHead,
+        #[module(skip)]
+        require_plain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PpoPolicy<2> for TestPlainPolicy {
+        type ActionTensor = <CategoricalPolicyHead as PpoPolicy<2>>::ActionTensor;
+
+        fn action_dim(&self) -> usize {
+            self.inner.action_dim()
+        }
+
+        fn sample_with_logprob(
+            &self,
+            obs: Tensor<2>,
+            rng: &mut (impl Rng + ?Sized),
+        ) -> crate::algorithms::ppo::ppo_policy::PolicyOutput<Self::ActionTensor> {
+            if self
+                .require_plain
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPO rollout sample_with_logprob must run on plain_device"
+                );
+            }
+            self.inner.sample_with_logprob(obs, rng)
+        }
+
+        fn evaluate(
+            &self,
+            obs: Tensor<2>,
+            actions: Self::ActionTensor,
+        ) -> crate::algorithms::ppo::ppo_policy::LogProbEntropy {
+            self.inner.evaluate(obs, actions)
+        }
+
+        fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
+            CategoricalPolicyHead::action_row_from_tensor(action, row)
+        }
+
+        fn action_tensor_from_flat(
+            flat: &[f32],
+            n_rows: usize,
+            device: &Device,
+        ) -> Self::ActionTensor {
+            CategoricalPolicyHead::action_tensor_from_flat(flat, n_rows, device)
+        }
+
+        fn deterministic_env_row(&self, obs: Tensor<2>) -> Vec<f32> {
+            if self
+                .require_plain
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPO greedy_env_row must run on plain_device"
+                );
+            }
+            self.inner.deterministic_env_row(obs)
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct TestPlainValue {
+        inner: TestValue,
+        #[module(skip)]
+        require_plain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PpoValue<2> for TestPlainValue {
+        fn forward(&self, obs: Tensor<2>) -> Tensor<1> {
+            if self
+                .require_plain
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPO rollout/bootstrap value forward must run on plain_device"
+                );
+            }
+            self.inner.forward(obs)
+        }
+    }
+
+    #[test]
+    fn test_ppo_agent_inference_paths_use_plain_device_and_single_upload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let device = Device::flex();
+        let require_plain = Arc::new(AtomicBool::new(true));
+        let policy = TestPlainPolicy {
+            inner: CategoricalPolicyHeadConfig {
+                obs_dim: 2,
+                hidden: 4,
+                num_actions: 2,
+            }
+            .try_init(&device)
+            .expect("valid head config"),
+            require_plain: Arc::clone(&require_plain),
+        };
+        let value = TestPlainValue {
+            inner: TestValue::init(&device),
+            require_plain: Arc::clone(&require_plain),
+        };
+        let agent = PpoAgent::<TestPlainPolicy, TestPlainValue, TestCountingObs, 2>::new(
+            policy,
+            value,
+            PpoTrainingConfig::default(),
+            device,
+            1,
+        )
+        .expect("valid config");
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let obs = TestCountingObs {
+            values: [0.3, -0.7],
+            writes: Arc::clone(&writes),
+        };
+        let mut rng = StdRng::seed_from_u64(9);
+        let _ = agent.sample(&obs, &mut rng);
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            1,
+            "PpoAgent::sample must upload obs once and share it between policy and value (#486)"
+        );
+
+        let greedy = agent.greedy_env_row(&obs);
+        let snap = agent.inference_net();
+        assert_eq!(
+            greedy,
+            agent.act_greedy_env_row_with(&snap, &obs),
+            "greedy_env_row must agree with act_greedy_env_row_with"
+        );
+        let v = agent.value_of(&obs);
+        assert!(v.is_finite(), "value_of on plain_device must be finite");
     }
 }
 

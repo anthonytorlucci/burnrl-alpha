@@ -44,4 +44,81 @@ pub trait PpgAuxValueHead<const BOR: usize>: burn::module::Module {
     /// log-probs) keeps the KL kernel decoupled from how the network
     /// internally parameterises its distribution.
     fn logits(&self, obs: Tensor<BOR>) -> Tensor<2>;
+
+    /// Auxiliary value prediction and raw policy logits in one forward pass.
+    ///
+    /// Returns `(aux_value, logits)` with shapes
+    /// `((batch_size,), (batch_size, num_actions))`. Networks whose auxiliary
+    /// value head and policy logits share a trunk should override this to run
+    /// the trunk once per auxiliary minibatch instead of twice.
+    ///
+    /// The default implementation delegates to [`aux_value`](Self::aux_value)
+    /// and [`logits`](Self::logits).
+    fn aux_value_and_logits(&self, obs: Tensor<BOR>) -> (Tensor<1>, Tensor<2>) {
+        (self.aux_value(obs.clone()), self.logits(obs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use burn::module::Module;
+    use burn::tensor::{Device, Tensor, TensorData};
+
+    use super::PpgAuxValueHead;
+
+    #[derive(Module, Debug)]
+    struct TestDefaultAuxHead;
+
+    impl PpgAuxValueHead<2> for TestDefaultAuxHead {
+        fn aux_value(&self, obs: Tensor<2>) -> Tensor<1> {
+            obs.sum_dim(1).squeeze_dim::<1>(1)
+        }
+
+        fn logits(&self, obs: Tensor<2>) -> Tensor<2> {
+            obs * 2.0
+        }
+    }
+
+    #[test]
+    fn test_ppg_policy_default_aux_value_and_logits_delegates_to_separate_methods() {
+        let device = Device::flex();
+        let obs: Tensor<2> = Tensor::from_data(
+            TensorData::new(vec![1.0_f32, 2.0, -3.0, 4.0], vec![2, 2]),
+            &device,
+        );
+        let head = TestDefaultAuxHead;
+
+        let (aux, logits) = head.aux_value_and_logits(obs.clone());
+        let expected_aux = head
+            .aux_value(obs.clone())
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 aux");
+        let actual_aux = aux
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 aux");
+        assert_eq!(
+            actual_aux, expected_aux,
+            "default aux_value_and_logits must match aux_value"
+        );
+
+        let expected_logits = head
+            .logits(obs)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 logits");
+        let actual_logits = logits
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 logits");
+        assert_eq!(
+            actual_logits, expected_logits,
+            "default aux_value_and_logits must match logits"
+        );
+    }
 }

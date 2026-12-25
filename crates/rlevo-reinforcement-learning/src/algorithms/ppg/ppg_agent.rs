@@ -119,7 +119,16 @@ where
     O: HostRow,
 {
     policy: Slot<P>,
+    /// Plain-device snapshot of `policy`, refreshed after every phase that
+    /// applies at least one policy gradient step. Serves rollout sampling,
+    /// greedy evaluation, and `compute_old_logits_flat` without building an
+    /// autodiff graph.
+    policy_snapshot: P,
     value: Slot<V>,
+    /// Plain-device snapshot of `value`, refreshed after every phase that
+    /// applies at least one value gradient step. Serves rollout value and
+    /// bootstrap reads without building an autodiff graph.
+    value_snapshot: V,
     policy_optim: ModuleOptimizer,
     value_optim: ModuleOptimizer,
     buffer: RolloutBuffer<O>,
@@ -215,17 +224,19 @@ where
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
     pub fn inference_net(&self) -> P {
-        self.policy().valid()
+        let _ = self.policy();
+        self.policy_snapshot.clone()
     }
 
     /// Deterministic env-space action row for `obs`, evaluated against a
     /// pre-snapshotted network on the plain device — no sampling, no autodiff
     /// graph.
     ///
-    /// Equivalent to `act_greedy` (the categorical mode is
-    /// the argmax over logits, and `raw_to_env_row` is the identity for the
-    /// discrete head) but skips per-step autodiff-graph construction, which
-    /// dominates cost at batch size 1. Use this for evaluation and throughput.
+    /// Equivalent to `act_greedy` (the categorical mode is the argmax over
+    /// logits, and `raw_to_env_row` is the identity for the discrete head),
+    /// evaluated against a caller-held frozen snapshot from
+    /// [`inference_net`](Self::inference_net). `act_greedy` itself also runs
+    /// on the plain device via the agent's cached snapshot (ADR 0117).
     pub fn act_greedy_env_row_with(&self, net: &P, obs: &O) -> Vec<f32> {
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         net.deterministic_env_row(batched)
@@ -268,6 +279,8 @@ where
         let plain_device = device.clone().without_autodiff();
         let policy = policy.train();
         let value = value.train();
+        let policy_snapshot = policy.valid();
+        let value_snapshot = value.valid();
         let action_dim = policy.action_dim();
         let capacity = config.ppo.batch_size();
 
@@ -297,7 +310,9 @@ where
             pending: None,
             continuation: None,
             policy: Slot::new(policy),
+            policy_snapshot,
             value: Slot::new(value),
+            value_snapshot,
             policy_optim,
             value_optim,
             buffer,
@@ -614,9 +629,10 @@ where
     /// estimate). All values are pushed into the rollout buffer via
     /// [`record_step`](Self::record_step).
     ///
-    /// For evaluation use [`act_greedy`](Self::act_greedy) (no exploration
-    /// noise) or [`act_greedy_env_row_with`](Self::act_greedy_env_row_with)
-    /// (no autodiff graph overhead).
+    /// For evaluation use `act_greedy` (no exploration noise) or
+    /// [`act_greedy_env_row_with`](Self::act_greedy_env_row_with) (against a
+    /// caller-held frozen snapshot); both run on the plain device without
+    /// autodiff graph overhead (ADR 0117).
     ///
     /// # Panics
     ///
@@ -624,16 +640,19 @@ where
     /// earlier optimizer step. Such an agent is poisoned and must be rebuilt —
     /// see [`Slot`].
     fn sample(&self, obs: &O, rng: &mut (impl Rng + ?Sized)) -> ActOutcome {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
+        let _ = self.policy();
+        let _ = self.value();
+        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
 
-        let sample = self.policy().sample_with_logprob(batched.clone(), rng);
+        let sample = self
+            .policy_snapshot
+            .sample_with_logprob(batched.clone(), rng);
         let raw_row = P::action_row_from_tensor(&sample.action, 0);
-        let env_row = self.policy().raw_to_env_row(&raw_row);
+        let env_row = self.policy_snapshot.raw_to_env_row(&raw_row);
 
         let log_prob = sample.log_prob.into_scalar::<f32>();
 
-        let value_t: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        let value = self.value().forward(value_t).into_scalar::<f32>();
+        let value = self.value_snapshot.forward(batched).into_scalar::<f32>();
 
         ActOutcome {
             raw_row,
@@ -687,14 +706,9 @@ where
     /// Panics if the policy network was lost to a panic inside an earlier
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// [`Slot`].
-    #[allow(clippy::cast_precision_loss)]
     fn act_greedy(&self, obs: &O) -> Vec<f32> {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        let logits: Tensor<2> = PpgAuxValueHead::logits(self.policy(), batched); // (1, A)
-        let idx = logits.argmax(1).into_scalar::<i64>();
-        let action = P::action_tensor_from_flat(&[idx as f32], 1, &self.device);
-        let raw_row = P::action_row_from_tensor(&action, 0);
-        self.policy().raw_to_env_row(&raw_row)
+        let _ = self.policy();
+        self.act_greedy_env_row_with(&self.policy_snapshot, obs)
     }
 
     /// Pushes one step into the rollout buffer.
@@ -739,10 +753,12 @@ where
         self.step += 1;
     }
 
-    /// One main-value-network forward on a single observation.
+    /// One main-value-network forward on a single observation (plain device,
+    /// no autodiff graph).
     fn value_of(&self, obs: &O) -> f32 {
-        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.device);
-        self.value().forward(batched).into_scalar::<f32>()
+        let _ = self.value();
+        let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
+        self.value_snapshot.forward(batched).into_scalar::<f32>()
     }
 
     /// Computes GAE advantages/returns from `last_obs`. Identical to PPO's
@@ -949,6 +965,13 @@ where
             }
         }
 
+        if policy_healthy > 0 {
+            self.policy_snapshot = self.policy().valid();
+        }
+        if value_healthy > 0 {
+            self.value_snapshot = self.value().valid();
+        }
+
         // Wired only because PPG reports through PPO's `PpoUpdateStats`; PPG has
         // no continuous head in v1, so both of these are always `None`. A future
         // Gaussian PPG head would reuse `TanhGaussianPolicyHead` and would then
@@ -1023,6 +1046,10 @@ where
     /// lost to a panic inside an earlier optimizer step. Such an agent is
     /// poisoned and must be rebuilt — see [`Slot`]. A call that returns `None`
     /// without running the phase reads neither network.
+    // The body is one linear pipeline — snapshot old logits, iterate aux epochs
+    // and minibatches, step main-value and policy slots under separate loss
+    // guards, refresh snapshots, return stats — matching `policy_phase_update`.
+    #[allow(clippy::too_many_lines)]
     // Divisor/normalizer derived from a count -- batch size, minibatch count,
     // history length, iteration number. All are bounded by configured sizes far
     // below f32's 2^24 (f64's 2^53) exact-integer limit.
@@ -1097,9 +1124,9 @@ where
                 }
 
                 // Policy-net update: aux-value MSE + `$\beta$` `$\cdot$` KL distillation.
-                let aux_v_pred = PpgAuxValueHead::aux_value(self.policy(), obs_t.clone());
+                let (aux_v_pred, new_logits) =
+                    PpgAuxValueHead::aux_value_and_logits(self.policy(), obs_t);
                 let aux_v_loss = unclipped_value_loss(aux_v_pred, returns_t).expect(ONE_CHUNK);
-                let new_logits = PpgAuxValueHead::logits(self.policy(), obs_t);
                 // Both come from this head: the old logits were read from it
                 // at `num_actions` a row when the phase began, and are
                 // gathered here for the rows of this chunk.
@@ -1125,6 +1152,13 @@ where
 
                 mb_count += 1;
             }
+        }
+
+        if main_v_healthy > 0 {
+            self.value_snapshot = self.value().valid();
+        }
+        if aux_total_healthy > 0 {
+            self.policy_snapshot = self.policy().valid();
         }
 
         self.aux_buffer.clear();
@@ -1164,13 +1198,14 @@ where
     ///
     /// Returns a row-major flat `Vec<f32>` of length
     /// `len_steps() * num_actions`, and `num_actions`, read from the shape
-    /// of the logits the policy returned. Batched through the policy in
-    /// chunks to keep autodiff-graph memory bounded; every forward pass is
-    /// immediately converted to CPU data, so the graph is discarded between
-    /// chunks.
+    /// of the logits the policy returned. Runs on the cached plain-device
+    /// `policy_snapshot` in chunks so no autodiff graph is built and peak
+    /// batch memory stays bounded.
     fn compute_old_logits_flat(&self) -> (Vec<f32>, usize) {
         const CHUNK: usize = 1024;
+        let _ = self.policy();
         let numel_per_obs: usize = row_len::<O>();
+        let total_steps = self.aux_buffer.len_steps();
         let mut out: Vec<f32> = Vec::new();
         let mut num_actions = 0_usize;
 
@@ -1180,9 +1215,12 @@ where
             for obs in rows {
                 obs.write_host_row(&mut obs_flat);
             }
-            let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.device);
-            let logits = PpgAuxValueHead::logits(self.policy(), obs_batch);
-            num_actions = logits.dims()[1];
+            let obs_batch: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, n, &self.plain_device);
+            let logits = PpgAuxValueHead::logits(&self.policy_snapshot, obs_batch);
+            if out.is_empty() {
+                num_actions = logits.dims()[1];
+                out.reserve_exact(total_steps * num_actions);
+            }
             let logits_data = logits.into_data().convert::<f32>();
             out.extend_from_slice(logits_data.as_slice::<f32>().expect("f32 logits"));
         }
@@ -1627,6 +1665,7 @@ mod tests {
         let value_before = value_weights(agent.value.get());
 
         let poisoned = agent.policy.get().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(1);
@@ -1695,6 +1734,7 @@ mod tests {
         // through the policy, so its guard input goes NaN; the main-value site (value net) stays
         // finite.
         let poisoned = agent.policy.get().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(3);
@@ -1805,6 +1845,7 @@ mod tests {
         let mut agent = shaped_ppg_agent(4, 2, 4);
 
         let poisoned = agent.policy.get().clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
         agent.policy = Slot::new(poisoned);
 
         let mut rng = StdRng::seed_from_u64(0);
@@ -1901,7 +1942,9 @@ mod tests {
         agent.snapshot_into_aux_buffer();
 
         // --- policy phase #1, poisoned policy: policy site only ---
-        agent.policy = Slot::new(healthy_policy.clone().map(&mut NanInjector));
+        let poisoned = healthy_policy.clone().map(&mut NanInjector);
+        agent.policy_snapshot = poisoned.valid();
+        agent.policy = Slot::new(poisoned);
         agent.policy_phase_update(&mut rng);
 
         // --- aux phase #1, still poisoned policy: aux-total site only ---
@@ -1920,20 +1963,27 @@ mod tests {
         // --- policy phases #2-#4, healthy policy but poisoned value: value
         // site only. Restore BOTH nets before each rollout: the rollout's
         // stored values must be finite or the policy site would skip as well.
+        agent.policy_snapshot = healthy_policy.valid();
         agent.policy = Slot::new(healthy_policy.clone());
         for _ in 0..VALUE_PHASES {
+            agent.value_snapshot = healthy_value.valid();
             agent.value = Slot::new(healthy_value.clone());
             collect_rollout(&mut agent, &mut rng);
-            agent.value = Slot::new(healthy_value.clone().map(&mut NanInjector));
+            let poisoned_v = healthy_value.clone().map(&mut NanInjector);
+            agent.value_snapshot = poisoned_v.valid();
+            agent.value = Slot::new(poisoned_v);
             agent.policy_phase_update(&mut rng);
         }
 
         // --- aux phase #2, healthy policy but poisoned value: main-value only ---
+        agent.value_snapshot = healthy_value.valid();
         agent.value = Slot::new(healthy_value.clone());
         collect_rollout(&mut agent, &mut rng);
         agent.snapshot_into_aux_buffer();
         agent.snapshot_into_aux_buffer();
-        agent.value = Slot::new(healthy_value.map(&mut NanInjector));
+        let poisoned_v = healthy_value.map(&mut NanInjector);
+        agent.value_snapshot = poisoned_v.valid();
+        agent.value = Slot::new(poisoned_v);
         agent
             .maybe_aux_phase(&mut rng)
             .expect("two snapshotted slices arm the aux phase again");
@@ -1975,6 +2025,353 @@ mod tests {
             20,
             "pinned literal, so a change to any summand's arithmetic must be \
              restated here rather than cancelling out"
+        );
+    }
+
+    #[test]
+    fn test_ppg_agent_inference_snapshots_are_plain_and_track_both_phases() {
+        use crate::algorithms::shared::{param_values, params_are_plain, params_train};
+
+        let mut agent = primed_ppg_agent();
+        assert!(params_train(agent.policy()), "policy trains");
+        assert!(params_train(agent.value()), "value trains");
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "policy_snapshot starts plain"
+        );
+        assert!(
+            params_are_plain(&agent.value_snapshot),
+            "value_snapshot starts plain"
+        );
+
+        agent.snapshot_into_aux_buffer();
+        let policy_before_pp = param_values(&agent.policy_snapshot);
+        let value_before_pp = param_values(&agent.value_snapshot);
+
+        let mut rng = StdRng::seed_from_u64(19);
+        let _ = agent.policy_phase_update(&mut rng);
+
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "policy_snapshot remains plain after policy_phase_update"
+        );
+        assert!(
+            params_are_plain(&agent.value_snapshot),
+            "value_snapshot remains plain after policy_phase_update"
+        );
+        assert_ne!(
+            param_values(&agent.policy_snapshot),
+            policy_before_pp,
+            "policy_snapshot must refresh after policy_phase_update"
+        );
+        assert_ne!(
+            param_values(&agent.value_snapshot),
+            value_before_pp,
+            "value_snapshot must refresh after policy_phase_update"
+        );
+        assert_eq!(
+            param_values(&agent.policy_snapshot),
+            param_values(&agent.policy().valid()),
+            "policy_snapshot must match live policy weights after policy phase"
+        );
+        assert_eq!(
+            param_values(&agent.value_snapshot),
+            param_values(&agent.value().valid()),
+            "value_snapshot must match live value weights after policy phase"
+        );
+
+        let policy_before_aux = param_values(&agent.policy_snapshot);
+        let value_before_aux = param_values(&agent.value_snapshot);
+        let _ = agent
+            .maybe_aux_phase(&mut rng)
+            .expect("aux phase runs when n_iteration = 1");
+
+        assert!(
+            params_are_plain(&agent.policy_snapshot),
+            "policy_snapshot remains plain after maybe_aux_phase"
+        );
+        assert!(
+            params_are_plain(&agent.value_snapshot),
+            "value_snapshot remains plain after maybe_aux_phase"
+        );
+        assert_ne!(
+            param_values(&agent.policy_snapshot),
+            policy_before_aux,
+            "policy_snapshot must refresh after maybe_aux_phase"
+        );
+        assert_ne!(
+            param_values(&agent.value_snapshot),
+            value_before_aux,
+            "value_snapshot must refresh after maybe_aux_phase"
+        );
+        assert_eq!(
+            param_values(&agent.policy_snapshot),
+            param_values(&agent.policy().valid()),
+            "policy_snapshot must match live policy weights after aux phase"
+        );
+        assert_eq!(
+            param_values(&agent.value_snapshot),
+            param_values(&agent.value().valid()),
+            "value_snapshot must match live value weights after aux phase"
+        );
+        assert!(
+            params_are_plain(&agent.inference_net()),
+            "inference_net returns a plain snapshot"
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    struct TestCountingObs {
+        values: [f32; 2],
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Observation for TestCountingObs {
+        const SHAPE: &'static [usize] = &[2];
+    }
+
+    impl HostRow for TestCountingObs {
+        fn write_host_row(&self, buf: &mut Vec<f32>) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.extend_from_slice(&self.values);
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct TestInspectPolicy {
+        inner: PpgCategoricalPolicyHead,
+        #[module(skip)]
+        require_plain_logits: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        #[module(skip)]
+        require_plain_sample: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        #[module(skip)]
+        fused_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        #[module(skip)]
+        separate_aux_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PpgAuxValueHead<2> for TestInspectPolicy {
+        fn aux_value(&self, obs: Tensor<2>) -> Tensor<1> {
+            self.separate_aux_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.aux_value(obs)
+        }
+
+        fn logits(&self, obs: Tensor<2>) -> Tensor<2> {
+            if self
+                .require_plain_logits
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "compute_old_logits_flat must run on plain_device (#508)"
+                );
+            }
+            self.inner.logits(obs)
+        }
+
+        fn aux_value_and_logits(&self, obs: Tensor<2>) -> (Tensor<1>, Tensor<2>) {
+            self.fused_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.aux_value_and_logits(obs)
+        }
+    }
+
+    impl PpoPolicy<2> for TestInspectPolicy {
+        type ActionTensor = <PpgCategoricalPolicyHead as PpoPolicy<2>>::ActionTensor;
+
+        fn action_dim(&self) -> usize {
+            self.inner.action_dim()
+        }
+
+        fn sample_with_logprob(
+            &self,
+            obs: Tensor<2>,
+            rng: &mut (impl Rng + ?Sized),
+        ) -> crate::algorithms::ppo::ppo_policy::PolicyOutput<Self::ActionTensor> {
+            if self
+                .require_plain_sample
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPG rollout sample_with_logprob must run on plain_device (#177)"
+                );
+            }
+            self.inner.sample_with_logprob(obs, rng)
+        }
+
+        fn evaluate(
+            &self,
+            obs: Tensor<2>,
+            actions: Self::ActionTensor,
+        ) -> crate::algorithms::ppo::ppo_policy::LogProbEntropy {
+            self.inner.evaluate(obs, actions)
+        }
+
+        fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
+            PpgCategoricalPolicyHead::action_row_from_tensor(action, row)
+        }
+
+        fn action_tensor_from_flat(
+            flat: &[f32],
+            n_rows: usize,
+            device: &Device,
+        ) -> Self::ActionTensor {
+            PpgCategoricalPolicyHead::action_tensor_from_flat(flat, n_rows, device)
+        }
+
+        fn deterministic_env_row(&self, obs: Tensor<2>) -> Vec<f32> {
+            if self
+                .require_plain_sample
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPG act_greedy must run on plain_device (#177)"
+                );
+            }
+            self.inner.deterministic_env_row(obs)
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct TestInspectValue {
+        inner: TestValue,
+        #[module(skip)]
+        require_plain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PpoValue<2> for TestInspectValue {
+        fn forward(&self, obs: Tensor<2>) -> Tensor<1> {
+            if self
+                .require_plain
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "PPG rollout/bootstrap value forward must run on plain_device (#177)"
+                );
+            }
+            self.inner.forward(obs)
+        }
+    }
+
+    #[test]
+    fn test_ppg_agent_inference_paths_use_plain_device_single_upload_and_fused_aux() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let device = Device::flex();
+        let require_plain_logits = Arc::new(AtomicBool::new(true));
+        let require_plain_sample = Arc::new(AtomicBool::new(true));
+        let require_plain_value = Arc::new(AtomicBool::new(true));
+        let fused_calls = Arc::new(AtomicUsize::new(0));
+        let separate_aux_calls = Arc::new(AtomicUsize::new(0));
+
+        let policy = TestInspectPolicy {
+            inner: PpgCategoricalPolicyHeadConfig {
+                obs_dim: 2,
+                hidden: 4,
+                num_actions: 2,
+            }
+            .try_init(&device)
+            .expect("valid head config"),
+            require_plain_logits: Arc::clone(&require_plain_logits),
+            require_plain_sample: Arc::clone(&require_plain_sample),
+            fused_calls: Arc::clone(&fused_calls),
+            separate_aux_calls: Arc::clone(&separate_aux_calls),
+        };
+        let value = TestInspectValue {
+            inner: TestValue::init(&device),
+            require_plain: Arc::clone(&require_plain_value),
+        };
+        let config = PpgConfig {
+            n_iteration: 1,
+            e_aux: 1,
+            aux_batch_size: 4,
+            ppo: PpoTrainingConfig {
+                num_envs: 1,
+                num_steps: 4,
+                num_minibatches: 1,
+                update_epochs: 1,
+                anneal_lr: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut agent = PpgAgent::<TestInspectPolicy, TestInspectValue, TestCountingObs, 2>::new(
+            policy, value, config, device, 1,
+        )
+        .expect("valid config");
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let obs = TestCountingObs {
+            values: [0.2, -0.4],
+            writes: Arc::clone(&writes),
+        };
+        let mut rng = StdRng::seed_from_u64(13);
+
+        // 1. Rollout sample: plain device and single upload (#177, #504).
+        let first = agent.sample(&obs, &mut rng);
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            1,
+            "PpgAgent::sample must upload obs once and share it between policy and value (#504)"
+        );
+
+        // 2. Greedy eval and value_of: plain device (#177).
+        let greedy = agent.act_greedy(&obs);
+        let snap = agent.inference_net();
+        assert_eq!(
+            greedy,
+            agent.act_greedy_env_row_with(&snap, &obs),
+            "act_greedy must agree with act_greedy_env_row_with"
+        );
+        assert!(
+            agent.value_of(&obs).is_finite(),
+            "value_of on a finite observation must return a finite baseline"
+        );
+
+        // 3. Collect 4 steps, snapshot, and run aux phase:
+        //    - compute_old_logits_flat must run on plain_device (#508)
+        //    - maybe_aux_phase must call fused aux_value_and_logits, not separate aux_value (#510)
+        agent.record_step(obs.clone(), &first, 1.0, &obs, EpisodeStatus::Running);
+        for _ in 1..4 {
+            let outcome = agent.sample(&obs, &mut rng);
+            agent.record_step(obs.clone(), &outcome, 1.0, &obs, EpisodeStatus::Running);
+        }
+        agent.finalize_rollout(&obs);
+        agent.snapshot_into_aux_buffer();
+
+        // Value forward during aux phase trains on autodiff device; keep
+        // `require_plain_logits` true so `compute_old_logits_flat` is verified
+        // on `plain_device` (the minibatch loop uses `aux_value_and_logits`).
+        require_plain_value.store(false, Ordering::Relaxed);
+        let (old_flat, num_actions) = agent.compute_old_logits_flat();
+        assert_eq!(
+            num_actions, 2,
+            "compute_old_logits_flat must preserve the policy's action width"
+        );
+        assert_eq!(
+            old_flat.len(),
+            4 * 2,
+            "compute_old_logits_flat must return one logit row per buffered step"
+        );
+
+        let _ = agent
+            .maybe_aux_phase(&mut rng)
+            .expect("aux phase must run when n_iteration = 1");
+        assert_eq!(
+            fused_calls.load(Ordering::Relaxed),
+            1,
+            "maybe_aux_phase must call fused aux_value_and_logits once per minibatch (#510)"
+        );
+        assert_eq!(
+            separate_aux_calls.load(Ordering::Relaxed),
+            0,
+            "maybe_aux_phase must not call separate aux_value when fused method is available (#510)"
         );
     }
 

@@ -111,6 +111,13 @@ impl PpgAuxValueHead<2> for PpgCategoricalPolicyHead {
         let h = self.trunk(obs);
         self.logits_head.forward(h)
     }
+
+    fn aux_value_and_logits(&self, obs: Tensor<2>) -> (Tensor<1>, Tensor<2>) {
+        let h = self.trunk(obs);
+        let aux_v = self.aux_value_head.forward(h.clone()).squeeze_dim::<1>(1);
+        let logits = self.logits_head.forward(h);
+        (aux_v, logits)
+    }
 }
 
 impl PpoPolicy<2> for PpgCategoricalPolicyHead {
@@ -217,11 +224,15 @@ impl PpoPolicy<2> for PpgCategoricalPolicyHead {
     // exact-integer limit. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_precision_loss)]
     fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
-        let data = action.clone().into_data().convert::<i64>();
+        let data = action
+            .clone()
+            .slice([row..row + 1, 0..1])
+            .into_data()
+            .convert::<i64>();
         let slice = data
             .as_slice::<i64>()
             .expect("ppg categorical action tensor is i64");
-        vec![slice[row] as f32]
+        vec![slice[0] as f32]
     }
 
     /// Rebuilds an `(n_rows, 1)` integer action tensor from a flat `f32` slice.
@@ -654,5 +665,74 @@ mod tests {
             modes.insert(argmax);
         }
         assert!(modes.len() > 1, "every observation had one mode: {modes:?}");
+    }
+
+    /// Fused `aux_value_and_logits` must match separate `(aux_value, logits)`
+    /// calls in both forward values and autodiff gradients across all layers,
+    /// while sharing one trunk pass (#510).
+    #[test]
+    fn test_ppg_policies_categorical_aux_value_and_logits_matches_separate_outputs_and_grads() {
+        let device = Device::flex().autodiff();
+        let head = ppg_head(3, &device).map(&mut Pattern::new(0.4)).train();
+        let input = rows(&device, &ROWS);
+
+        let (fused_v, fused_logits) = head.aux_value_and_logits(input.clone());
+        let sep_v = head.aux_value(input.clone());
+        let sep_logits = PpgAuxValueHead::logits(&head, input);
+
+        let fv = host(fused_v.clone());
+        let sv = host(sep_v.clone());
+        for (i, (a, b)) in fv.iter().zip(&sv).enumerate() {
+            assert!((a - b).abs() < 1e-6, "aux_value row {i}: {a} vs {b}");
+        }
+
+        let fl = fused_logits
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 logits");
+        let sl = sep_logits
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 logits");
+        for (i, (a, b)) in fl.iter().zip(&sl).enumerate() {
+            assert!((a - b).abs() < 1e-6, "logits entry {i}: {a} vs {b}");
+        }
+
+        let fused_loss = fused_v.sum() + fused_logits.sum();
+        let sep_loss = sep_v.sum() + sep_logits.sum();
+        let g_fused = fused_loss.backward();
+        let g_sep = sep_loss.backward();
+
+        for (name, p) in [
+            ("fc1.weight", &head.fc1.weight),
+            ("fc2.weight", &head.fc2.weight),
+            ("logits_head.weight", &head.logits_head.weight),
+            ("aux_value_head.weight", &head.aux_value_head.weight),
+        ] {
+            let a = p
+                .grad(&g_fused)
+                .expect("fused grad present")
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32 grad");
+            let b = p
+                .grad(&g_sep)
+                .expect("separate grad present")
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32 grad");
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-5,
+                    "{name}[{i}] grad mismatch: fused={x} vs separate={y}"
+                );
+            }
+        }
     }
 }
