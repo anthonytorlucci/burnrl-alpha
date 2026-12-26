@@ -11,6 +11,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Co-evolutionary population fitness fans** (`rlevo_evolution::coevolution`):
+  `CoEAMetrics` now carries each population's five-number Tukey spread in the
+  objective's natural sense (`fitness_a_{whisker_lo,q25,median,q75,whisker_hi}`
+  and `fitness_b_{whisker_lo,q25,median,q75,whisker_hi}`, with matching
+  wire-format constants `FITNESS_A_*` and `FITNESS_B_*`), populated by both
+  `CompetitiveCoEA` and `CooperativeCoEA` and emitted through
+  `CoEvolutionaryLoop`'s `GenerationProbe::emit_metrics` as
+  `coea/fitness_a/{whisker_lo,q25,median,q75,whisker_hi}` and
+  `coea/fitness_b/{whisker_lo,q25,median,q75,whisker_hi}` so `rlevo-rerun`
+  draws a population fan per population per trial automatically.
 - **All six off-policy RL agents emit per-update `rlevo::update` telemetry**
   (`rlevo_reinforcement_learning`): `DqnAgent`, `C51Agent`, `QrDqnAgent`,
   `DdpgAgent`, `Td3Agent`, and `SacAgent` now log one `tracing::info!` event
@@ -264,6 +274,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`CoEAMetrics` and `CoEAState` layout changes**
+  (`rlevo_evolution::coevolution`): `CoEAMetrics` gains ten public
+  `fitness_{a,b}_{whisker_lo,q25,median,q75,whisker_hi}` fields (requiring
+  struct literals and exhaustive patterns without `..` to include them), and
+  `CoEAState` gains two crate-private spread fields so it can no longer be
+  constructed by struct literal or exhaustively destructured without `..`
+  outside `rlevo-evolution`.
 - **All seven RL model traits now require `Send + Sync`**
   (`rlevo-reinforcement-learning`): `DqnModel`, `DeterministicPolicy`,
   `ContinuousQ`, `SquashedGaussianPolicy`, `PpoPolicy`, `PpoValue`, and

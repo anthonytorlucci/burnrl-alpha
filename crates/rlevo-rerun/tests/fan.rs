@@ -531,8 +531,87 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
     assert_eq!(classes, ["2D", "TimeSeries"]);
 }
 
+/// Verifies both `coea/fitness_{a,b}` fan views, their absence from the band
+/// file, and their ascending per-generation series against the trial report.
+fn assert_coea_fans(
+    layout: &Layout,
+    run_dir: &Path,
+    report: &SuiteSummary,
+    dir: &Path,
+    run_id: &str,
+) {
+    use rlevo_evolution::coevolution::CoEAMetrics;
+
+    for family in ["coea/fitness_a", "coea/fitness_b"] {
+        for m in MEMBERS {
+            assert!(
+                layout.titled(&format!("{family}/{m}")).is_empty(),
+                "a fan member has no standalone view: {family}/{m}"
+            );
+        }
+        for idx in 0..2 {
+            let views = layout.titled(&format!("{family}, trial {idx}"));
+            assert_eq!(views.len(), 1, "{family} trial {idx}: {layout:#?}");
+            let expected: Vec<String> = MEMBERS
+                .iter()
+                .map(|m| format!("+ /metrics/{family}/{m}/ramp/coea/{idx}"))
+                .collect();
+            assert_eq!(views[0].contents, expected);
+            assert_eq!(views[0].origin, format!("/metrics/{family}"));
+        }
+    }
+
+    let band = read(&run_dir.join("coea.0-ramp.band.rrd"));
+    let band_entities = band.entities();
+    assert!(
+        band_entities.contains("/metrics/coea/binding_fitness/ramp/coea/band/mean"),
+        "{band_entities:?}"
+    );
+    assert!(
+        !band_entities.iter().any(|e| {
+            e.starts_with("/metrics/coea/fitness_a/") || e.starts_with("/metrics/coea/fitness_b/")
+        }),
+        "fan members must have no cross-seed band: {band_entities:?}"
+    );
+
+    for trial in &report.trials {
+        let idx = trial.key.trial_idx;
+        let rec = read(&trial_file(dir, run_id, "coea", 0, "ramp", idx));
+        for (family, median_const) in [
+            ("coea/fitness_a", CoEAMetrics::FITNESS_A_MEDIAN),
+            ("coea/fitness_b", CoEAMetrics::FITNESS_B_MEDIAN),
+        ] {
+            let series: Vec<Vec<(i64, f64)>> = MEMBERS
+                .iter()
+                .map(|m| {
+                    rec.series(
+                        &path(&format!("/metrics/{family}/{m}/ramp/coea/{idx}")),
+                        "generation",
+                    )
+                })
+                .collect();
+            assert_eq!(series[2].len(), 4, "{family} median per generation");
+            for g in 0..4 {
+                let at: Vec<f64> = series.iter().map(|s| s[g].1).collect();
+                assert!(
+                    at.windows(2).all(|w| w[0] <= w[1]),
+                    "{family} trial {idx} gen {}: {at:?}",
+                    g + 1
+                );
+            }
+            assert!(
+                (series[2][3].1 - trial.scalars[median_const]).abs() < 1e-9,
+                "{family} trial {idx}: recorded median {} != report {}",
+                series[2][3].1,
+                trial.scalars[median_const]
+            );
+        }
+    }
+}
+
 /// Row 12: a real `CoEvolutionaryLoop` run through `Evaluator::run_trials`
-/// records `coea/*` metrics per trial on `generation`, matching the report.
+/// records `coea/*` metrics and `coea/fitness_{a,b}/*` fans per trial on
+/// `generation`, matching the report.
 #[test]
 fn a_real_coevolution_run_records_coea_metrics() {
     use burn::tensor::{Tensor, TensorData};
@@ -546,10 +625,11 @@ fn a_real_coevolution_run_records_coea_metrics() {
         fn evaluate_coupled(&self, populations: &[Tensor<2>]) -> Vec<Tensor<1>> {
             populations
                 .iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(k, p)| {
                     let n = p.dims()[0];
                     #[allow(clippy::cast_precision_loss)]
-                    let v: Vec<f32> = (0..n).map(|i| i as f32).collect();
+                    let v: Vec<f32> = (0..n).map(|i| (k * 10 + i) as f32).collect();
                     Tensor::<1>::from_data(TensorData::new(v, [n]), &p.device())
                 })
                 .collect()
@@ -621,4 +701,11 @@ fn a_real_coevolution_run_records_coea_metrics() {
             assert!((rows[3].1 - trial.scalars[metric]).abs() < 1e-9);
         }
     }
+    assert_coea_fans(
+        &layout,
+        &dir.path().join(run_id),
+        &report,
+        dir.path(),
+        run_id,
+    );
 }

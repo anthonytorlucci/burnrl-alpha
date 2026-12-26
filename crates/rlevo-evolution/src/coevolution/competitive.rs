@@ -90,35 +90,15 @@ where
 
     /// Project the joint state into public [`CoEAMetrics`].
     ///
-    /// The `best`/`mean` trackers on `state` are **canonical** (maximise-native):
-    /// `step` sources them from the per-population `tell` metrics computed over
-    /// the canonicalised, **sanitized** fitness (see the chokepoint in
-    /// [`step`](Self::step) and ADR 0023 / 0034). This projection maps the four
-    /// display fields back into the objective's **natural** sense via
-    /// [`from_canonical`](ObjectiveSense::from_canonical) (mirroring
-    /// single-population `StrategyMetrics`), while `binding_fitness` is kept in
-    /// canonical space. No non-finite value can reach
-    /// here as a `NaN`: means are averaged over the finite members only
-    /// (`StrategyMetrics::from_host_fitness`), so a broken individual cannot blank
-    /// a mean.
+    /// The `best`, `mean`, and `spread` trackers on `state` are **canonical**
+    /// (maximise-native): `step` sources them from the per-population `tell`
+    /// metrics computed over the canonicalised, **sanitized** fitness (see the
+    /// chokepoint in [`step`](CoEvolutionaryAlgorithm::step) and ADR 0023 /
+    /// 0034 / 0035). [`CoEAState::snapshot`] maps the per-population display
+    /// fields and spreads back into the objective's **natural** sense while
+    /// keeping `binding_fitness` in canonical space.
     fn snapshot(&self, state: &CoEAState<SA::State, SB::State>) -> CoEAMetrics {
-        let sizes = self.fitness.archive_sizes();
-        let sense = self.fitness.sense();
-        // `binding_fitness` stays in CANONICAL
-        // (engine, maximise) space — the weaker population (lower canonical
-        // fitness) binds — so compute it *before* mapping the display fields
-        // back to the objective's natural sense.
-        let binding = state.best_a.min(state.best_b);
-        CoEAMetrics {
-            generation: state.generation,
-            best_fitness_a: sense.from_canonical(state.best_a),
-            best_fitness_b: sense.from_canonical(state.best_b),
-            mean_fitness_a: sense.from_canonical(state.mean_a),
-            mean_fitness_b: sense.from_canonical(state.mean_b),
-            binding_fitness: binding,
-            hof_size_a: sizes.first().copied().unwrap_or(0),
-            hof_size_b: sizes.get(1).copied().unwrap_or(0),
-        }
+        state.snapshot(self.fitness.sense(), &self.fitness.archive_sizes())
     }
 }
 
@@ -196,6 +176,8 @@ where
         state.best_b = metrics_b.best_fitness_ever();
         state.mean_a = metrics_a.mean_fitness();
         state.mean_b = metrics_b.mean_fitness();
+        state.spread_a = metrics_a.spread();
+        state.spread_b = metrics_b.spread();
 
         let metrics = self.snapshot(&state);
         (state, metrics)

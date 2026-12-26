@@ -427,15 +427,16 @@ impl StrategyMetrics {
         }
     }
 
+    /// The five canonical spread numbers `[whisker_lo, q25, median, q75, whisker_hi]`.
+    pub(crate) fn spread(&self) -> [f32; 5] {
+        self.spread
+    }
+
     /// These metrics in the objective's declared sense: the canonical
     /// (maximise) values a strategy reports, mapped back. Under `Minimize`
     /// each value is negated, which reverses their order, so the spread is
     /// reversed too and its lower whisker stays the numerically lower end.
     pub(crate) fn in_sense(&self, sense: ObjectiveSense) -> Self {
-        let mut spread = self.spread.map(|v| sense.from_canonical(v));
-        if sense == ObjectiveSense::Minimize {
-            spread.reverse();
-        }
         Self {
             generation: self.generation,
             population_size: self.population_size,
@@ -445,7 +446,7 @@ impl StrategyMetrics {
             best_fitness_ever: sense.from_canonical(self.best_fitness_ever),
             // A count, not a value — sense-invariant, carried through verbatim.
             broken_count: self.broken_count,
-            spread,
+            spread: spread_in_sense(self.spread, sense),
         }
     }
 
@@ -530,6 +531,18 @@ impl StrategyMetrics {
     pub fn best_fitness_ever(&self) -> f32 {
         self.best_fitness_ever
     }
+}
+
+/// Maps a canonical five-number spread `[whisker_lo, q25, median, q75,
+/// whisker_hi]` into `sense`. Under [`ObjectiveSense::Minimize`], each value
+/// is negated and the array is reversed so `spread[0]` remains the numerically
+/// lower whisker.
+pub(crate) fn spread_in_sense(spread: [f32; 5], sense: ObjectiveSense) -> [f32; 5] {
+    let mut mapped = spread.map(|v| sense.from_canonical(v));
+    if sense == ObjectiveSense::Minimize {
+        mapped.reverse();
+    }
+    mapped
 }
 
 /// The quantile `p` of `sorted` (ascending, non-empty), interpolated linearly

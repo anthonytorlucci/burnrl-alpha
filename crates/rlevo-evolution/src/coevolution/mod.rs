@@ -72,6 +72,9 @@ use burn::tensor::Device;
 use std::fmt::Debug;
 
 use rand::Rng;
+use rlevo_core::objective::ObjectiveSense;
+
+use crate::strategy::spread_in_sense;
 
 /// A co-evolutionary algorithm driving two populations under simultaneous
 /// updates.
@@ -137,10 +140,18 @@ pub struct CoEAState<StA, StB> {
     pub mean_a: f32,
     /// Mean fitness of population B in the most recent generation.
     pub mean_b: f32,
+    /// Five-number fitness spread `[whisker_lo, q25, median, q75, whisker_hi]`
+    /// of population A in canonical (maximise) space from the most recent
+    /// generation.
+    pub(crate) spread_a: [f32; 5],
+    /// Five-number fitness spread `[whisker_lo, q25, median, q75, whisker_hi]`
+    /// of population B in canonical (maximise) space from the most recent
+    /// generation.
+    pub(crate) spread_b: [f32; 5],
 }
 
 impl<StA, StB> CoEAState<StA, StB> {
-    /// Build the initial joint state with empty best/mean trackers.
+    /// Build the initial joint state with empty best/mean/spread trackers.
     pub(crate) fn new(state_a: StA, state_b: StB) -> Self {
         Self {
             state_a,
@@ -150,6 +161,44 @@ impl<StA, StB> CoEAState<StA, StB> {
             best_b: f32::NEG_INFINITY,
             mean_a: f32::NAN,
             mean_b: f32::NAN,
+            spread_a: [f32::NAN; 5],
+            spread_b: [f32::NAN; 5],
+        }
+    }
+
+    /// Project this canonical joint state into public [`CoEAMetrics`].
+    ///
+    /// Maps the per-population `best`, `mean`, and five-number spreads back
+    /// into the objective's **natural** sense (negating and reversing each
+    /// spread under [`ObjectiveSense::Minimize`] so `whisker_lo` remains the
+    /// numerically lower end), while keeping `binding_fitness` in canonical
+    /// space (ADR 0023 / 0035).
+    pub(crate) fn snapshot(&self, sense: ObjectiveSense, archive_sizes: &[usize]) -> CoEAMetrics {
+        // `binding_fitness` stays in canonical (engine, maximise) space — the
+        // weaker population (lower canonical fitness) binds — so compute it
+        // before mapping display fields back to the objective's natural sense.
+        let binding = self.best_a.min(self.best_b);
+        let spread_a = spread_in_sense(self.spread_a, sense);
+        let spread_b = spread_in_sense(self.spread_b, sense);
+        CoEAMetrics {
+            generation: self.generation,
+            best_fitness_a: sense.from_canonical(self.best_a),
+            best_fitness_b: sense.from_canonical(self.best_b),
+            mean_fitness_a: sense.from_canonical(self.mean_a),
+            mean_fitness_b: sense.from_canonical(self.mean_b),
+            binding_fitness: binding,
+            hof_size_a: archive_sizes.first().copied().unwrap_or(0),
+            hof_size_b: archive_sizes.get(1).copied().unwrap_or(0),
+            fitness_a_whisker_lo: spread_a[0],
+            fitness_a_q25: spread_a[1],
+            fitness_a_median: spread_a[2],
+            fitness_a_q75: spread_a[3],
+            fitness_a_whisker_hi: spread_a[4],
+            fitness_b_whisker_lo: spread_b[0],
+            fitness_b_q25: spread_b[1],
+            fitness_b_median: spread_b[2],
+            fitness_b_q75: spread_b[3],
+            fitness_b_whisker_hi: spread_b[4],
         }
     }
 }
