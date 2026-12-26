@@ -154,14 +154,15 @@ impl StatefulPolicy<SantaFeAntObservation, SantaFeAntAction> for ConstantPolicy 
 /// weights) through the refactored `RolloutFitness` and return its fitness.
 fn score_one<M>(template: M, env_max: usize, episodes: usize) -> f32
 where
-    M: Module + Sync + StatefulPolicy<SantaFeAntObservation, SantaFeAntAction> + 'static,
+    M: Module + StatefulPolicy<SantaFeAntObservation, SantaFeAntAction> + 'static,
 {
     let dev = device();
     let reshaper = ModuleReshaper::new(template);
     let num_params = reshaper.num_params();
     let mut fitness = RolloutFitness::new(
         reshaper,
-        move || AlternatingEnv::new(env_max),
+        move |_seed| AlternatingEnv::new(env_max),
+        0,
         episodes,
         env_max,
     );
@@ -203,7 +204,7 @@ fn evaluate_batch_preserves_shape_and_averaging() {
     let dev = device();
     let reshaper = ModuleReshaper::new(AlternatingPolicy::new(&dev));
     let num_params = reshaper.num_params();
-    let mut fitness = RolloutFitness::new(reshaper, || AlternatingEnv::new(4), 2, 4);
+    let mut fitness = RolloutFitness::new(reshaper, |_seed| AlternatingEnv::new(4), 0, 2, 4);
     let pop = Tensor::<2>::zeros([3, num_params], &dev);
     let out = fitness.evaluate_batch(&pop, &dev);
     let values = out.into_data().try_into_vec::<f32>().unwrap();
@@ -296,7 +297,7 @@ fn rollout_fitness_hosts_recurrent_gru_on_santa_fe() {
     let dev = device();
     let reshaper = ModuleReshaper::new(GruPolicy::new(&dev));
     let num_params = reshaper.num_params();
-    let mut fitness = RolloutFitness::new(reshaper, SantaFeAnt::default, 1, 50);
+    let mut fitness = RolloutFitness::new(reshaper, |_seed| SantaFeAnt::default(), 0, 1, 50);
     let pop = Tensor::<2>::zeros([2, num_params], &dev);
     let out = fitness.evaluate_batch(&pop, &dev);
     let values = out.into_data().try_into_vec::<f32>().unwrap();
@@ -307,4 +308,268 @@ fn rollout_fitness_hosts_recurrent_gru_on_santa_fe() {
             "pellet count {pellets} out of range [0, 89]"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel CRN scoring determinism & replay tests (ADR 0119).
+// ---------------------------------------------------------------------------
+
+/// Seeded environment whose per-step reward depends on both the episode seed
+/// and the chosen action index, so any seed mismatch or thread-order drift
+/// changes the episode return immediately.
+#[derive(Debug, Clone)]
+struct SeededStochasticEnv {
+    seed: u64,
+    step: usize,
+    max_steps: usize,
+}
+
+impl SeededStochasticEnv {
+    fn new(seed: u64, max_steps: usize) -> Self {
+        Self {
+            seed,
+            step: 0,
+            max_steps,
+        }
+    }
+}
+
+impl Environment for SeededStochasticEnv {
+    type ObservationType = SantaFeAntObservation;
+    type ActionType = SantaFeAntAction;
+
+    fn reset(&mut self) -> Result<Snapshot<SantaFeAntObservation>, EnvironmentError> {
+        self.step = 0;
+        let obs = SantaFeAntObservation {
+            food_ahead: (self.seed & 1) == 1,
+        };
+        Ok(Snapshot::running(obs, ScalarReward::new(0.0)))
+    }
+
+    fn step(
+        &mut self,
+        action: Self::ActionType,
+    ) -> Result<Snapshot<SantaFeAntObservation>, EnvironmentError> {
+        let mixed = self
+            .seed
+            .wrapping_add((self.step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        #[allow(clippy::cast_precision_loss)]
+        let base = ((mixed >> 40) % 100) as f32 * 0.01;
+        #[allow(clippy::cast_precision_loss)]
+        let reward = ScalarReward::new(base + (action.to_index() as f32) * 0.5);
+        self.step += 1;
+        let obs = SantaFeAntObservation {
+            food_ahead: ((mixed >> 8) & 1) == 1,
+        };
+        if self.step >= self.max_steps {
+            Ok(Snapshot::terminated(obs, reward))
+        } else {
+            Ok(Snapshot::running(obs, reward))
+        }
+    }
+}
+
+/// Linear reactive policy whose action depends on its weights, so distinct
+/// genome rows produce distinct actions.
+#[derive(Module, Debug)]
+struct WeightedAntPolicy {
+    w: Linear,
+}
+
+impl WeightedAntPolicy {
+    fn new(device: &Device) -> Self {
+        Self {
+            w: LinearConfig::new(1, 3).init(device),
+        }
+    }
+}
+
+impl StatefulPolicy<SantaFeAntObservation, SantaFeAntAction> for WeightedAntPolicy {
+    type Hidden = ();
+
+    fn reset(&self) {}
+
+    fn act(&self, _hidden: &mut (), obs: &SantaFeAntObservation) -> SantaFeAntAction {
+        let v = if obs.food_ahead { 1.0_f32 } else { -1.0_f32 };
+        let x = Tensor::<2>::from_floats([[v]], &self.w.weight.device());
+        let logits = self
+            .w
+            .forward(x)
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("logits host-read");
+        SantaFeAntAction::from_index(argmax3(&[logits[0], logits[1], logits[2]]))
+    }
+}
+
+#[test]
+fn parallel_and_sequential_rollout_fitness_are_bit_identical_on_seeded_env() {
+    let dev = device();
+    let reshaper = ModuleReshaper::new(WeightedAntPolicy::new(&dev));
+    let num_params = reshaper.num_params();
+    let pop_size = 16_usize;
+    #[allow(clippy::cast_precision_loss)]
+    let flat: Vec<f32> = (0..pop_size * num_params)
+        .map(|i| ((i * 7) % 19) as f32 - 9.0)
+        .collect();
+    let pop = Tensor::<2>::from_data(
+        burn::tensor::TensorData::new(flat, [pop_size, num_params]),
+        &dev,
+    );
+
+    let mut par = RolloutFitness::new(
+        reshaper.clone(),
+        |seed| SeededStochasticEnv::new(seed, 5),
+        99,
+        4,
+        5,
+    );
+    assert!(par.is_parallel(), "RolloutFitness must default to parallel");
+    let mut seq = RolloutFitness::new(
+        reshaper.clone(),
+        |seed| SeededStochasticEnv::new(seed, 5),
+        99,
+        4,
+        5,
+    )
+    .with_parallel(false);
+    assert!(
+        !seq.is_parallel(),
+        "with_parallel(false) must disable parallelism"
+    );
+    let mut other_seed = RolloutFitness::new(
+        reshaper,
+        |seed| SeededStochasticEnv::new(seed, 5),
+        100,
+        4,
+        5,
+    );
+
+    let par_vals = par
+        .evaluate_batch(&pop, &dev)
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("parallel rollout fitness host-read");
+    let seq_vals = seq
+        .evaluate_batch(&pop, &dev)
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("sequential rollout fitness host-read");
+    let other_vals = other_seed
+        .evaluate_batch(&pop, &dev)
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("other-seed rollout fitness host-read");
+
+    assert_eq!(par_vals.len(), pop_size);
+    for (i, (p, s)) in par_vals.iter().zip(&seq_vals).enumerate() {
+        assert_eq!(
+            p.to_bits(),
+            s.to_bits(),
+            "row {i}: parallel ({p}) != sequential ({s})"
+        );
+    }
+    assert_ne!(
+        par_vals, other_vals,
+        "distinct CRN seeds must produce distinct environment trajectories"
+    );
+}
+
+#[test]
+fn crn_hands_every_row_identical_episode_seeds_and_replays_identically() {
+    use std::sync::{Arc, Mutex};
+
+    use rlevo_core::rand::Rng;
+    use rlevo_evolution::algorithms::ga::{GaConfig, GeneticAlgorithm};
+    use rlevo_evolution::rng::{SeedPurpose, seed_stream};
+    use rlevo_evolution::strategy::EvolutionaryLoop;
+
+    let dev = device();
+    let reshaper = ModuleReshaper::new(WeightedAntPolicy::new(&dev));
+    let num_params = reshaper.num_params();
+    let crn_seed = 777_u64;
+    let episodes = 3_usize;
+    let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    let mut fitness = RolloutFitness::new(
+        reshaper.clone(),
+        move |seed| {
+            seen_clone.lock().expect("lock").push(seed);
+            SeededStochasticEnv::new(seed, 4)
+        },
+        crn_seed,
+        episodes,
+        4,
+    );
+    let pop = Tensor::<2>::zeros([5, num_params], &dev);
+    let _ = fitness.evaluate_batch(&pop, &dev);
+
+    let expected_seeds: Vec<u64> = (0..episodes)
+        .map(|k| seed_stream(crn_seed, k as u64, SeedPurpose::Rollout).next_u64())
+        .collect();
+    let mut recorded = seen.lock().expect("lock").clone();
+    assert_eq!(
+        recorded.len(),
+        5 * episodes,
+        "5 rows × {episodes} episodes must construct 15 environments"
+    );
+    recorded.sort_unstable();
+    let mut expected_repeated: Vec<u64> = expected_seeds
+        .iter()
+        .copied()
+        .flat_map(|s| std::iter::repeat_n(s, 5))
+        .collect();
+    expected_repeated.sort_unstable();
+    assert_eq!(
+        recorded, expected_repeated,
+        "every row must receive the exact same CRN episode seed set"
+    );
+
+    // Replay determinism across EvolutionaryLoop::reset().
+    let loop_fitness = RolloutFitness::new(
+        reshaper,
+        |seed| SeededStochasticEnv::new(seed, 4),
+        crn_seed,
+        episodes,
+        4,
+    );
+    let params = GaConfig::default_for(8, num_params);
+    let mut evo_loop =
+        EvolutionaryLoop::new(GeneticAlgorithm::new(), params, loop_fitness, 13, dev, 3)
+            .expect("valid params");
+
+    let mut run = || {
+        evo_loop.reset();
+        let mut trace = Vec::new();
+        while !evo_loop.is_done() {
+            evo_loop.step();
+            let m = evo_loop.latest_metrics().expect("metrics after step");
+            trace.push(m.best_fitness_ever().to_bits());
+            trace.push(m.mean_fitness().to_bits());
+        }
+        trace
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(
+        first, second,
+        "stateless CRN RolloutFitness must replay bit-identically across EvolutionaryLoop::reset()"
+    );
+}
+
+#[test]
+#[should_panic(expected = "episodes_per_eval must be >= 1")]
+fn rollout_fitness_panics_on_zero_episodes() {
+    let dev = device();
+    let reshaper = ModuleReshaper::new(ConstantPolicy::new(&dev));
+    let _ = RolloutFitness::new(reshaper, |_seed| AlternatingEnv::new(4), 0, 0, 4);
+}
+
+#[test]
+#[should_panic(expected = "max_steps_per_episode must be >= 1")]
+fn rollout_fitness_panics_on_zero_max_steps() {
+    let dev = device();
+    let reshaper = ModuleReshaper::new(ConstantPolicy::new(&dev));
+    let _ = RolloutFitness::new(reshaper, |_seed| AlternatingEnv::new(4), 0, 1, 0);
 }

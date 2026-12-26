@@ -19,7 +19,8 @@ rand_distr = { workspace = true }
 # `InnovationRegistry`.
 parking_lot = { workspace = true }
 # Row-parallel host-side phenotype decode + evaluation in Gene Expression
-# Programming (3e-R1 §5). Pinned at the workspace version.
+# Programming (3e-R1 §5) and `ModuleEvalFn` row scoring (ADR 0119). Pinned at
+# the workspace version.
 rayon = { workspace = true }
 tracing = { workspace = true }
 

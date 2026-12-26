@@ -11,16 +11,21 @@ built on [Burn](https://burn.dev/) tensor operations.
 boundary between pure evolution (`rlevo-evolution`, which never names an
 `Environment`) and anything that couples an evolutionary strategy to an
 `Environment` rollout. It depends on `rlevo-core` and `rlevo-evolution`.
-Two modules ship today:
+Three modules ship today:
 
 - `rollout_fitness::RolloutFitness` — a `BatchFitnessFn` that scores a
-  population of flat policy parameters by running episodes against an
-  `Environment`. Hand it to an `EvolutionaryLoop` with any flat-genome
-  strategy to evolve the weights of a fixed-topology policy network
-  directly against environment return.
+  population of flat policy parameters in parallel (over `rayon`, via
+  `ModuleEvalFn`) using stateless Common Random Numbers (`seed`, `episode_idx`)
+  against a seeded `Environment` factory. Hand it to an `EvolutionaryLoop`
+  with any flat-genome strategy to evolve the weights of a fixed-topology
+  policy network directly against environment return (ADR 0119).
 - `policy::StatefulPolicy` — the rollout contract by which a policy module
   carries per-episode state across a `RolloutFitness` rollout (`Hidden = ()`
   for a memoryless policy).
+- `frozen::Frozen` — the device-free adapter that wraps any `StatefulPolicy`
+  as an `Agent` (lazy `reset()` on first `act`, clearing hidden state on
+  `on_episode_end` and `set_training`) so an evolved champion can be evaluated
+  through `rlevo-harness` (`Evaluator::run_suite`; ADR 0119).
 
 Exercised end-to-end by `tests/cartpole_smoke.rs` (evolves a real CartPole
 MLP policy) and `tests/stateful_rollout.rs`. Population-based training,

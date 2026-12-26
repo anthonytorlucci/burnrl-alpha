@@ -318,11 +318,11 @@ pub fn make_scorer<P>(
     base_seed: u64,
     max_steps: usize,
     device: Device,
-) -> impl Fn(&P) -> f32 + Send
+) -> impl Fn(&P, usize) -> f32 + Send + Sync
 where
     P: AntPolicy,
 {
-    move |policy: &P| -> f32 {
+    move |policy: &P, _row: usize| -> f32 {
         match mode {
             ScoreMode::Deterministic => {
                 let mut rng = seed_stream(base_seed, 0, SeedPurpose::Trial);
@@ -374,7 +374,7 @@ where
     S: Strategy<Genome = Tensor<2>>,
     S::Params: rlevo_core::config::Validate,
     M: Module,
-    F: Fn(&M) -> f32 + Send,
+    F: Fn(&M, usize) -> f32 + Send + Sync,
 {
     let mut evo_loop = EvolutionaryLoop::new(strategy, params, fitness, seed, device, max_gens)
         .expect("valid params");

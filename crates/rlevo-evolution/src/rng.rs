@@ -97,6 +97,11 @@ pub enum SeedPurpose {
     /// draws its `$N(m, \sigma^2 C)$` offspring (and, for CMSA-ES, the per-individual log-normal
     /// `$\sigma$` mutations) from a stream independent of every other operator purpose.
     CmaSampling = 11,
+    /// Per-episode rollout seeding (common random numbers across population rows).
+    ///
+    /// Used by rollout-based fitness evaluators so each episode index draws
+    /// from a stream independent of every strategy operator purpose.
+    Rollout = 12,
 }
 
 impl SeedPurpose {
@@ -114,6 +119,7 @@ impl SeedPurpose {
             SeedPurpose::Representative => 0xC0EA_5E1E_C7ED_0009,
             SeedPurpose::Transposition => 0x7A05_9051_70F0_000A,
             SeedPurpose::CmaSampling => 0xC3A0_5EED_1AC0_B11B,
+            SeedPurpose::Rollout => 0xB011_0075_EED0_000C,
         }
     }
 }
@@ -170,7 +176,7 @@ mod tests {
     }
 
     // All `SeedPurpose` variants, kept exhaustive by `_exhaustiveness_guard`.
-    const ALL_PURPOSES: [SeedPurpose; 12] = [
+    const ALL_PURPOSES: [SeedPurpose; 13] = [
         SeedPurpose::Init,
         SeedPurpose::Selection,
         SeedPurpose::Crossover,
@@ -183,6 +189,7 @@ mod tests {
         SeedPurpose::Representative,
         SeedPurpose::Transposition,
         SeedPurpose::CmaSampling,
+        SeedPurpose::Rollout,
     ];
 
     // Compile-time guard: adding a variant makes this match non-exhaustive,
@@ -201,7 +208,8 @@ mod tests {
             | SeedPurpose::EdaSampling
             | SeedPurpose::Representative
             | SeedPurpose::Transposition
-            | SeedPurpose::CmaSampling => {}
+            | SeedPurpose::CmaSampling
+            | SeedPurpose::Rollout => {}
         }
     }
 
