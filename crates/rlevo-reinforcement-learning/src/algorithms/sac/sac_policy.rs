@@ -28,10 +28,30 @@ use burn::tensor::TensorData;
 use burn::tensor::activation::{relu, softplus, tanh};
 use burn::tensor::{Device, Tensor};
 use rlevo_core::bounds::Bounds;
-use rlevo_core::config::{self, ConfigError, Validate};
+use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 
 use crate::algorithms::sac::sac_model::{SampleOutput, SquashedGaussianPolicy};
 use crate::algorithms::shared::clamp_preserving_nan;
+
+/// Smallest permitted `log_std` lower bound for [`SquashedGaussianPolicyHeadConfig`].
+///
+/// `exp(log_std)` leaves `f32`'s normal positive range at
+/// `$\ln(\text{f32::MIN\_POSITIVE}) = \ln(2^{-126}) \approx -87.34$` and
+/// underflows to exact `0.0` at `$\ln(\text{f32::from\_bits}(1)) \approx -103.28$`.
+/// Clamping at or below that collapses `$\sigma \cdot \epsilon$` to zero while
+/// inflating `$-\log \sigma$` in `log_prob`. Rounding `-87.34` up to `-87.0`
+/// keeps `$\sigma$` strictly inside `f32`'s normal range while remaining far
+/// below every usable SAC floor (`CleanRL` uses `-5`; `SB3` uses `-20`).
+const MIN_LOG_STD_FLOOR: f32 = -87.0;
+
+/// Largest permitted `log_std` upper bound for [`SquashedGaussianPolicyHeadConfig`].
+///
+/// `exp(log_std)` overflows `f32` to `$+\infty$` above
+/// `$\ln(\text{f32::MAX}) \approx 88.72$`, turning `$z = \mu + \sigma\epsilon$`
+/// into `$\pm\infty$` (or `NaN` when `$\epsilon = 0$`) and producing `NaN` in
+/// the tanh Jacobian `$2(\ln 2 - z - \text{softplus}(-2z))$`. Rounding `88.72`
+/// down to `88.0` guarantees `$\sigma = \exp(\log \sigma)$` stays finite in `f32`.
+const MAX_LOG_STD_CEILING: f32 = 88.0;
 
 /// Construction-time knobs for [`SquashedGaussianPolicyHead`].
 #[derive(Debug, Clone)]
@@ -55,6 +75,8 @@ pub struct SquashedGaussianPolicyHeadConfig {
     /// `Bounds` permits the degenerate `lo == hi`; this config does not.
     /// [`validate`](Validate::validate) rejects it explicitly, because a
     /// zero-width range pins `$\sigma$` to a constant for every observation.
+    /// It also rejects bounds outside `[-87.0, 88.0]`, where `exp(log_std)`
+    /// leaves `f32`'s normal range or overflows to `$+\infty$`.
     pub log_std: Bounds,
     /// Multiplier applied to `tanh(z)` before the env sees the action.
     pub action_scale: f32,
@@ -83,8 +105,8 @@ impl SquashedGaussianPolicyHeadConfig {
     ///
     /// Returns the first [`ConfigError`] reported by
     /// [`validate`](Validate::validate) — a zero `obs_dim` / `hidden` /
-    /// `action_dim`, a degenerate (zero-width) `log_std` range, or a
-    /// non-positive `action_scale`.
+    /// `action_dim`, a degenerate (zero-width) or out-of-range `log_std`
+    /// (`lo < -87.0` or `hi > 88.0`), or a non-positive `action_scale`.
     pub fn try_init(&self, device: &Device) -> Result<SquashedGaussianPolicyHead, ConfigError> {
         self.validate()?;
         Ok(SquashedGaussianPolicyHead {
@@ -117,6 +139,30 @@ impl Validate for SquashedGaussianPolicyHeadConfig {
         // gradient through the mean path — but the policy is state-independently deterministic in
         // scale, which is silent misconfiguration rather than a usable setting.
         config::nondegenerate_bounds(C, "log_std", self.log_std)?;
+        // Reject bounds where `exp(log_std)` leaves `f32`'s normal positive
+        // range (`ln(f32::MIN_POSITIVE) ~= -87.34`, exact 0.0 at `-103.28`) or
+        // overflows to `+inf` (`ln(f32::MAX) ~= 88.72`).
+        if self.log_std.lo() < MIN_LOG_STD_FLOOR {
+            return Err(ConfigError {
+                config: C,
+                field: "log_std",
+                kind: ConstraintKind::Custom(
+                    "log_std.lo() must be >= -87.0: exp(log_std) leaves f32's normal \
+                     positive range below ln(f32::MIN_POSITIVE) ~= -87.34 and underflows \
+                     to exact 0.0 at ~= -103.28",
+                ),
+            });
+        }
+        if self.log_std.hi() > MAX_LOG_STD_CEILING {
+            return Err(ConfigError {
+                config: C,
+                field: "log_std",
+                kind: ConstraintKind::Custom(
+                    "log_std.hi() must be <= 88.0: exp(log_std) overflows f32 to +inf \
+                     above ln(f32::MAX) ~= 88.72, producing NaN in the tanh Jacobian",
+                ),
+            });
+        }
         config::positive(C, "action_scale", f64::from(self.action_scale))?;
         Ok(())
     }
@@ -172,9 +218,12 @@ impl SquashedGaussianPolicyHead {
 
     /// Squashed policy mean (deterministic action):
     /// `$\text{scale} \cdot \tanh(\mu) + \text{bias}$`.
+    ///
+    /// Runs only the shared trunk and mean head — skips `log_std` and its clamp.
     #[must_use]
     pub fn mean_action(&self, obs: Tensor<2>) -> Tensor<2> {
-        let (mean, _) = self.mean_and_log_std(obs);
+        let h = self.features(obs);
+        let mean = self.mean.forward(h);
         tanh(mean)
             .mul_scalar(self.action_scale)
             .add_scalar(self.action_bias)
@@ -239,14 +288,15 @@ fn squashed_sample_log_prob(
     let action_dim = mean.dims()[1];
     // `$z = \mu + \sigma\epsilon$`
     let std = log_std.clone().exp();
-    let z = mean.clone() + std * eps;
+    let eps_sq = eps.clone() * eps.clone();
+    let z = mean + std * eps;
 
-    // log N(z | `$\mu$`, `$\sigma$`) per dim, summed across action dim.
-    let diff = z.clone() - mean;
-    let scaled = diff / log_std.clone().exp();
-    let scaled_sq = scaled.clone() * scaled;
+    // `$\log \mathcal{N}(z \mid \mu, \sigma^2)$` per dim, summed across action dim.
+    // By reparameterization `$(z - \mu)/\sigma \equiv \epsilon$` identically (zero
+    // pathwise derivative w.r.t. `$\mu$` and `$\log \sigma$`), so using `$\epsilon^2$`
+    // directly is gradient-identical while avoiding an extra `exp` and division by `$\sigma$`.
     let log_2pi = (2.0_f32 * std::f32::consts::PI).ln();
-    let per_dim_gauss: Tensor<2> = scaled_sq.mul_scalar(-0.5) - log_std - log_2pi * 0.5;
+    let per_dim_gauss: Tensor<2> = eps_sq.mul_scalar(-0.5) - log_std - log_2pi * 0.5;
 
     // Tanh Jacobian per dim: `$\log(1 - \tanh^2(z)) = 2(\ln 2 - z - \mathrm{softplus}(-2z))$`
     // Additionally, `$\text{action} = \text{scale} \cdot \tanh(z) + \text{bias}$` introduces a
@@ -282,36 +332,12 @@ impl SquashedGaussianPolicy<2> for SquashedGaussianPolicyHead {
     }
 }
 
-/// Draws `$\text{rows} \times \text{cols}$` iid standard-normal samples on CPU and stacks them into
-/// a `(rows, cols)` tensor on `device`. Callers own the RNG so the sampled noise stays reproducible
-/// under a seeded `rand::Rng`.
-// `rand`'s standard-normal sampler yields f64; the tensor being filled is f32.
-// Narrowing to the tensor's own dtype is the intent, and the sample is finite
-// by construction.
-#[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) fn standard_normal_tensor(
-    rows: usize,
-    cols: usize,
-    device: &Device,
-    rng: &mut (impl rand::Rng + ?Sized),
-) -> Tensor<2> {
-    use rand_distr::{Distribution, StandardNormal};
-    let mut data: Vec<f32> = Vec::with_capacity(rows * cols);
-    let normal = StandardNormal;
-    for _ in 0..(rows * cols) {
-        let x: f64 = normal.sample(rng);
-        data.push(x as f32);
-    }
-    Tensor::from_data(TensorData::new(data, vec![rows, cols]), device)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithms::sac::sac_agent::sample_noise;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-    use rlevo_core::config::ConstraintKind;
 
     /// A config template with valid values; individual tests perturb one field.
     fn valid_cfg() -> SquashedGaussianPolicyHeadConfig {
@@ -526,7 +552,7 @@ mod tests {
         let head: SquashedGaussianPolicyHead = cfg.try_init(&device).expect("valid head config");
         let obs = Tensor::<2>::from_data(TensorData::new(vec![0.2_f32, -0.3], vec![1, 2]), &device);
         let mut rng = StdRng::seed_from_u64(9);
-        let eps1: Tensor<2> = standard_normal_tensor(1, 1, &device, &mut rng);
+        let eps1: Tensor<2> = sample_noise(1, 1, &device, &mut rng);
         let eps2 = eps1.clone();
         let o1 = head.forward_sample(obs.clone(), eps1);
         let o2 = head.forward_sample(obs, eps2);
@@ -536,5 +562,364 @@ mod tests {
         let lp2 = o2.log_prob.into_scalar::<f32>();
         assert!((a1 - a2).abs() < 1e-6);
         assert!((lp1 - lp2).abs() < 1e-6);
+    }
+
+    /// `validate` and `try_init` must reject `log_std` bounds where `exp`
+    /// leaves `f32`'s normal range (`< -87.0`) or overflows (`> 88.0`) and
+    /// accept the exact inclusive boundary values (#1053).
+    #[test]
+    fn test_sac_policy_log_std_floor_and_ceiling_boundaries() {
+        let device = Device::flex();
+        for (bounds, label) in [
+            (Bounds::new(-120.0, -110.0), "reproducer below floor"),
+            (Bounds::new(-87.01, 2.0), "just below MIN_LOG_STD_FLOOR"),
+            (Bounds::new(-5.0, 88.01), "just above MAX_LOG_STD_CEILING"),
+        ] {
+            let cfg = SquashedGaussianPolicyHeadConfig {
+                log_std: bounds,
+                ..valid_cfg()
+            };
+            let Err(err) = cfg.try_init(&device) else {
+                panic!("{label} must be rejected");
+            };
+            assert_eq!(err.field, "log_std", "{label} error must name log_std");
+            assert!(
+                matches!(err.kind, ConstraintKind::Custom(_)),
+                "{label} error must be ConstraintKind::Custom, got {:?}",
+                err.kind
+            );
+        }
+
+        for (bounds, label) in [
+            (Bounds::new(MIN_LOG_STD_FLOOR, 2.0), "exact floor"),
+            (Bounds::new(-5.0, MAX_LOG_STD_CEILING), "exact ceiling"),
+            (
+                Bounds::new(MIN_LOG_STD_FLOOR, MAX_LOG_STD_CEILING),
+                "full valid span",
+            ),
+        ] {
+            let cfg = SquashedGaussianPolicyHeadConfig {
+                log_std: bounds,
+                ..valid_cfg()
+            };
+            assert!(
+                cfg.try_init(&device).is_ok(),
+                "{label} must be accepted by try_init"
+            );
+        }
+    }
+
+    /// Non-unit `action_scale` must subtract `action_dim * ln(|action_scale|)`
+    /// from `log_prob`, and `action_bias` must shift `action` without altering
+    /// `log_prob` (#459).
+    #[test]
+    fn test_sac_policy_logprob_non_unit_scale_and_bias_matches_hand_roll() {
+        let device = Device::flex();
+        let mean_vals = [0.2_f32, -0.4, 0.7];
+        let log_std_vals = [-0.5_f32, 0.1, 0.3];
+        let eps_vals = [0.5_f32, -1.2, 0.8];
+        let scale = 2.5_f32;
+        let bias = -0.3_f32;
+
+        let mean = Tensor::<2>::from_data(TensorData::new(mean_vals.to_vec(), [1, 3]), &device);
+        let log_std =
+            Tensor::<2>::from_data(TensorData::new(log_std_vals.to_vec(), [1, 3]), &device);
+        let eps = Tensor::<2>::from_data(TensorData::new(eps_vals.to_vec(), [1, 3]), &device);
+
+        let (action, log_prob) =
+            squashed_sample_log_prob(mean.clone(), log_std.clone(), eps.clone(), scale, bias);
+        let (_, unit_log_prob) = squashed_sample_log_prob(mean, log_std, eps, 1.0, 0.0);
+
+        let log_2pi = (2.0_f32 * std::f32::consts::PI).ln();
+        let mut expected_lp = 0.0_f32;
+        let mut expected_action = [0.0_f32; 3];
+        for i in 0..3 {
+            let z = mean_vals[i] + log_std_vals[i].exp() * eps_vals[i];
+            let gauss = -0.5 * eps_vals[i] * eps_vals[i] - log_std_vals[i] - 0.5 * log_2pi;
+            let jac = (1.0 - z.tanh().powi(2)).ln();
+            expected_lp += gauss - jac;
+            expected_action[i] = scale * z.tanh() + bias;
+        }
+        expected_lp -= 3.0 * scale.abs().ln();
+
+        let got_lp = log_prob.into_scalar::<f32>();
+        let got_unit_lp = unit_log_prob.into_scalar::<f32>();
+        assert!(
+            (got_lp - expected_lp).abs() < 1e-4,
+            "scaled log_prob {got_lp} must match hand-rolled {expected_lp}"
+        );
+        assert!(
+            ((got_unit_lp - got_lp) - 3.0 * scale.ln()).abs() < 1e-4,
+            "scale Jacobian delta must equal action_dim * ln(scale)"
+        );
+
+        let act_data = action.into_data().convert::<f32>();
+        let act_slice = act_data.as_slice::<f32>().expect("f32 action");
+        for i in 0..3 {
+            assert!(
+                (act_slice[i] - expected_action[i]).abs() < 1e-5,
+                "action[{i}] {} must match {}",
+                act_slice[i],
+                expected_action[i]
+            );
+        }
+    }
+
+    /// `forward_sample` must propagate finite, non-zero gradients into all four
+    /// linear layers, and the direct `eps^2` log-prob (#456) must match the
+    /// `(z - mean) / exp(log_std)` reference in both value and gradients (#459).
+    #[test]
+    fn test_sac_policy_forward_sample_backward_grads_and_eps_sq_parity() {
+        let device = Device::flex().autodiff();
+        let cfg = SquashedGaussianPolicyHeadConfig {
+            obs_dim: 4,
+            hidden: 8,
+            action_dim: 2,
+            log_std: Bounds::new(-5.0, 2.0),
+            action_scale: 2.0,
+            action_bias: -0.25,
+        };
+        let head = cfg.try_init(&device).expect("valid head config");
+        let obs = Tensor::<2>::from_data(
+            TensorData::new(vec![0.4_f32, -0.3, 0.7, -0.2, -0.5, 0.6, 0.1, 0.8], [2, 4]),
+            &device,
+        );
+        let eps = Tensor::<2>::from_data(
+            TensorData::new(vec![0.5_f32, -0.7, 1.1, -0.2], [2, 2]),
+            &device,
+        );
+
+        let out = head.forward_sample(obs.clone(), eps.clone());
+        let loss = out.action.sum() + out.log_prob.clone().sum();
+        let grads = loss.backward();
+        for (name, param) in [
+            ("fc1.weight", &head.fc1.weight),
+            ("fc2.weight", &head.fc2.weight),
+            ("mean.weight", &head.mean.weight),
+            ("log_std.weight", &head.log_std.weight),
+        ] {
+            let g = param
+                .grad(&grads)
+                .unwrap_or_else(|| panic!("{name} must receive a gradient"))
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32 grad");
+            assert!(
+                g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 0.0),
+                "{name} gradient must be finite and non-zero"
+            );
+        }
+
+        // Verify direct `eps^2` matches `(z - mean) / exp(log_std)` in both
+        // log_prob value and parameter gradients.
+        let (mean, log_std) = head.mean_and_log_std(obs);
+        let std = log_std.clone().exp();
+        let z = mean.clone() + std * eps;
+        let diff = z.clone() - mean;
+        let scaled = diff / log_std.clone().exp();
+        let log_2pi = (2.0_f32 * std::f32::consts::PI).ln();
+        let per_dim_gauss = (scaled.clone() * scaled).mul_scalar(-0.5) - log_std - log_2pi * 0.5;
+        let sp = softplus(z.clone().mul_scalar(-2.0), 1.0);
+        let per_dim_jac = (z.clone().neg() - sp + std::f32::consts::LN_2).mul_scalar(2.0);
+        let ref_lp = (per_dim_gauss - per_dim_jac)
+            .sum_dim(1)
+            .squeeze_dim::<1>(1)
+            .sub_scalar(2.0_f32.ln() * 2.0);
+        let ref_action = tanh(z).mul_scalar(2.0).add_scalar(-0.25);
+
+        let lp_got = out
+            .log_prob
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        let lp_ref = ref_lp
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        for (i, (a, b)) in lp_got.iter().zip(&lp_ref).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "log_prob[{i}] direct={a} vs restandardized={b}"
+            );
+        }
+
+        let ref_grads = (ref_action.sum() + ref_lp.sum()).backward();
+        for (name, param) in [
+            ("mean.weight", &head.mean.weight),
+            ("log_std.weight", &head.log_std.weight),
+        ] {
+            let g_got = param
+                .grad(&grads)
+                .expect("direct grad")
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            let g_ref = param
+                .grad(&ref_grads)
+                .expect("ref grad")
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32");
+            for (i, (a, b)) in g_got.iter().zip(&g_ref).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "{name}[{i}] grad mismatch: direct={a} vs ref={b}"
+                );
+            }
+        }
+    }
+
+    /// `mean_action` must bypass `log_std` completely — neither feeding
+    /// gradients into `log_std` nor reading its weights (#457).
+    #[test]
+    fn test_sac_policy_mean_action_skips_log_std_head() {
+        let device = Device::flex().autodiff();
+        let head = valid_cfg().try_init(&device).expect("valid head config");
+        let obs = Tensor::<2>::from_data(
+            TensorData::new(vec![0.1_f32, -0.2, 0.3, 0.4], [1, 4]),
+            &device,
+        );
+
+        let action = head.mean_action(obs);
+        let grads = action.sum().backward();
+        assert!(
+            head.mean.weight.grad(&grads).is_some(),
+            "mean_action must depend on mean head"
+        );
+        assert!(
+            head.log_std.weight.grad(&grads).is_none(),
+            "mean_action must not touch log_std head"
+        );
+    }
+
+    /// Empty minibatches (`batch == 0`) must yield empty `(0, action_dim)` and
+    /// `(0,)` tensors without panicking (#454).
+    #[test]
+    fn test_sac_policy_empty_batch_preserves_zero_batch_shapes() {
+        let device = Device::flex();
+        let head = valid_cfg().try_init(&device).expect("valid head config");
+        let obs = Tensor::<2>::from_data(TensorData::new(Vec::<f32>::new(), [0, 4]), &device);
+        let eps = Tensor::<2>::from_data(TensorData::new(Vec::<f32>::new(), [0, 2]), &device);
+
+        let sampled = head.forward_sample(obs.clone(), eps);
+        assert_eq!(
+            sampled.action.dims(),
+            [0, 2],
+            "empty batch forward_sample action shape must be [0, action_dim]"
+        );
+        assert_eq!(
+            sampled.log_prob.dims(),
+            [0],
+            "empty batch forward_sample log_prob shape must be [0]"
+        );
+
+        let det = head.deterministic_action(obs);
+        assert_eq!(
+            det.dims(),
+            [0, 2],
+            "empty batch deterministic_action shape must be [0, action_dim]"
+        );
+    }
+
+    /// Tanh saturation (`log_std` pinned at `log_std_max`/`log_std_min` with
+    /// large `|eps|`) and a seeded grid over `(mu, log_std, eps)` must keep
+    /// `log_prob` finite and `action` inside `[bias - scale, bias + scale]`
+    /// (#454, #459).
+    #[test]
+    fn test_sac_policy_saturation_and_seeded_grid_stay_finite_and_in_range() {
+        use rand::RngExt;
+
+        let device = Device::flex();
+        let scale = 2.5_f32;
+        let bias = -0.5_f32;
+        let lo = bias - scale.abs();
+        let hi = bias + scale.abs();
+
+        // 1. Saturated corners: log_std at bounds + extreme |eps|.
+        let mut mu_v = Vec::new();
+        let mut ls_v = Vec::new();
+        let mut eps_v = Vec::new();
+        for &m in &[-10.0_f32, 0.0, 10.0] {
+            for &ls in &[-20.0_f32, 2.0] {
+                for &e in &[-50.0_f32, -10.0, 0.0, 10.0, 50.0] {
+                    mu_v.push(m);
+                    ls_v.push(ls);
+                    eps_v.push(e);
+                }
+            }
+        }
+        let n = mu_v.len();
+        let (action, log_prob) = squashed_sample_log_prob(
+            Tensor::<2>::from_data(TensorData::new(mu_v, [n, 1]), &device),
+            Tensor::<2>::from_data(TensorData::new(ls_v, [n, 1]), &device),
+            Tensor::<2>::from_data(TensorData::new(eps_v, [n, 1]), &device),
+            scale,
+            bias,
+        );
+        let lp_vec = log_prob
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        let act_vec = action
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        assert!(
+            lp_vec.iter().all(|v| v.is_finite()),
+            "saturated log_prob must stay finite across all corners: {lp_vec:?}"
+        );
+        assert!(
+            act_vec
+                .iter()
+                .all(|&a| a.is_finite() && (lo - 1e-5..=hi + 1e-5).contains(&a)),
+            "saturated actions must stay in [{lo}, {hi}]"
+        );
+
+        // 2. Seeded 64-row grid over (mu, log_std, eps ~ N(0, 1)).
+        let mut rng = StdRng::seed_from_u64(314);
+        let rows = 64;
+        let cols = 3;
+        let mean_grid: Vec<f32> = (0..rows * cols)
+            .map(|_| rng.random_range(-5.0_f32..=5.0))
+            .collect();
+        let ls_grid: Vec<f32> = (0..rows * cols)
+            .map(|_| rng.random_range(-20.0_f32..=2.0))
+            .collect();
+        let eps_grid = sample_noise(rows, cols, &device, &mut rng);
+        let (grid_act, grid_lp) = squashed_sample_log_prob(
+            Tensor::<2>::from_data(TensorData::new(mean_grid, [rows, cols]), &device),
+            Tensor::<2>::from_data(TensorData::new(ls_grid, [rows, cols]), &device),
+            eps_grid,
+            scale,
+            bias,
+        );
+        let grid_lp_vec = grid_lp
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        let grid_act_vec = grid_act
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32");
+        assert!(
+            grid_lp_vec.iter().all(|v| v.is_finite()),
+            "seeded grid log_prob must stay finite"
+        );
+        assert!(
+            grid_act_vec
+                .iter()
+                .all(|&a| a.is_finite() && (lo - 1e-5..=hi + 1e-5).contains(&a)),
+            "seeded grid actions must stay inside [{lo}, {hi}]"
+        );
     }
 }

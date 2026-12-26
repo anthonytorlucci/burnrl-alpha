@@ -239,9 +239,9 @@ where
     ///
     /// Panics if `A`'s [`BoundedAction`] impl violates its length contract —
     /// i.e. if `A::low().len()` or `A::high().len()` differs from
-    /// `A::COMPONENTS`. `&'static [f32]` cannot carry that guarantee in the
-    /// type system (ADR 0053), so it is checked once here rather than being
-    /// discovered as an out-of-bounds index mid-episode.
+    /// `A::COMPONENTS` (ADR 0053) — or if `actor.action_dim() != A::COMPONENTS`.
+    /// Both are checked once at construction rather than being discovered as
+    /// an out-of-bounds index or silent truncation mid-episode.
     // Divisor/normalizer derived from a count -- batch size, minibatch count,
     // history length, iteration number. All are bounded by configured sizes far
     // below f32's 2^24 (f64's 2^53) exact-integer limit.
@@ -256,6 +256,13 @@ where
         config.validate()?;
         assert_batch_rank::<O, BOR>();
         assert_bounds_match_components::<A>();
+        let actor_dim = actor.action_dim();
+        assert_eq!(
+            actor_dim,
+            A::COMPONENTS,
+            "SacAgent: actor.action_dim() is {actor_dim}, but the action type has COMPONENTS = {}",
+            A::COMPONENTS,
+        );
         let device = device.autodiff();
         let plain_device = device.clone().without_autodiff();
         let actor = actor.train();
@@ -525,10 +532,8 @@ where
     /// Panics if the actor slot is poisoned — i.e. a previous
     /// [`learn_step`](Self::learn_step) unwound *inside* the actor's optimizer
     /// step. The agent cannot recover and must be rebuilt; see [`Slot`]. Also
-    /// panics if the actor's output tensor is not `f32`: that host-read is an
-    /// `.expect` on a named invariant, the form the Error Handling section of
-    /// `docs/rules.md` sanctions here because `act` returns a bare action and so
-    /// has no error channel to report the failure through.
+    /// panics if the actor's emitted action width disagrees with
+    /// `actor.action_dim()`, or if the output tensor is not `f32`.
     fn select(&self, obs: &O, training: bool, rng: &mut (impl Rng + ?Sized)) -> A {
         if training && self.step < self.config.learning_starts {
             let sample: Vec<f32> = (0..A::COMPONENTS)
@@ -553,20 +558,20 @@ where
         let batched_inner: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
 
         let action_dim = self.actor.get().action_dim();
-        let eps: Tensor<2> = if training {
-            sample_noise(1, action_dim, &self.plain_device, rng)
+        let raw: Tensor<2> = if training {
+            let eps = sample_noise(1, action_dim, &self.plain_device, rng);
+            self.actor_snapshot
+                .forward_sample(batched_inner, eps)
+                .action
         } else {
-            // `$\epsilon$` = 0 `$\Rightarrow$` z = `$\mu$`, which matches `deterministic_action`
-            // for a squashed-Gaussian policy (both evaluate to `$\text{scale} \cdot \tanh(\mu)$`).
-            Tensor::from_data(
-                TensorData::new(vec![0.0_f32; action_dim], vec![1, action_dim]),
-                &self.plain_device,
-            )
+            self.actor_snapshot.deterministic_action(batched_inner)
         };
-        let raw: Tensor<2> = self
-            .actor_snapshot
-            .forward_sample(batched_inner, eps)
-            .action;
+        assert_eq!(
+            raw.dims()[1],
+            action_dim,
+            "SacAgent: actor emitted action width {}, expected action_dim() = {action_dim}",
+            raw.dims()[1],
+        );
 
         let data = raw.into_data().convert::<f32>();
         let slice = data.as_slice::<f32>().expect("actor output is f32");
@@ -815,9 +820,10 @@ where
     /// # Panics
     ///
     /// Panics if any network slot is poisoned by an earlier unwind *inside* an
-    /// optimizer step. The three slots are stepped in sequence and never held
-    /// simultaneously, so such a panic poisons only the one network being
-    /// stepped.
+    /// optimizer step, or if a custom actor's `forward_sample` emits an action
+    /// tensor whose width disagrees with `actor.action_dim()`. The three slots
+    /// are stepped in sequence and never held simultaneously, so an optimizer
+    /// unwind poisons only the one network being stepped.
     ///
     /// # Errors
     ///
@@ -894,6 +900,12 @@ where
         let next_sample = self
             .actor_snapshot
             .forward_sample(next_t_inner.clone(), next_eps);
+        assert_eq!(
+            next_sample.action.dims()[1],
+            action_dim,
+            "SacAgent: actor forward_sample emitted action width {}, expected action_dim() = {action_dim}",
+            next_sample.action.dims()[1],
+        );
         let next_action = next_sample.action;
         let next_log_prob = next_sample.log_prob;
 
@@ -982,6 +994,12 @@ where
         {
             let eps: Tensor<2> = sample_noise(batch_size, action_dim, &device, rng);
             let sample = self.actor.get().forward_sample(obs_t.clone(), eps);
+            assert_eq!(
+                sample.action.dims()[1],
+                action_dim,
+                "SacAgent: actor forward_sample emitted action width {}, expected action_dim() = {action_dim}",
+                sample.action.dims()[1],
+            );
             let log_prob = sample.log_prob;
             // NOTE: canonical SAC uses `min(Q1(s,a), Q2(s,a))` in the actor
             // loss to pessimise the Q estimate the policy optimises against.
@@ -1080,20 +1098,17 @@ where
 // Narrowing to the tensor's own dtype is the intent, and the sample is finite
 // by construction.
 #[allow(clippy::cast_possible_truncation)]
-fn sample_noise(
+/// Draws `$\text{rows} \times \text{cols}$` iid standard-normal `f32` samples
+/// on CPU and uploads them as a `(rows, cols)` tensor on `device`.
+pub(crate) fn sample_noise(
     rows: usize,
     cols: usize,
     device: &Device,
     rng: &mut (impl Rng + ?Sized),
 ) -> Tensor<2> {
     use rand_distr::{Distribution, StandardNormal};
-    let mut data: Vec<f32> = Vec::with_capacity(rows * cols);
-    let normal = StandardNormal;
-    for _ in 0..(rows * cols) {
-        let x: f64 = normal.sample(rng);
-        data.push(x as f32);
-    }
-    Tensor::<2>::from_data(TensorData::new(data, vec![rows, cols]), device)
+    let data: Vec<f32> = StandardNormal.sample_iter(rng).take(rows * cols).collect();
+    Tensor::<2>::from_data(TensorData::new(data, [rows, cols]), device)
 }
 
 /// Driven through [`Agent`], the agent acts with exploration and learns
@@ -2250,5 +2265,222 @@ mod driven_tests {
                 ),
             ],
         );
+    }
+
+    #[derive(burn::module::Module, Debug)]
+    struct InspectSacActor {
+        inner: TinySacActor,
+        #[module(skip)]
+        sample_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        #[module(skip)]
+        det_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        #[module(skip)]
+        require_plain_det: bool,
+    }
+
+    impl SquashedGaussianPolicy<2> for InspectSacActor {
+        fn action_dim(&self) -> usize {
+            self.inner.action_dim()
+        }
+
+        fn forward_sample(
+            &self,
+            obs: Tensor<2>,
+            eps: Tensor<2>,
+        ) -> crate::algorithms::sac::sac_model::SampleOutput {
+            self.sample_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.forward_sample(obs, eps)
+        }
+
+        fn deterministic_action(&self, obs: Tensor<2>) -> Tensor<2> {
+            if self.require_plain_det {
+                assert!(
+                    !obs.device().is_autodiff(),
+                    "SAC evaluation deterministic_action must run on plain_device"
+                );
+            }
+            self.det_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.deterministic_action(obs)
+        }
+    }
+
+    #[derive(burn::module::Module, Debug)]
+    struct WrongWidthSacActor {
+        inner: TinySacActor,
+        reported_dim: usize,
+        emitted_dim: usize,
+    }
+
+    impl SquashedGaussianPolicy<2> for WrongWidthSacActor {
+        fn action_dim(&self) -> usize {
+            self.reported_dim
+        }
+
+        fn forward_sample(
+            &self,
+            obs: Tensor<2>,
+            _eps: Tensor<2>,
+        ) -> crate::algorithms::sac::sac_model::SampleOutput {
+            let batch = obs.dims()[0];
+            let device = obs.device();
+            crate::algorithms::sac::sac_model::SampleOutput {
+                action: Tensor::zeros([batch, self.emitted_dim], &device),
+                log_prob: Tensor::zeros([batch], &device),
+            }
+        }
+
+        fn deterministic_action(&self, obs: Tensor<2>) -> Tensor<2> {
+            let batch = obs.dims()[0];
+            Tensor::zeros([batch, self.emitted_dim], &obs.device())
+        }
+    }
+
+    /// `SacAgent::new` must fail fast when `actor.action_dim() != A::COMPONENTS`
+    /// (#466).
+    #[test]
+    #[should_panic(expected = "actor.action_dim()")]
+    fn test_sac_agent_new_panics_when_actor_action_dim_mismatches_components() {
+        let device = Device::flex();
+        let actor = WrongWidthSacActor {
+            inner: TinySacActor::new(&device),
+            reported_dim: 2,
+            emitted_dim: 2,
+        };
+        let _ = SacAgent::<WrongWidthSacActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+            actor,
+            tiny_critic(&device),
+            tiny_critic(&device),
+            SacTrainingConfig::default(),
+            device,
+        );
+    }
+
+    /// Evaluation `Agent::act` (`set_training(false)`) must dispatch to
+    /// `deterministic_action` on `plain_device` rather than `forward_sample`
+    /// (#457).
+    #[test]
+    fn test_sac_agent_eval_act_uses_deterministic_action_not_forward_sample() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let device = Device::flex();
+        let sample_calls = Arc::new(AtomicUsize::new(0));
+        let det_calls = Arc::new(AtomicUsize::new(0));
+        let actor = InspectSacActor {
+            inner: TinySacActor::new(&device),
+            sample_calls: Arc::clone(&sample_calls),
+            det_calls: Arc::clone(&det_calls),
+            require_plain_det: true,
+        };
+        let config = SacTrainingConfig {
+            learning_starts: 0,
+            ..SacTrainingConfig::default()
+        };
+        let mut agent =
+            SacAgent::<InspectSacActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                actor,
+                tiny_critic(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(5);
+        let obs = MaskObservation::new([0.2, -0.3]);
+
+        agent.set_training(false);
+        let _ = agent.act(&obs, &mut rng);
+        assert_eq!(
+            det_calls.load(Ordering::Relaxed),
+            1,
+            "eval Agent::act must call deterministic_action once"
+        );
+        assert_eq!(
+            sample_calls.load(Ordering::Relaxed),
+            0,
+            "eval Agent::act must not call forward_sample"
+        );
+
+        agent.set_training(true);
+        let _ = agent.act(&obs, &mut rng);
+        assert_eq!(
+            sample_calls.load(Ordering::Relaxed),
+            1,
+            "training Agent::act past learning_starts must call forward_sample"
+        );
+    }
+
+    /// A custom actor whose emitted action width disagrees with `action_dim()`
+    /// must panic in `select` (#453).
+    #[test]
+    #[should_panic(expected = "emitted action width")]
+    fn test_sac_agent_select_panics_when_actor_emits_wrong_action_width() {
+        let device = Device::flex();
+        let actor = WrongWidthSacActor {
+            inner: TinySacActor::new(&device),
+            reported_dim: 1,
+            emitted_dim: 2,
+        };
+        let mut agent = SacAgent::<
+            WrongWidthSacActor,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(
+            actor,
+            tiny_critic(&device),
+            tiny_critic(&device),
+            SacTrainingConfig {
+                learning_starts: 0,
+                ..SacTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(11);
+        agent.set_training(false);
+        let _ = agent.act(&MaskObservation::new([0.1, 0.2]), &mut rng);
+    }
+
+    /// A custom actor whose `forward_sample` emits a wrong action width must
+    /// panic in `learn_step` (#453).
+    #[test]
+    #[should_panic(expected = "emitted action width")]
+    fn test_sac_agent_learn_step_panics_when_actor_emits_wrong_action_width() {
+        use rlevo_core::action::ContinuousAction;
+
+        let device = Device::flex();
+        let actor = WrongWidthSacActor {
+            inner: TinySacActor::new(&device),
+            reported_dim: 1,
+            emitted_dim: 2,
+        };
+        let mut agent = SacAgent::<
+            WrongWidthSacActor,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(
+            actor,
+            tiny_critic(&device),
+            tiny_critic(&device),
+            SacTrainingConfig {
+                learning_starts: 1,
+                batch_size: 1,
+                replay_buffer_capacity: 8,
+                ..SacTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(12);
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let action = MaskContinuousAction::from_slice(&[0.0]);
+        agent.remember(obs, &action, 1.0, obs, EpisodeStatus::Running);
+        let _ = agent.learn_step(&mut rng);
     }
 }
