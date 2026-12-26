@@ -1,12 +1,13 @@
 //! Hyperparameter configuration for the C51 (Categorical DQN) algorithm.
 //!
 //! Mirrors [`crate::algorithms::dqn::dqn_config::DqnTrainingConfig`] for all
-//! shared training hyperparameters and adds the three categorical
-//! distributional parameters — `num_atoms`, `v_min`, and `v_max` — that
-//! define the fixed support over which return distributions are represented.
+//! shared training hyperparameters and adds the two categorical distributional
+//! parameters — `num_atoms` and `support` — that define the fixed support over
+//! which return distributions are represented.
 
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
+use rlevo_core::bounds::Bounds;
 use rlevo_core::config::{self, ConfigError, Validate};
 
 use crate::algorithms::c51::projection::atom_spacing;
@@ -17,9 +18,9 @@ use crate::target::TargetUpdate;
 ///
 /// Holds all hyperparameters required to initialise and train a
 /// [`crate::algorithms::c51::c51_agent::C51Agent`]. The distribution-specific
-/// fields are [`num_atoms`](Self::num_atoms), [`v_min`](Self::v_min), and
-/// [`v_max`](Self::v_max); the rest are the standard DQN knobs (learning
-/// rate, `$\gamma$`, `$\tau$`, `$\epsilon$` schedule, replay capacity, …).
+/// fields are [`num_atoms`](Self::num_atoms) and [`support`](Self::support);
+/// the rest are the standard DQN knobs (learning rate, `$\gamma$`, `$\tau$`,
+/// `$\epsilon$` schedule, replay capacity, …).
 #[derive(Clone, Debug)]
 pub struct C51TrainingConfig {
     /// Minibatch size sampled from the replay buffer each learn step.
@@ -97,11 +98,14 @@ pub struct C51TrainingConfig {
     /// the algorithm takes its name.
     pub num_atoms: usize,
 
-    /// Lower bound of the atom support `$z_0$`.
-    pub v_min: f32,
-
-    /// Upper bound of the atom support `$z_{N-1}$`.
-    pub v_max: f32,
+    /// Lower and upper bounds `[z_0, z_{N-1}]` of the fixed atom support.
+    ///
+    /// [`Bounds`] makes inverted (`lo > hi`) and `NaN` ranges unrepresentable
+    /// by construction (ADR 0027). [`Validate`] additionally rejects a
+    /// zero-width (`lo == hi`) or infinite-endpoint range and any range whose
+    /// `f32` atom spacing overflows or underflows, because a degenerate
+    /// support yields a zero or non-finite `$\Delta z$`.
+    pub support: Bounds,
 
     /// Optional gradient-norm / gradient-value clipping.
     pub clip_grad: Option<GradientClippingConfig>,
@@ -129,7 +133,7 @@ pub struct C51TrainingConfig {
 }
 
 impl C51TrainingConfig {
-    /// Spacing between adjacent atoms: `$\left (v_{\max} - v_{\min} \right ) / \left ( \text{num_atoms} - 1 \right )$`.
+    /// Spacing between adjacent atoms: `$\left (v_{\max} - v_{\min} \right ) / \left ( \text{num\_atoms} - 1 \right )$`.
     ///
     /// Delegates to `atom_spacing` so the support this config builds and the
     /// bin indices the categorical projection computes share one definition of
@@ -145,12 +149,16 @@ impl C51TrainingConfig {
     /// panicking.
     #[must_use]
     pub fn delta_z(&self) -> f32 {
-        atom_spacing(self.v_min, self.v_max, self.num_atoms)
+        atom_spacing(self.support.lo(), self.support.hi(), self.num_atoms)
     }
 }
 
 impl Default for C51TrainingConfig {
-    /// Returns defaults consistent with `CleanRL`'s reference C51 hyperparameters.
+    /// Returns defaults mirroring
+    /// [`DqnTrainingConfig::default`](crate::algorithms::dqn::dqn_config::DqnTrainingConfig::default)
+    /// for shared DQN hyperparameters, extended with Bellemare et al. (2017)'s
+    /// 51-atom `[-10.0, 10.0]` return support (note that `CleanRL`'s `c51.py`
+    /// uses 101 atoms on `[-100, 100]`).
     ///
     /// [`target_update`](Self::target_update) is a `$\tau$` = 0.005 Polyak step on **every**
     /// gradient update. That is bit-for-bit the pre-[`TargetUpdate`] behaviour: the old
@@ -171,8 +179,7 @@ impl Default for C51TrainingConfig {
             learning_starts: 1_000,
             train_frequency: 4,
             num_atoms: 51,
-            v_min: -10.0,
-            v_max: 10.0,
+            support: Bounds::new(-10.0, 10.0),
             clip_grad: Some(GradientClippingConfig::Value(100.0)),
             optimizer: AdamConfig::new(),
             prioritized_replay: None,
@@ -218,8 +225,13 @@ impl Validate for C51TrainingConfig {
         )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
         config::at_least(C, "num_atoms", self.num_atoms, 2)?;
-        config::distinct(C, "v_max", f64::from(self.v_min), f64::from(self.v_max))?;
-        config::ordered(C, "v_max", f64::from(self.v_min), f64::from(self.v_max))?;
+        config::nondegenerate_bounds(C, "support", self.support)?;
+        // `nondegenerate_bounds` checks finite, distinct endpoints in `f64`,
+        // which still admits a finite `Bounds` whose `f32` span overflows to
+        // `+inf` (e.g. `[-f32::MAX, f32::MAX]`) or whose `delta_z` underflows
+        // to `0.0`. Reject those here so `C51Support::new` can never panic on
+        // a validated config.
+        config::positive(C, "support", f64::from(self.delta_z()))?;
         if let Some(per) = &self.prioritized_replay {
             per.validate()?;
         }
@@ -248,21 +260,27 @@ mod tests {
     #[test]
     fn defaults_are_51_atoms_on_symmetric_support() {
         let cfg = C51TrainingConfig::default();
-        assert_eq!(cfg.num_atoms, 51);
-        assert_eq!(cfg.v_min, -10.0);
-        assert_eq!(cfg.v_max, 10.0);
+        assert_eq!(cfg.num_atoms, 51, "default atom count is 51");
+        assert_eq!(
+            cfg.support,
+            Bounds::new(-10.0, 10.0),
+            "default support is [-10.0, 10.0]"
+        );
     }
 
     #[test]
     fn delta_z_matches_uniform_spacing() {
         let cfg = C51TrainingConfig {
             num_atoms: 51,
-            v_min: -10.0,
-            v_max: 10.0,
+            support: Bounds::new(-10.0, 10.0),
             ..Default::default()
         };
         // 50 gaps spanning 20.0 → 0.4 per atom.
-        assert!((cfg.delta_z() - 0.4).abs() < 1e-6);
+        assert!(
+            (cfg.delta_z() - 0.4).abs() < 1e-6,
+            "expected delta_z == 0.4, got {}",
+            cfg.delta_z()
+        );
     }
 
     #[test]
@@ -356,13 +374,61 @@ mod tests {
     #[test]
     fn rejects_degenerate_support() {
         let err = C51TrainingConfig {
-            v_min: 5.0,
-            v_max: 5.0,
+            support: Bounds::new(5.0, 5.0),
             ..Default::default()
         }
         .validate()
-        .unwrap_err();
-        assert_eq!(err.field, "v_max");
+        .expect_err("zero-width support must be rejected");
+        assert_eq!(
+            err.field, "support",
+            "degenerate support error must name the support field"
+        );
+        assert!(
+            matches!(err.kind, ConstraintKind::DegenerateInterval { .. }),
+            "expected DegenerateInterval, got {:?}",
+            err.kind
+        );
+    }
+
+    #[test]
+    fn rejects_infinite_and_overflowing_support() {
+        let inf_err = C51TrainingConfig {
+            support: Bounds::new(-10.0, f32::INFINITY),
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("infinite support endpoint must be rejected");
+        assert_eq!(inf_err.field, "support", "error must name support");
+        assert!(
+            matches!(inf_err.kind, ConstraintKind::NotFinite { .. }),
+            "infinite endpoint must fail with NotFinite, got {:?}",
+            inf_err.kind
+        );
+
+        let overflow_err = C51TrainingConfig {
+            support: Bounds::new(-f32::MAX, f32::MAX),
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("support whose f32 span overflows to +inf must be rejected");
+        assert_eq!(overflow_err.field, "support", "error must name support");
+        assert!(
+            matches!(overflow_err.kind, ConstraintKind::NotFinite { .. }),
+            "overflowing delta_z must fail with NotFinite, got {:?}",
+            overflow_err.kind
+        );
+    }
+
+    #[test]
+    fn inverted_and_nan_supports_are_unrepresentable() {
+        assert!(
+            Bounds::try_new(10.0, -10.0).is_err(),
+            "inverted support bounds cannot be constructed"
+        );
+        assert!(
+            Bounds::try_new(f32::NAN, 10.0).is_err(),
+            "NaN support bounds cannot be constructed"
+        );
     }
 
     /// A batch larger than the buffer can never be sampled, so the agent

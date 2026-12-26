@@ -73,8 +73,7 @@ Distributional-specific hyperparameters:
 | Hyperparameter | Default | Source |
 |----------------|---------|--------|
 | `num_atoms` | 51 | Bellemare et al. (2017) — gives the algorithm its name |
-| `v_min` | $-$10.0 | Bellemare et al. (2017) |
-| `v_max` | 10.0 | Bellemare et al. (2017) |
+| `support` | `Bounds::new(-10.0, 10.0)` | Bellemare et al. (2017) |
 
 All standard DQN hyperparameters are inherited unchanged.
 

@@ -15,6 +15,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use rlevo::harness::evaluator::train;
+use rlevo_core::bounds::Bounds;
 use rlevo_environments::classic::cartpole::{CartPoleAction, CartPoleObservation};
 use rlevo_reinforcement_learning::algorithms::c51::c51_agent::C51Agent;
 use rlevo_reinforcement_learning::algorithms::c51::c51_config::C51TrainingConfig;
@@ -53,8 +54,8 @@ type Agent = C51Agent<MlpDistributionalQ, CartPoleObservation, CartPoleAction, 2
 /// produce identical initial weights. Callers must hold the [`flex_guard`] lock
 /// for the duration of the test.
 ///
-/// C51-specific settings: `num_atoms = 51` discretises the return distribution; `v_min = 0.0` /
-/// `v_max = 500.0` spans `CartPole`'s full 500-step cumulative-return range. The distributional
+/// C51-specific settings: `num_atoms = 51` discretises the return distribution;
+/// `support = Bounds::new(0.0, 500.0)` spans `CartPole`'s full 500-step cumulative-return range. The distributional
 /// loss is a categorical projection (cross-entropy over the projected Bellman target), in contrast
 /// to DQN's scalar Bellman MSE. The `$\epsilon$`-greedy schedule and replay configuration are
 /// otherwise equivalent to the DQN integration test.
@@ -79,8 +80,7 @@ fn fresh_agent(seed: u64) -> Agent {
         train_frequency: 4,
         replay_buffer_capacity: 50_000,
         num_atoms,
-        v_min: 0.0,
-        v_max: 500.0,
+        support: Bounds::new(0.0, 500.0),
         ..Default::default()
     };
     let model = c51_network(num_atoms, &device);
@@ -124,21 +124,20 @@ fn c51_cartpole_produces_finite_rewards() {
     assert_eq!(agent.skipped_updates(), 0, "a loss went non-finite");
 }
 
-/// `C51Agent::new` rejects a degenerate support (`v_min == v_max`) at
+/// `C51Agent::new` rejects a degenerate support (`lo == hi`) at
 /// construction time.
 #[test]
 fn c51_agent_new_rejects_degenerate_support() {
     let _guard = flex_guard();
     let device = seeded_device(1);
     let config = C51TrainingConfig {
-        v_min: 5.0,
-        v_max: 5.0,
+        support: Bounds::new(5.0, 5.0),
         ..C51TrainingConfig::default()
     };
     let model = c51_network(config.num_atoms, &device);
     let result = C51Agent::<_, CartPoleObservation, CartPoleAction, 2>::new(model, config, device);
     let err = result.unwrap_err();
-    assert_eq!(err.field, "v_max");
+    assert_eq!(err.field, "support");
 }
 
 // Reproducibility smoke test: two seeded back-to-back runs produce identical

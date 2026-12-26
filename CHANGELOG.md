@@ -245,6 +245,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`C51TrainingConfig::{v_min, v_max}` replaced by `support: Bounds`**
+  (`rlevo_reinforcement_learning::algorithms::c51`): inverted and `NaN`
+  supports are now unrepresentable by construction (ADR 0027), and
+  `C51TrainingConfig::validate` checks `config::nondegenerate_bounds`
+  plus finite positive `delta_z` on `support` (registered in
+  `bounds_strictness_guard`, ADR 0068). Replace `v_min: lo, v_max: hi`
+  with `support: Bounds::new(lo, hi)`.
 - **The off-policy configs refuse three settings that could never train,
   and `steps_per_episode` is removed** (`rlevo-reinforcement-learning`).
   - `steps_per_episode` is gone from `DqnTrainingConfig`,
@@ -684,6 +691,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **C51 projection, loss, diagnostics, and doc cleanup**
+  (`rlevo_reinforcement_learning::algorithms::c51`): bundled the atom
+  support tensor and its metadata into `C51Support` (reducing
+  `project_distribution` from 8 parameters to 5 and upgrading its shape
+  checks to release assertions), introduced crate-internal `Probs` /
+  `LogProbs` newtypes and shape assertions on
+  `categorical_cross_entropy_per_sample` and `categorical_kl_per_sample`,
+  moved `learn_step`'s `q_mean`, entropy, and PER KL calculations onto
+  the plain device without redundant autodiff clones, normalised
+  non-finite entropy diagnostics to `NaN`, corrected
+  `C51TrainingConfig::default` docs (Bellemare et al. 2017 rather than
+  CleanRL), and documented `C51Agent`'s panic contract on the struct.
 - **SAC $\alpha$ optimizer precision, caching, and docs**
   (`rlevo_reinforcement_learning::algorithms::sac`): `LogAlpha::adam_step`
   now accepts `alpha_lr` in `f64` directly instead of truncating to `f32` at

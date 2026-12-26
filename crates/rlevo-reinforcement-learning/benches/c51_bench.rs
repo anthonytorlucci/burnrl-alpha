@@ -14,6 +14,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use rlevo_core::agent::Agent as _;
+use rlevo_core::bounds::Bounds;
 use rlevo_core::environment::Environment;
 use rlevo_environments::classic::cartpole::{
     CartPole, CartPoleAction, CartPoleConfig, CartPoleObservation,
@@ -34,8 +35,7 @@ fn primed_agent(num_atoms: usize, batch_size: usize) -> Agent {
         learning_starts: 0,
         train_frequency: 1,
         num_atoms,
-        v_min: -10.0,
-        v_max: 10.0,
+        support: Bounds::new(-10.0, 10.0),
         ..Default::default()
     };
     let model = MlpDistributionalQConfig {
