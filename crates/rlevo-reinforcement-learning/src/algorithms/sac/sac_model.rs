@@ -46,17 +46,28 @@ pub struct SampleOutput {
 pub trait SquashedGaussianPolicy<const BOR: usize>: Module {
     /// Number of continuous action dimensions emitted per row. Needed by the
     /// agent to size the `$\epsilon$` noise tensor without another trait bound.
+    ///
+    /// # Invariant
+    ///
+    /// Both [`forward_sample`](Self::forward_sample) and
+    /// [`deterministic_action`](Self::deterministic_action) **must** return an
+    /// action tensor whose second axis (`dims()[1]`) equals `self.action_dim()`.
+    /// [`SacAgent`](super::sac_agent::SacAgent) asserts this width at
+    /// construction (`actor.action_dim() == A::COMPONENTS`) and after every
+    /// actor forward call.
     fn action_dim(&self) -> usize;
 
     /// Given a pre-drawn standard-normal noise `eps` of shape
-    /// `(batch, ...action)`, returns the squashed action and its
-    /// log-probability (shape `(batch,)`) under the current policy. The agent
-    /// runs it on the training actor and, for the Bellman target against
-    /// `next_obs`, on a [`valid`](Module::valid) snapshot of it.
+    /// `(batch, self.action_dim())`, returns the squashed action (shape
+    /// `(batch, self.action_dim())`) and its log-probability (shape `(batch,)`)
+    /// under the current policy. The agent runs it on the training actor and,
+    /// for the Bellman target against `next_obs`, on a [`valid`](Module::valid)
+    /// snapshot of it.
     fn forward_sample(&self, obs: Tensor<BOR>, eps: Tensor<2>) -> SampleOutput;
 
     /// Deterministic evaluation action (policy mean squashed) — used by
-    /// `SacAgent::act(training=false)`. Returns shape `(batch, ...action)`
-    /// already in the env's action range.
+    /// `SacAgent::act` when evaluation mode is active (`set_training(false)`).
+    /// Returns shape `(batch, self.action_dim())` already in the env's action
+    /// range.
     fn deterministic_action(&self, obs: Tensor<BOR>) -> Tensor<2>;
 }

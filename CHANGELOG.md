@@ -679,6 +679,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **SAC policy head validation, evaluation, and numerical cleanup**
+  (`rlevo_reinforcement_learning::algorithms::sac`):
+  `SquashedGaussianPolicyHeadConfig::validate` now rejects `log_std`
+  bounds outside `[-87.0, 88.0]` (preventing `exp(log_std)` underflow
+  below `f32::MIN_POSITIVE` and overflow above `f32::MAX`),
+  `SacAgent::new` asserts `actor.action_dim() == A::COMPONENTS`, and
+  `SacAgent` asserts the emitted action tensor width after actor forward
+  calls. `SquashedGaussianPolicyHead::mean_action` now skips the
+  `log_std` head, `SacAgent::act` in evaluation mode now dispatches to
+  `deterministic_action` instead of `forward_sample` with zero noise,
+  and `squashed_sample_log_prob` uses $\varepsilon^2$ directly rather
+  than recomputing $(z - \mu) / \exp(\log \sigma)$. Seeded SAC runs
+  change trajectories relative to `0.6.1` because `sample_noise` now
+  draws `StandardNormal` directly via `Distribution<f32>` instead of
+  `f64 as f32`.
 - **PPG policy-phase and update-event parity with PPO**
   (`rlevo_reinforcement_learning::algorithms::ppg`):
   `PpgAgent::policy_phase_update` now computes `explained_variance` and
