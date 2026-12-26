@@ -235,10 +235,24 @@ impl ModuleMapper for PolyakMapper {
         self.seen.insert(id);
         let tau = self.tau;
         param.map(move |target_tensor| {
+            // Exact boundary comparisons against the dyadic constants `1.0`
+            // (hard copy) and `0.0` (no-op) are intentional: any value strictly
+            // inside `(0.0, 1.0)` must take the blend path below, while `1.0`
+            // and `0.0` skip the `0.0 * NaN` multiplication and wasted tensor
+            // ops (#412).
+            #[allow(clippy::float_cmp)]
+            if tau == 1.0 {
+                return active.reshape(target_tensor.dims());
+            }
+            let target_plain = target_tensor.without_autodiff();
+            #[allow(clippy::float_cmp)]
+            if tau == 0.0 {
+                return target_plain;
+            }
             // Reshape the stored rank-1 value to the target's shape; `D` is
             // inferred from this `map_float<D>` call site. No host upload occurs.
-            let active_tensor: Tensor<D> = active.reshape(target_tensor.dims());
-            target_tensor.without_autodiff().mul_scalar(1.0 - tau) + active_tensor.mul_scalar(tau)
+            let active_tensor: Tensor<D> = active.reshape(target_plain.dims());
+            target_plain.mul_scalar(1.0 - tau) + active_tensor.mul_scalar(tau)
         })
     }
 }
@@ -1186,5 +1200,51 @@ mod tests {
                 assert_abs_diff_eq!(*got, want, epsilon = EPS);
             }
         }
+    }
+
+    /// Hard copy (`tau == 1.0`) must overwrite a non-finite target weight
+    /// directly instead of evaluating `NaN * 0.0 + active`, which would leave
+    /// `NaN` in place under IEEE-754 (#412).
+    #[test]
+    fn test_polyak_update_tau_one_overwrites_nan_target() {
+        use crate::algorithms::shared::params_are_plain;
+
+        let device = Device::flex().autodiff();
+        let active = TestNet::new(&device, ACTIVE_WEIGHT, ACTIVE_BIAS).train();
+        let nan_target = active.relabelled([[f32::NAN; 3]; 2], [f32::NAN; 2]).valid();
+
+        let updated = polyak_update(&active, nan_target, 1.0).expect("ids match by fixture");
+        assert!(
+            params_are_plain(&updated),
+            "hard-copied target must stay plain"
+        );
+        assert_eq!(
+            updated.flat(),
+            ACTIVE_FLAT,
+            "tau == 1.0 fast path must replace NaN target weights with active weights"
+        );
+    }
+
+    /// A no-op blend (`tau == 0.0`) must keep finite target weights intact
+    /// even when `active` holds `NaN`s, instead of evaluating
+    /// `target + NaN * 0.0 = NaN` (#412).
+    #[test]
+    fn test_polyak_update_tau_zero_ignores_nan_active() {
+        use crate::algorithms::shared::params_are_plain;
+
+        let device = Device::flex().autodiff();
+        let nan_active = TestNet::new(&device, [[f32::NAN; 3]; 2], [f32::NAN; 2]).train();
+        let target = nan_active.relabelled(TARGET_WEIGHT, TARGET_BIAS).train();
+
+        let updated = polyak_update(&nan_active, target, 0.0).expect("ids match by fixture");
+        assert!(
+            params_are_plain(&updated),
+            "tau == 0.0 target must still be detached"
+        );
+        assert_eq!(
+            updated.flat(),
+            TARGET_FLAT,
+            "tau == 0.0 fast path must leave target weights untouched even if active is NaN"
+        );
     }
 }

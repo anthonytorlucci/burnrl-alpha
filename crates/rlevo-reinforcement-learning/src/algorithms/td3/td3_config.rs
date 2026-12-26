@@ -62,6 +62,11 @@ pub struct Td3TrainingConfig {
     pub exploration_noise: f32,
     /// Standard deviation `$\sigma$` of the Gaussian noise added to the *target* actor's output
     /// during target-Q computation (target-policy smoothing). `0.2` matches `CleanRL`'s default.
+    ///
+    /// Validated to lie in `[0.0, 6.0 * noise_clip]`: past `$6\sigma$`, over 99.7% of draws
+    /// saturate the symmetric clip and smoothing silently degenerates into a two-point
+    /// `$\pm\text{noise\_clip}$` distribution; when `noise_clip == 0.0`, only
+    /// `policy_noise == 0.0` is accepted.
     pub policy_noise: f32,
     /// Symmetric clip applied to the target-policy-smoothing noise: the raw
     /// noise is bounded to `[-noise_clip, +noise_clip]` before being added to
@@ -156,17 +161,31 @@ impl Validate for Td3TrainingConfig {
         )?;
         config::in_range(
             C,
-            "policy_noise",
-            0.0,
-            f64::INFINITY,
-            f64::from(self.policy_noise),
-        )?;
-        config::in_range(
-            C,
             "noise_clip",
             0.0,
             f64::INFINITY,
             f64::from(self.noise_clip),
+        )?;
+        // Reject `policy_noise > 6.0 * noise_clip`: past 6 sigma, >99.7% of
+        // draws saturate the clip and Gaussian smoothing collapses to a
+        // two-point `±noise_clip` distribution. Also rejects a positive
+        // `policy_noise` paired with `noise_clip == 0.0` (which would silently
+        // clamp every noise draw to zero). Account for 1-ULP `f32` rounding
+        // when `noise_clip > 0.0` so valid `f32` pairs like `6.0_f32 * 0.1_f32`
+        // or deserialized `{ noise_clip: 0.35, policy_noise: 2.1 }` pass.
+        let exact_hi = 6.0 * f64::from(self.noise_clip);
+        let f32_hi = 6.0 * self.noise_clip;
+        let max_policy_noise = if self.noise_clip > 0.0 && f32_hi.is_finite() {
+            exact_hi.max(f64::from(f32_hi.next_up()))
+        } else {
+            exact_hi
+        };
+        config::in_range(
+            C,
+            "policy_noise",
+            0.0,
+            max_policy_noise,
+            f64::from(self.policy_noise),
         )?;
         config::at_least(C, "policy_frequency", self.policy_frequency, 1)?;
         // `target_update` carries no check here: `TargetUpdate` is valid by construction (`$\tau$`
@@ -394,6 +413,73 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+
+    /// `policy_noise` is capped at `6.0 * noise_clip` so target-policy
+    /// smoothing cannot silently collapse into a two-point `±noise_clip`
+    /// distribution (#452).
+    #[test]
+    fn test_td3config_bounds_policy_noise_against_noise_clip() {
+        // Exact boundary: 6.0 * 0.5 = 3.0 is accepted, as are non-dyadic `f32`
+        // 6x pairs such as `6.0_f32 * 0.1_f32` and `{ 0.35, 2.1 }`.
+        for (noise_clip, policy_noise) in [
+            (0.5_f32, 3.0_f32),
+            (0.1_f32, 6.0_f32 * 0.1_f32),
+            (0.35_f32, 2.1_f32),
+            (0.7_f32, 4.2_f32),
+        ] {
+            assert!(
+                Td3TrainingConfig {
+                    policy_noise,
+                    noise_clip,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok(),
+                "policy_noise = {policy_noise} at 6.0 * noise_clip ({noise_clip}) must be accepted"
+            );
+        }
+
+        // Just above boundary: rejected on `policy_noise`.
+        let err = Td3TrainingConfig {
+            noise_clip: 0.5,
+            policy_noise: 3.01,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("policy_noise > 6.0 * noise_clip must be rejected");
+        assert_eq!(
+            err.field, "policy_noise",
+            "oversized policy_noise must report the policy_noise field"
+        );
+        assert!(
+            matches!(err.kind, ConstraintKind::OutOfRange { .. }),
+            "expected OutOfRange for oversized policy_noise, got {:?}",
+            err.kind
+        );
+
+        // Zero clip permits zero noise and rejects positive noise.
+        assert!(
+            Td3TrainingConfig {
+                noise_clip: 0.0,
+                policy_noise: 0.0,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok(),
+            "zero policy_noise with zero noise_clip must be accepted"
+        );
+        let zero_clip_err = Td3TrainingConfig {
+            noise_clip: 0.0,
+            policy_noise: 0.1,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("positive policy_noise with zero noise_clip must be rejected");
+        assert_eq!(
+            zero_clip_err.field, "policy_noise",
+            "positive policy_noise with zero noise_clip must report policy_noise"
         );
     }
 }

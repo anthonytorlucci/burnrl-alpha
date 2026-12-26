@@ -2474,4 +2474,106 @@ mod update_telemetry_tests {
         );
         assert!((-20.0..=2.0).contains(&min) && min <= max && max <= 2.0);
     }
+
+    /// Multi-row staging content test (#374) for PPO: verifies that `update`
+    /// stages the exact 4 distinct rollout observations with intact `[f0, f1]`
+    /// row layout and no interleave or truncation.
+    #[test]
+    fn test_ppo_update_stages_multi_row_rollout_observations_with_intact_rows() {
+        use burn::nn::{Linear, LinearConfig};
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(burn::module::Module, Debug)]
+        struct SpyValue {
+            head: Linear,
+            #[module(skip)]
+            seen_autodiff: Arc<Mutex<Vec<Vec<f32>>>>,
+        }
+
+        impl PpoValue<2> for SpyValue {
+            fn forward(&self, obs: Tensor<2>) -> Tensor<1> {
+                if obs.device().is_autodiff() {
+                    let vals: Vec<f32> = obs
+                        .clone()
+                        .inner()
+                        .into_data()
+                        .convert::<f32>()
+                        .try_into_vec()
+                        .expect("f32 obs");
+                    self.seen_autodiff.lock().expect("lock").push(vals);
+                }
+                self.head.forward(obs).squeeze_dim::<1>(1)
+            }
+        }
+
+        let device = Device::flex();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = policies::CategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 4,
+            num_actions: 2,
+        }
+        .try_init(&device)
+        .expect("valid policy config");
+        let value = SpyValue {
+            head: LinearConfig::new(2, 1).init(&device),
+            seen_autodiff: Arc::clone(&seen),
+        };
+        let config = PpoTrainingConfig {
+            num_envs: 1,
+            num_steps: 4,
+            num_minibatches: 1,
+            update_epochs: 1,
+            ..Default::default()
+        };
+        let mut agent =
+            PpoAgent::<_, SpyValue, MaskObservation, 2>::new(policy, value, config, device, 10)
+                .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(42);
+
+        for k in 1_u8..=4 {
+            let kf = f32::from(k);
+            let obs = MaskObservation::new([kf, kf * 10.0]);
+            let next = MaskObservation::new([-kf, -kf * 10.0]);
+            let action: crate::test_support::MaskDiscreteAction = agent.act(&obs, &mut rng);
+            agent.on_transition(
+                Transition {
+                    obs: &obs,
+                    action: &action,
+                    reward: 1.0,
+                    next_obs: &next,
+                    status: EpisodeStatus::Running,
+                },
+                &mut rng,
+            );
+        }
+
+        let batches = seen.lock().expect("lock");
+        assert!(
+            !batches.is_empty(),
+            "PPO update must invoke value forward on the autodiff minibatch"
+        );
+        let first = &batches[0];
+        assert_eq!(first.len(), 8, "4 rows x 2 features for PPO minibatch");
+        let mut seen_ids = BTreeSet::new();
+        for row in 0..4 {
+            let k = first[2 * row];
+            assert!(
+                [1.0_f32, 2.0, 3.0, 4.0].contains(&k),
+                "PPO minibatch row {row} must hold a positive rollout obs, got {k}"
+            );
+            assert_eq!(
+                first[2 * row + 1],
+                k * 10.0,
+                "PPO minibatch row {row} second feature must stay paired with first"
+            );
+            seen_ids.insert(k.to_bits());
+        }
+        assert_eq!(
+            seen_ids.len(),
+            4,
+            "single-minibatch PPO update must stage all 4 distinct rollout rows"
+        );
+    }
 }
