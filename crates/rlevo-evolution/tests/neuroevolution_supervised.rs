@@ -80,7 +80,7 @@ fn weight_only_ga_fits_noisy_sine_directional() {
     // Fitness: mean squared error of the reconstructed net over the dataset.
     let mse_inputs = inputs;
     let mse_targets = targets;
-    let scorer = move |m: &SineMlp| -> f32 {
+    let scorer = move |m: &SineMlp, _row: usize| -> f32 {
         let preds = m.forward(mse_inputs.clone());
         let diff = preds - mse_targets.clone();
         let mse = diff.clone().mul(diff).mean();

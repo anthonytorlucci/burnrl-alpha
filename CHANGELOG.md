@@ -11,6 +11,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`Frozen<M, Obs, Act>` policy-to-agent bridge and parallel CRN rollout scoring**
+  (`rlevo-hybrid`, `rlevo-evolution`; ADR 0119):
+  - Added `rlevo_hybrid::Frozen<M, Obs, Act>` (`rlevo_hybrid::frozen`), a
+    device-free, Burn-free `Agent<Obs, Act>` adapter over any
+    `StatefulPolicy<Obs, Act>` with lazy `reset()` on first `act` and
+    hidden-state clearing on both `on_episode_end` and `set_training`, enabling
+    evolved policies to be evaluated through `Evaluator::run_suite`.
+  - `ModuleEvalFn` now scores unflattened population modules in parallel over
+    `rayon` by default via `into_par_iter().enumerate()` (requiring `M: Send`
+    only, never `M: Sync`), with `with_parallel(bool)` and `is_parallel()`
+    exposed on both `ModuleEvalFn` and `RolloutFitness`.
+  - Added `SeedPurpose::Rollout` in `rlevo_evolution::rng` for stateless Common
+    Random Numbers `(seed, episode_idx)` episode seeding in `RolloutFitness`,
+    guaranteeing parallel-vs-sequential bit-equality and replay determinism.
 - **Co-evolutionary population fitness fans** (`rlevo_evolution::coevolution`):
   `CoEAMetrics` now carries each population's five-number Tukey spread in the
   objective's natural sense (`fitness_a_{whisker_lo,q25,median,q75,whisker_hi}`
@@ -274,6 +288,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`ModuleEvalFn`, `RolloutFitness::new`, and `SeedPurpose` signatures**
+  (`rlevo-evolution`, `rlevo-hybrid`; ADR 0119):
+  - `ModuleEvalFn` scorers now take `(&M, usize)` (module plus row index) and
+    require `Send + Sync` (previously `Fn(&M) -> f32 + Send`).
+  - `RolloutFitness::new` now takes a seeded factory `Fn(u64) -> E + Send + Sync`
+    and a root `seed: u64` (`RolloutFitness::new(reshaper, env_factory, seed,
+    episodes_per_eval, max_steps_per_episode)`) instead of an unseeded
+    `Fn() -> E`.
+  - `rlevo_evolution::rng::SeedPurpose` gains a new `Rollout` variant
+    (breaking external exhaustive `match`es without a wildcard).
 - **`CoEAMetrics` and `CoEAState` layout changes**
   (`rlevo_evolution::coevolution`): `CoEAMetrics` gains ten public
   `fitness_{a,b}_{whisker_lo,q25,median,q75,whisker_hi}` fields (requiring

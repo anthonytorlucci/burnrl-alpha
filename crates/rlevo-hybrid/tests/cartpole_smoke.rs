@@ -10,7 +10,9 @@ use burn::nn::{Linear, LinearConfig};
 use burn::tensor::{Device, Tensor, TensorData, activation};
 
 use rlevo_core::action::DiscreteAction;
-use rlevo_environments::classic::cartpole::{CartPole, CartPoleAction, CartPoleObservation};
+use rlevo_environments::classic::cartpole::{
+    CartPole, CartPoleAction, CartPoleConfig, CartPoleObservation,
+};
 use rlevo_evolution::algorithms::ga::{GaConfig, GeneticAlgorithm};
 use rlevo_evolution::param_reshaper::ModuleReshaper;
 use rlevo_evolution::strategy::EvolutionaryLoop;
@@ -69,7 +71,14 @@ fn rollout_fitness_drives_two_generations_on_cartpole() {
 
     let fitness = RolloutFitness::new(
         reshaper,
-        CartPole::default,
+        |seed| {
+            CartPole::with_config(CartPoleConfig {
+                seed,
+                ..CartPoleConfig::default()
+            })
+            .expect("default CartPoleConfig with seed is valid")
+        },
+        42, // CRN seed
         1,  // episodes_per_eval
         50, // max_steps_per_episode (CartPole has no intrinsic cap)
     );

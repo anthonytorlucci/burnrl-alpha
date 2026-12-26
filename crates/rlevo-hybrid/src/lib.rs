@@ -15,16 +15,21 @@
 //!
 //! - [`rollout_fitness`] — [`RolloutFitness`], a
 //!   [`BatchFitnessFn`](rlevo_evolution::fitness::BatchFitnessFn) that scores a
-//!   population of flat policy parameters by running episodes against an
-//!   [`Environment`](rlevo_core::environment::Environment).
+//!   population of flat policy parameters in parallel by running seeded
+//!   episodes against an [`Environment`](rlevo_core::environment::Environment).
 //!   Hand it to an [`EvolutionaryLoop`](rlevo_evolution::EvolutionaryLoop)
 //!   with any flat-genome strategy to evolve a policy's weights.
 //! - [`policy`] — [`StatefulPolicy`], the rollout contract by which a policy
 //!   module carries per-episode state across a [`RolloutFitness`] rollout
 //!   (`Hidden = ()` for a memoryless one).
+//! - [`frozen`] — [`Frozen`], the device-free adapter that turns any
+//!   [`StatefulPolicy`] into an [`Agent`](rlevo_core::agent::Agent) so an
+//!   evolved policy can be evaluated through the harness.
 
+pub mod frozen;
 pub mod policy;
 pub mod rollout_fitness;
 
+pub use frozen::Frozen;
 pub use policy::StatefulPolicy;
 pub use rollout_fitness::RolloutFitness;
