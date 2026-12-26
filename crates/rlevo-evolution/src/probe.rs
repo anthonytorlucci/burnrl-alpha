@@ -135,9 +135,10 @@ fn strategy_metrics(m: &StrategyMetrics) -> Vec<Metric> {
 /// The two-population co-evolutionary summary as harness metrics.
 ///
 /// `coea/binding_fitness` is the canonical (engine-space) value — the weaker
-/// population's best — while the per-population `best`/`mean` fields are in the
-/// objective's natural declared sense (ADR 0023). Emitting both keeps that
-/// distinction visible in the report rather than collapsing it.
+/// population's best — while the per-population `best`, `mean`, and five-number
+/// spread fields (`coea/fitness_a/*`, `coea/fitness_b/*`) are in the
+/// objective's natural declared sense (ADR 0023 / 0035). Emitting both keeps
+/// that distinction visible in the report rather than collapsing it.
 #[allow(clippy::cast_precision_loss)]
 fn coea_metrics(m: &CoEAMetrics) -> Vec<Metric> {
     vec![
@@ -149,6 +150,28 @@ fn coea_metrics(m: &CoEAMetrics) -> Vec<Metric> {
         scalar(CoEAMetrics::MEAN_FITNESS_B, f64::from(m.mean_fitness_b)),
         scalar(CoEAMetrics::HOF_SIZE_A, m.hof_size_a as f64),
         scalar(CoEAMetrics::HOF_SIZE_B, m.hof_size_b as f64),
+        scalar(
+            CoEAMetrics::FITNESS_A_WHISKER_LO,
+            f64::from(m.fitness_a_whisker_lo),
+        ),
+        scalar(CoEAMetrics::FITNESS_A_Q25, f64::from(m.fitness_a_q25)),
+        scalar(CoEAMetrics::FITNESS_A_MEDIAN, f64::from(m.fitness_a_median)),
+        scalar(CoEAMetrics::FITNESS_A_Q75, f64::from(m.fitness_a_q75)),
+        scalar(
+            CoEAMetrics::FITNESS_A_WHISKER_HI,
+            f64::from(m.fitness_a_whisker_hi),
+        ),
+        scalar(
+            CoEAMetrics::FITNESS_B_WHISKER_LO,
+            f64::from(m.fitness_b_whisker_lo),
+        ),
+        scalar(CoEAMetrics::FITNESS_B_Q25, f64::from(m.fitness_b_q25)),
+        scalar(CoEAMetrics::FITNESS_B_MEDIAN, f64::from(m.fitness_b_median)),
+        scalar(CoEAMetrics::FITNESS_B_Q75, f64::from(m.fitness_b_q75)),
+        scalar(
+            CoEAMetrics::FITNESS_B_WHISKER_HI,
+            f64::from(m.fitness_b_whisker_hi),
+        ),
     ]
 }
 
@@ -479,6 +502,50 @@ mod tests {
         }
     }
 
+    /// Each co-evolutionary spread value is emitted under its own name.
+    #[test]
+    fn coea_spread_is_emitted_under_its_names() {
+        let m = super::CoEAMetrics {
+            generation: 1,
+            best_fitness_a: 5.0,
+            best_fitness_b: 15.0,
+            mean_fitness_a: 3.0,
+            mean_fitness_b: 13.0,
+            binding_fitness: 5.0,
+            hof_size_a: 0,
+            hof_size_b: 0,
+            fitness_a_whisker_lo: 1.0,
+            fitness_a_q25: 2.0,
+            fitness_a_median: 3.0,
+            fitness_a_q75: 4.0,
+            fitness_a_whisker_hi: 5.0,
+            fitness_b_whisker_lo: 11.0,
+            fitness_b_q25: 12.0,
+            fitness_b_median: 13.0,
+            fitness_b_q75: 14.0,
+            fitness_b_whisker_hi: 15.0,
+        };
+        let read = super::coea_metrics(&m);
+        for (name, value) in [
+            (super::CoEAMetrics::FITNESS_A_WHISKER_LO, 1.0),
+            (super::CoEAMetrics::FITNESS_A_Q25, 2.0),
+            (super::CoEAMetrics::FITNESS_A_MEDIAN, 3.0),
+            (super::CoEAMetrics::FITNESS_A_Q75, 4.0),
+            (super::CoEAMetrics::FITNESS_A_WHISKER_HI, 5.0),
+            (super::CoEAMetrics::FITNESS_B_WHISKER_LO, 11.0),
+            (super::CoEAMetrics::FITNESS_B_Q25, 12.0),
+            (super::CoEAMetrics::FITNESS_B_MEDIAN, 13.0),
+            (super::CoEAMetrics::FITNESS_B_Q75, 14.0),
+            (super::CoEAMetrics::FITNESS_B_WHISKER_HI, 15.0),
+        ] {
+            let got = scalar_named(&read, name);
+            assert!(
+                got.is_some_and(|v| (v - value).abs() < 1e-9),
+                "{name}: {got:?}"
+            );
+        }
+    }
+
     /// The metric names are wire format, pinned here as strings: a report or
     /// recording an earlier binary wrote carries them, so changing one of the
     /// constants is a breaking change, not a rename. Each summary emits every
@@ -523,6 +590,16 @@ mod tests {
             binding_fitness: 0.0,
             hof_size_a: 0,
             hof_size_b: 0,
+            fitness_a_whisker_lo: 0.0,
+            fitness_a_q25: 0.0,
+            fitness_a_median: 0.0,
+            fitness_a_q75: 0.0,
+            fitness_a_whisker_hi: 0.0,
+            fitness_b_whisker_lo: 0.0,
+            fitness_b_q25: 0.0,
+            fitness_b_median: 0.0,
+            fitness_b_q75: 0.0,
+            fitness_b_whisker_hi: 0.0,
         };
         assert_eq!(
             names(super::coea_metrics(&coea)),
@@ -535,6 +612,16 @@ mod tests {
                 "coea/mean_fitness_b",
                 "coea/hof_size_a",
                 "coea/hof_size_b",
+                "coea/fitness_a/whisker_lo",
+                "coea/fitness_a/q25",
+                "coea/fitness_a/median",
+                "coea/fitness_a/q75",
+                "coea/fitness_a/whisker_hi",
+                "coea/fitness_b/whisker_lo",
+                "coea/fitness_b/q25",
+                "coea/fitness_b/median",
+                "coea/fitness_b/q75",
+                "coea/fitness_b/whisker_hi",
             ]
         );
     }

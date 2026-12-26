@@ -24,12 +24,14 @@ use super::CoEvolutionaryAlgorithm;
 /// Per-generation summary for a co-evolutionary run.
 ///
 /// The [`CoEAMetrics`] analogue of
-/// [`StrategyMetrics`](crate::strategy::StrategyMetrics), but tracking both
-/// populations separately so a benchmark report can plot per-population
-/// dynamics. The four `best_fitness_*` / `mean_fitness_*` display fields are
+/// [`StrategyMetrics`](crate::strategy::StrategyMetrics), tracking both
+/// populations separately so a benchmark report or recording can plot
+/// per-population dynamics and fitness fans. The per-population `best_fitness_*`,
+/// `mean_fitness_*`, and five-number spread fields (`fitness_{a,b}_*`) are
 /// reported in the objective's **natural** declared sense (parity with
-/// single-population `StrategyMetrics`); the separate `binding_fitness` field
-/// stays canonical (engine-space) (ADR 0023).
+/// single-population `StrategyMetrics`, so `whisker_lo` stays the numerically
+/// lower end under `Minimize`); the separate `binding_fitness` field stays
+/// canonical (engine-space) (ADR 0023 / 0035).
 ///
 /// # Metric names
 ///
@@ -37,9 +39,11 @@ use super::CoEvolutionaryAlgorithm;
 /// [`GenerationProbe`](rlevo_core::evaluation::GenerationProbe) impl reports
 /// each field as a scalar under the name in the associated constant of the
 /// same name: [`binding_fitness`](Self::binding_fitness) as
-/// [`BINDING_FITNESS`](Self::BINDING_FITNESS), `"coea/binding_fitness"`. Read a
-/// trial's report through the constants. The strings are wire format: a report
-/// or recording an earlier binary wrote carries them.
+/// [`BINDING_FITNESS`](Self::BINDING_FITNESS), `"coea/binding_fitness"`, and
+/// each population's five-number spread under `"coea/fitness_a/..."` and
+/// `"coea/fitness_b/..."`. Read a trial's report through the constants. The
+/// strings are wire format: a report or recording an earlier binary wrote
+/// carries them.
 #[derive(Debug, Clone)]
 pub struct CoEAMetrics {
     /// Number of completed simultaneous-update generations.
@@ -65,6 +69,36 @@ pub struct CoEAMetrics {
     pub hof_size_a: usize,
     /// Hall-of-fame archive size for population B (`0` if no archive).
     pub hof_size_b: usize,
+    /// Lower Tukey whisker of population A's finite fitnesses this generation,
+    /// in the objective's **natural** declared sense.
+    pub fitness_a_whisker_lo: f32,
+    /// First quartile of population A's finite fitnesses this generation, in
+    /// the objective's **natural** declared sense.
+    pub fitness_a_q25: f32,
+    /// Median of population A's finite fitnesses this generation, in the
+    /// objective's **natural** declared sense.
+    pub fitness_a_median: f32,
+    /// Third quartile of population A's finite fitnesses this generation, in
+    /// the objective's **natural** declared sense.
+    pub fitness_a_q75: f32,
+    /// Upper Tukey whisker of population A's finite fitnesses this generation,
+    /// in the objective's **natural** declared sense.
+    pub fitness_a_whisker_hi: f32,
+    /// Lower Tukey whisker of population B's finite fitnesses this generation,
+    /// in the objective's **natural** declared sense.
+    pub fitness_b_whisker_lo: f32,
+    /// First quartile of population B's finite fitnesses this generation, in
+    /// the objective's **natural** declared sense.
+    pub fitness_b_q25: f32,
+    /// Median of population B's finite fitnesses this generation, in the
+    /// objective's **natural** declared sense.
+    pub fitness_b_median: f32,
+    /// Third quartile of population B's finite fitnesses this generation, in
+    /// the objective's **natural** declared sense.
+    pub fitness_b_q75: f32,
+    /// Upper Tukey whisker of population B's finite fitnesses this generation,
+    /// in the objective's **natural** declared sense.
+    pub fitness_b_whisker_hi: f32,
 }
 
 impl CoEAMetrics {
@@ -84,6 +118,26 @@ impl CoEAMetrics {
     pub const HOF_SIZE_A: &str = "coea/hof_size_a";
     /// The name the loop reports [`hof_size_b`](Self::hof_size_b) under.
     pub const HOF_SIZE_B: &str = "coea/hof_size_b";
+    /// The name the loop reports [`fitness_a_whisker_lo`](Self::fitness_a_whisker_lo) under.
+    pub const FITNESS_A_WHISKER_LO: &str = "coea/fitness_a/whisker_lo";
+    /// The name the loop reports [`fitness_a_q25`](Self::fitness_a_q25) under.
+    pub const FITNESS_A_Q25: &str = "coea/fitness_a/q25";
+    /// The name the loop reports [`fitness_a_median`](Self::fitness_a_median) under.
+    pub const FITNESS_A_MEDIAN: &str = "coea/fitness_a/median";
+    /// The name the loop reports [`fitness_a_q75`](Self::fitness_a_q75) under.
+    pub const FITNESS_A_Q75: &str = "coea/fitness_a/q75";
+    /// The name the loop reports [`fitness_a_whisker_hi`](Self::fitness_a_whisker_hi) under.
+    pub const FITNESS_A_WHISKER_HI: &str = "coea/fitness_a/whisker_hi";
+    /// The name the loop reports [`fitness_b_whisker_lo`](Self::fitness_b_whisker_lo) under.
+    pub const FITNESS_B_WHISKER_LO: &str = "coea/fitness_b/whisker_lo";
+    /// The name the loop reports [`fitness_b_q25`](Self::fitness_b_q25) under.
+    pub const FITNESS_B_Q25: &str = "coea/fitness_b/q25";
+    /// The name the loop reports [`fitness_b_median`](Self::fitness_b_median) under.
+    pub const FITNESS_B_MEDIAN: &str = "coea/fitness_b/median";
+    /// The name the loop reports [`fitness_b_q75`](Self::fitness_b_q75) under.
+    pub const FITNESS_B_Q75: &str = "coea/fitness_b/q75";
+    /// The name the loop reports [`fitness_b_whisker_hi`](Self::fitness_b_whisker_hi) under.
+    pub const FITNESS_B_WHISKER_HI: &str = "coea/fitness_b/whisker_hi";
 }
 
 /// Runs a [`CoEvolutionaryAlgorithm`] one generation per call, owning the
@@ -109,9 +163,10 @@ impl CoEAMetrics {
 /// **canonical** `binding_fitness = min(best_a, best_b)` (canonical maximise,
 /// no negation): the weaker population — the lower canonical fitness — is the
 /// binding constraint, and a higher binding value is better.
-/// The per-population `best_fitness_{a,b}` / `mean_fitness_{a,b}` in
-/// [`CoEAMetrics`] are reported in the objective's **natural** sense (ADR 0023);
-/// only `binding_fitness` stays canonical.
+/// The per-population `best_fitness_{a,b}`, `mean_fitness_{a,b}`, and
+/// five-number spread fields (`fitness_{a,b}_*`) in [`CoEAMetrics`] are
+/// reported in the objective's **natural** sense (ADR 0023 / 0035); only
+/// `binding_fitness` stays canonical.
 ///
 /// Per-generation metrics are emitted through `tracing` with structured
 /// per-population fields and reported through `GenerationProbe::emit_metrics`.
@@ -469,5 +524,212 @@ mod tests {
         evo_loop.step();
         assert_eq!(evo_loop.generation(), 2, "the second call ran a generation");
         assert!(evo_loop.is_done());
+    }
+
+    /// Two distinct populations with asymmetric outliers and a broken `NaN`
+    /// member each, declared under `sense`:
+    /// - Population A finite sorted: `[1, 2, 3, 4, 5, 6, 7, 100]` (`100` above
+    ///   upper fence `11.5`) → natural spread `[1.0, 2.75, 4.5, 6.25, 7.0]`.
+    /// - Population B finite sorted: `[-200, 10, 20, 30, 40, 50, 60, 70]`
+    ///   (`-200` below lower fence `-35.0`) → natural spread
+    ///   `[10.0, 17.5, 35.0, 52.5, 70.0]`.
+    struct DistinctSpreadOutliers(ObjectiveSense);
+
+    impl CoupledFitness for DistinctSpreadOutliers {
+        fn evaluate_coupled(&self, populations: &[Tensor<2>]) -> Vec<Tensor<1>> {
+            debug_assert_eq!(populations.len(), 2);
+            let a = vec![3.0_f32, 100.0, 1.0, 7.0, 2.0, 6.0, 4.0, 5.0, f32::NAN];
+            let b = vec![
+                40.0_f32,
+                -200.0,
+                70.0,
+                10.0,
+                60.0,
+                20.0,
+                50.0,
+                30.0,
+                f32::NAN,
+            ];
+            let device = populations[0].device();
+            assert_eq!(populations[0].dims()[0], a.len());
+            assert_eq!(populations[1].dims()[0], b.len());
+            vec![
+                Tensor::<1>::from_data(TensorData::new(a, [9]), &device),
+                Tensor::<1>::from_data(TensorData::new(b, [9]), &device),
+            ]
+        }
+
+        fn sense(&self) -> ObjectiveSense {
+            self.0
+        }
+    }
+
+    fn ga_config_sized(pop_size: usize, genome_dim: usize) -> GaConfig {
+        GaConfig {
+            pop_size,
+            genome_dim,
+            bounds: Bounds::new(0.0, 1.0),
+            mutation_sigma: NonNegativeRate::new(0.1),
+            selection: GaSelection::Tournament { size: 2 },
+            crossover: GaCrossover::Uniform {
+                p: Probability::new(0.5),
+            },
+            replacement: GaReplacement::Elitist { elitism_k: 1 },
+        }
+    }
+
+    fn spread_a(m: &CoEAMetrics) -> [f32; 5] {
+        [
+            m.fitness_a_whisker_lo,
+            m.fitness_a_q25,
+            m.fitness_a_median,
+            m.fitness_a_q75,
+            m.fitness_a_whisker_hi,
+        ]
+    }
+
+    fn spread_b(m: &CoEAMetrics) -> [f32; 5] {
+        [
+            m.fitness_b_whisker_lo,
+            m.fitness_b_q25,
+            m.fitness_b_median,
+            m.fitness_b_q75,
+            m.fitness_b_whisker_hi,
+        ]
+    }
+
+    fn assert_spread_close(actual: [f32; 5], expected: [f32; 5], label: &str) {
+        assert!(
+            actual.windows(2).all(|w| w[0] <= w[1]),
+            "{label}: spread must ascend numerically: {actual:?}"
+        );
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-5 * e.abs().max(1.0),
+                "{label}: value {i} is {a}, expected {e}, in {actual:?}"
+            );
+        }
+    }
+
+    /// For both `CompetitiveCoEA` and `CooperativeCoEA` and both senses, each
+    /// population's five spread numbers match the exact natural-space spread of
+    /// the fitness its strategy was told (with outliers excluded from whiskers
+    /// and `NaN` excluded cleanly), while `binding_fitness` stays canonical.
+    #[test]
+    fn both_coea_loops_report_exact_natural_spreads_in_both_senses() {
+        use crate::coevolution::{CooperativeCoEA, CooperativeCoEAParams, RepresentativePolicy};
+
+        let expected_a = [1.0_f32, 2.75, 4.5, 6.25, 7.0];
+        let expected_b = [10.0_f32, 17.5, 35.0, 52.5, 70.0];
+
+        for sense in [ObjectiveSense::Maximize, ObjectiveSense::Minimize] {
+            let expected_binding = match sense {
+                ObjectiveSense::Maximize => 70.0_f32,
+                ObjectiveSense::Minimize => -1.0_f32,
+            };
+
+            {
+                let algo = CompetitiveCoEA::new(
+                    GeneticAlgorithm::new(),
+                    GeneticAlgorithm::new(),
+                    DistinctSpreadOutliers(sense),
+                );
+                let params = CompetitiveCoEAParams {
+                    params_a: ga_config_sized(9, 2),
+                    params_b: ga_config_sized(9, 2),
+                };
+                let mut evo_loop = CoEvolutionaryLoop::new(algo, params, 11, Device::flex(), 2)
+                    .expect("valid params");
+                evo_loop.reset();
+                evo_loop.step();
+                let m = evo_loop.latest_metrics().expect("competitive metrics");
+                assert_spread_close(spread_a(m), expected_a, &format!("competitive A {sense:?}"));
+                assert_spread_close(spread_b(m), expected_b, &format!("competitive B {sense:?}"));
+                approx::assert_relative_eq!(m.binding_fitness, expected_binding, epsilon = 1e-6);
+            }
+
+            {
+                let algo = CooperativeCoEA::new(
+                    GeneticAlgorithm::new(),
+                    GeneticAlgorithm::new(),
+                    DistinctSpreadOutliers(sense),
+                );
+                let params = CooperativeCoEAParams::new(
+                    ga_config_sized(9, 1),
+                    ga_config_sized(9, 1),
+                    vec![0],
+                    2,
+                    RepresentativePolicy::Best,
+                    0,
+                )
+                .expect("valid cooperative params");
+                let mut evo_loop = CoEvolutionaryLoop::new(algo, params, 11, Device::flex(), 2)
+                    .expect("valid params");
+                evo_loop.reset();
+                evo_loop.step();
+                let m = evo_loop.latest_metrics().expect("cooperative metrics");
+                assert_spread_close(spread_a(m), expected_a, &format!("cooperative A {sense:?}"));
+                assert_spread_close(spread_b(m), expected_b, &format!("cooperative B {sense:?}"));
+                approx::assert_relative_eq!(m.binding_fitness, expected_binding, epsilon = 1e-6);
+            }
+        }
+    }
+
+    /// Before the first generation, `CoEAState::new` initializes both spreads
+    /// to `NaN` (matching `mean_a` / `mean_b`). After an all-`NaN` generation,
+    /// every spread entry is the infinite broken sentinel (`$-\infty$` under
+    /// `Maximize`, `$+\infty$` under `Minimize`) — never `NaN`.
+    #[test]
+    fn initial_spread_is_nan_and_all_nan_generation_is_infinite_sentinel() {
+        struct AllNanSense(ObjectiveSense);
+        impl CoupledFitness for AllNanSense {
+            fn evaluate_coupled(&self, populations: &[Tensor<2>]) -> Vec<Tensor<1>> {
+                populations
+                    .iter()
+                    .map(|p| {
+                        let n = p.dims()[0];
+                        Tensor::<1>::from_data(TensorData::new(vec![f32::NAN; n], [n]), &p.device())
+                    })
+                    .collect()
+            }
+            fn sense(&self) -> ObjectiveSense {
+                self.0
+            }
+        }
+
+        for sense in [ObjectiveSense::Maximize, ObjectiveSense::Minimize] {
+            let algo = CompetitiveCoEA::new(
+                GeneticAlgorithm::new(),
+                GeneticAlgorithm::new(),
+                AllNanSense(sense),
+            );
+            let params = CompetitiveCoEAParams {
+                params_a: ga_config(),
+                params_b: ga_config(),
+            };
+            let mut rng = StdRng::seed_from_u64(3);
+            let device = Device::flex();
+            let init_state = algo.init(&params, &mut rng, &device);
+            let pre = algo.metrics(&init_state);
+            assert!(
+                spread_a(&pre).iter().all(|v| v.is_nan()),
+                "{sense:?}: pre-step spread_a must be NaN, got {:?}",
+                spread_a(&pre)
+            );
+            assert!(
+                spread_b(&pre).iter().all(|v| v.is_nan()),
+                "{sense:?}: pre-step spread_b must be NaN, got {:?}",
+                spread_b(&pre)
+            );
+
+            let (_next, post) = algo.step(&params, init_state, &mut rng, &device);
+            let expected = match sense {
+                ObjectiveSense::Maximize => f32::NEG_INFINITY,
+                ObjectiveSense::Minimize => f32::INFINITY,
+            };
+            for v in spread_a(&post).into_iter().chain(spread_b(&post)) {
+                assert_eq!(v.to_bits(), expected.to_bits(), "{sense:?}: got {v}");
+            }
+        }
     }
 }
