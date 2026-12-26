@@ -67,6 +67,17 @@ pub struct LearnOutcome {
 /// - `target_net` is a [`valid`](burn::module::Module::valid) snapshot of the policy, on the
 ///   plain device, so computing bootstrap quantiles never builds an autodiff
 ///   graph.
+///
+/// # Panics
+///
+/// Methods that read the policy network or check its output width —
+/// [`learn_step`](Self::learn_step), [`act_greedy_with`](Self::act_greedy_with),
+/// [`inference_net`](Self::inference_net), and the greedy branch of
+/// [`Agent::act`] — panic if the policy `Slot` was poisoned by a panic inside
+/// an earlier optimizer step, or if the model's output shape disagrees with
+/// `A::ACTION_COUNT` or [`QrDqnTrainingConfig::num_quantiles`]. See
+/// [`learn_step`](Self::learn_step) and
+/// [`act_greedy_with`](Self::act_greedy_with) for details.
 pub struct QrDqnAgent<M, O, A, const BOR: usize>
 where
     M: DqnModel<BOR, 3>,
@@ -79,6 +90,9 @@ where
     /// without building an autodiff graph.
     policy_snapshot: M,
     target_net: M,
+    /// Fixed quantile midpoint vector `[(i + 0.5) / N]` cached on `device` at
+    /// construction so `learn_step` never rebuilds and re-uploads it per step.
+    quantile_taus: Tensor<1>,
     optimizer: ModuleOptimizer,
     buffer: ReplayKind<DiscreteTransition<O>>,
     exploration: EpsilonGreedy,
@@ -172,6 +186,7 @@ where
         let policy_net = policy_net.train();
         let policy_snapshot = policy_net.valid();
         let target_net = policy_snapshot.clone();
+        let quantile_taus = config.quantile_taus(&device);
         let adam = config.optimizer.clone();
         let optimizer = match &config.clip_grad {
             Some(clip) => adam.with_grad_clipping(Some(clip.clone())).init(),
@@ -194,6 +209,7 @@ where
             policy_net: Slot::new(policy_net),
             policy_snapshot,
             target_net,
+            quantile_taus,
             optimizer,
             buffer,
             exploration,
@@ -403,10 +419,15 @@ where
     ///
     /// Counted and warned about, never substituted — see
     /// `act_greedy`.
-    // Action indices only. `argmax` yields a non-negative index below
-    // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
-    // sign; where an index round-trips through f32 it stays far below the 2^24
-    // exact-integer limit. `from_index` bounds-checks on the way back.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `net`'s output is not `(1, A::ACTION_COUNT, num_quantiles)`.
+    /// The message names both counts.
+    // Action indices only. `assert_output_shape` guarantees `quantiles` has
+    // `A::ACTION_COUNT` action rows, so `argmax` yields a non-negative index
+    // below `A::ACTION_COUNT` and the i64 -> usize narrowing can neither wrap
+    // nor lose a sign. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn act_greedy_with(&self, net: &M, obs: &O) -> A {
         // Function-local scratch for the same `&self` / `Sync` reason as
@@ -416,9 +437,33 @@ where
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         let quantiles: Tensor<3> = net.forward(batched); // (1, A, N)
+        self.assert_output_shape(&quantiles);
         let q: Tensor<2> = quantiles.mean_dim(2).squeeze_dim::<2>(2); // (1, A)
         let idx = q.argmax(1).into_scalar::<i64>();
         A::from_index(idx as usize)
+    }
+
+    /// Checks a network output's action and quantile axes against
+    /// `A::ACTION_COUNT` and `QrDqnTrainingConfig::num_quantiles`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `quantiles` is not `(batch, A::ACTION_COUNT, num_quantiles)`.
+    fn assert_output_shape(&self, quantiles: &Tensor<3>) {
+        let [_, model_actions, model_quantiles] = quantiles.dims();
+        assert!(
+            model_actions == A::ACTION_COUNT,
+            "QrDqnAgent: the model outputs {model_actions} actions, but \
+             A::ACTION_COUNT is {}; build the model with the action type's count",
+            A::ACTION_COUNT,
+        );
+        let num_quantiles = self.config.num_quantiles;
+        assert!(
+            model_quantiles == num_quantiles,
+            "QrDqnAgent: the model outputs {model_quantiles} quantiles per action, but \
+             QrDqnTrainingConfig::num_quantiles is {num_quantiles}; build the model with the \
+             config's quantile count"
+        );
     }
 
     /// Appends a transition to the replay buffer, evicting the oldest entry
@@ -645,8 +690,9 @@ where
     /// mismatch, a device error, a failed host read) leaves the agent fully
     /// usable.
     ///
-    /// Panics if the model's output is not `(batch, actions, num_quantiles)`
-    /// for the config's `num_quantiles`. The message names both counts.
+    /// Panics if the model's output is not
+    /// `(batch, A::ACTION_COUNT, num_quantiles)` for the action type's count
+    /// and the config's `num_quantiles`. The message names both counts.
     ///
     /// # Errors
     ///
@@ -722,16 +768,7 @@ where
 
         // --- Target quantiles (plain device, no autodiff) ---
         let next_quantiles_all: Tensor<3> = self.target_net.forward(next_tensor_inner); // (B, A, N)
-        // The model and the config each state the quantile count and nothing
-        // ties them; without this a mismatch is a tensor shape error from the
-        // `gather` below.
-        let [_, _, model_quantiles] = next_quantiles_all.dims();
-        assert!(
-            model_quantiles == num_quantiles,
-            "QrDqnAgent: the model outputs {model_quantiles} quantiles per action, but \
-             QrDqnTrainingConfig::num_quantiles is {num_quantiles}; build the model with the \
-             config's quantile count"
-        );
+        self.assert_output_shape(&next_quantiles_all);
 
         // Pick bootstrap action a* = argmax_a mean_i `$\theta$`_target(s', a)_i.
         let q_next: Tensor<2> = next_quantiles_all.clone().mean_dim(2).squeeze_dim::<2>(2); // (B, A)
@@ -757,9 +794,11 @@ where
         // network, so a panic in the forward pass, the loss, or `backward`
         // leaves `policy_net` populated and the agent usable.
         let quantiles: Tensor<3> = self.policy().forward(obs_tensor); // (B, A, N)
+        self.assert_output_shape(&quantiles);
 
-        // Diagnostic: mean Q-value across actions and batch.
-        let q_all: Tensor<2> = quantiles.clone().mean_dim(2).squeeze_dim::<2>(2); // (B, A)
+        // Diagnostic: mean Q-value across actions and batch on plain_device
+        // (off the autodiff tape).
+        let q_all: Tensor<2> = quantiles.clone().inner().mean_dim(2).squeeze_dim::<2>(2); // (B, A)
         let q_mean = q_all.mean().into_scalar::<f32>();
 
         // Gather the quantile vector for the taken action → (B, N).
@@ -769,27 +808,32 @@ where
             .repeat_dim(2, num_quantiles); // (B, 1, N)
         let pred_quantiles: Tensor<2> = quantiles.gather(1, action_idx_3d).squeeze_dim::<2>(1);
 
-        // Spread diagnostic: batch-mean std of pred_quantiles along the quantile axis. Low spread
-        // `$\Rightarrow$` distribution collapse.
-        let pred_mean: Tensor<2> = pred_quantiles.clone().mean_dim(1); // (B, 1)
-        let centered: Tensor<2> = pred_quantiles.clone() - pred_mean;
+        // Spread diagnostic: batch-mean std of pred_quantiles along the quantile axis,
+        // computed on plain_device so it builds no autodiff graph. Low spread `$\Rightarrow$`
+        // distribution collapse.
+        let pred_inner: Tensor<2> = pred_quantiles.clone().inner();
+        let pred_mean: Tensor<2> = pred_inner.clone().mean_dim(1); // (B, 1)
+        let centered: Tensor<2> = pred_inner - pred_mean;
         let variance: Tensor<1> = centered.powi_scalar(2).mean_dim(1).squeeze_dim::<1>(1); // (B,)
         let spread_value = variance.sqrt().mean().into_scalar::<f32>();
 
         // Move the target quantile vector to the training device.
         let target_autodiff: Tensor<2> = target_inner.to_device(&device);
 
-        let taus: Tensor<1> = self.config.quantile_taus(&device);
         // Per-sample `[batch]` quantile Huber loss, scaled by importance weights
         // before the mean (ADR 0050, Decision 14). Kept for the priority writeback below.
         let per_sample_qh = quantile_huber_loss_per_sample(
             &pred_quantiles,
             &target_autodiff,
-            &taus,
+            &self.quantile_taus,
             self.config.kappa,
         );
-        let loss_tensor = reduce_weighted_loss(per_sample_qh.clone(), &batch, &device);
-        let loss_value = loss_tensor.clone().into_scalar::<f32>();
+        let per_qh_inner = self
+            .buffer
+            .is_prioritized()
+            .then(|| per_sample_qh.clone().inner());
+        let loss_tensor = reduce_weighted_loss(per_sample_qh, &batch, &device);
+        let loss_value = loss_tensor.clone().inner().into_scalar::<f32>();
 
         // An optimizer step is now attempted, so the cadence counter advances —
         // unconditionally, BEFORE the non-finite-loss guard below (ADR 0059,
@@ -837,8 +881,8 @@ where
         // analogy from Rainbow's "prioritize by what the algorithm is minimizing"
         // principle, documented as such on `QrDqnTrainingConfig::prioritized_replay`,
         // and is not a literature result. A no-op for uniform replay.
-        if self.buffer.is_prioritized() {
-            let qh_host: Vec<f32> = per_sample_qh
+        if let Some(per_qh) = per_qh_inner {
+            let qh_host: Vec<f32> = per_qh
                 .into_data()
                 .convert::<f32>()
                 .try_into_vec::<f32>()
@@ -1893,7 +1937,40 @@ mod tests {
         let target_before = param_values(agent.target_net());
         let snapshot_before = param_values(&agent.policy_snapshot);
         let mut rng = StdRng::seed_from_u64(0);
-        agent.learn_step(&mut rng).expect("learn").expect("a step");
+        let outcome = agent.learn_step(&mut rng).expect("learn").expect("a step");
+        assert!(
+            outcome.loss.is_finite() && outcome.loss >= 0.0,
+            "quantile Huber loss must be finite and non-negative, got {}",
+            outcome.loss
+        );
+        assert!(
+            outcome.q_mean.is_finite(),
+            "q_mean must be finite, got {}",
+            outcome.q_mean
+        );
+        assert!(
+            outcome.quantile_spread.is_finite() && outcome.quantile_spread >= 0.0,
+            "quantile_spread must be finite and non-negative, got {}",
+            outcome.quantile_spread
+        );
+        let cached_taus: Vec<f32> = agent
+            .quantile_taus
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("cached taus");
+        let fresh_taus: Vec<f32> = agent
+            .config
+            .quantile_taus(&agent.device)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("fresh taus");
+        assert_eq!(
+            cached_taus, fresh_taus,
+            "cached quantile_taus must match config.quantile_taus"
+        );
         assert_ne!(
             param_values(agent.target_net()),
             target_before,
@@ -1984,6 +2061,99 @@ mod tests {
             2,
             "both act and act_greedy_with must run one forward pass"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 3 actions, but A::ACTION_COUNT is 2")]
+    fn test_qrdqn_act_greedy_with_names_a_model_and_action_mismatch() {
+        use crate::algorithms::dqn::dqn_model::{MlpDistributionalQ, MlpDistributionalQConfig};
+
+        let device = Device::flex();
+        let net: MlpDistributionalQ = MlpDistributionalQConfig {
+            obs_dim: 4,
+            hidden: vec![4],
+            num_actions: CartPoleAction::ACTION_COUNT + 1,
+            num_atoms: TEST_QUANTILES,
+        }
+        .try_init(&device)
+        .expect("valid network");
+        let config = QrDqnTrainingConfig {
+            num_quantiles: TEST_QUANTILES,
+            ..Default::default()
+        };
+        let agent = QrDqnAgent::<MlpDistributionalQ, CartPoleObservation, CartPoleAction, 2>::new(
+            net, config, device,
+        )
+        .expect("valid config");
+        let snap = agent.inference_net();
+        let _ = agent.act_greedy_with(&snap, &obs(0.0));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the model outputs 5 quantiles per action, but QrDqnTrainingConfig::num_quantiles is 8"
+    )]
+    fn test_qrdqn_act_greedy_with_names_a_model_and_config_quantile_mismatch() {
+        use crate::algorithms::dqn::dqn_model::{MlpDistributionalQ, MlpDistributionalQConfig};
+
+        let device = Device::flex();
+        let net: MlpDistributionalQ = MlpDistributionalQConfig {
+            obs_dim: 4,
+            hidden: vec![4],
+            num_actions: CartPoleAction::ACTION_COUNT,
+            num_atoms: 5,
+        }
+        .try_init(&device)
+        .expect("valid network");
+        let config = QrDqnTrainingConfig {
+            num_quantiles: 8,
+            ..Default::default()
+        };
+        let agent = QrDqnAgent::<MlpDistributionalQ, CartPoleObservation, CartPoleAction, 2>::new(
+            net, config, device,
+        )
+        .expect("valid config");
+        let snap = agent.inference_net();
+        let _ = agent.act_greedy_with(&snap, &obs(0.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 1 actions, but A::ACTION_COUNT is 2")]
+    fn test_qrdqn_learn_step_names_a_narrow_model_and_action_mismatch() {
+        use crate::algorithms::dqn::dqn_model::{MlpDistributionalQ, MlpDistributionalQConfig};
+
+        let device = Device::flex();
+        let net: MlpDistributionalQ = MlpDistributionalQConfig {
+            obs_dim: 4,
+            hidden: vec![4],
+            num_actions: 1,
+            num_atoms: TEST_QUANTILES,
+        }
+        .try_init(&device)
+        .expect("valid network");
+        let config = QrDqnTrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            num_quantiles: TEST_QUANTILES,
+            ..Default::default()
+        };
+        let mut agent =
+            QrDqnAgent::<MlpDistributionalQ, CartPoleObservation, CartPoleAction, 2>::new(
+                net, config, device,
+            )
+            .expect("valid config");
+        for i in 0..4 {
+            // Small loop bound, exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let x = i as f32;
+            let action = if i % 2 == 0 {
+                CartPoleAction::Left
+            } else {
+                CartPoleAction::Right
+            };
+            agent.remember(obs(x), &action, 1.0, obs(x + 1.0), EpisodeStatus::Running);
+        }
+        let _ = agent.learn_step(&mut StdRng::seed_from_u64(0));
     }
 }
 

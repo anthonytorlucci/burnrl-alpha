@@ -19,6 +19,7 @@ use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{relu, tanh};
 use burn::tensor::{Device, Tensor};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, run_hidden};
 
@@ -34,7 +35,32 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// The agent runs [`forward`](Self::forward) on the training actor, where the
 /// autodiff graph is active, and on the frozen target actor during target-Q
 /// computation, where it is not.
-pub trait DeterministicPolicy<const BOR: usize>: Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_reinforcement_learning::algorithms::ddpg::ddpg_model::{
+///     DeterministicPolicy, MlpActorConfig,
+/// };
+///
+/// fn select_batch<P: DeterministicPolicy<2>>(actor: &P, obs: Tensor<2>) -> Tensor<2> {
+///     actor.forward(obs)
+/// }
+///
+/// let device = Device::flex();
+/// let actor = MlpActorConfig {
+///     obs_dim: 3,
+///     hidden: vec![8],
+///     action_dim: 1,
+///     action_scale: 2.0,
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let act = select_batch(&actor, Tensor::zeros([4, 3], &device));
+/// assert_eq!(act.dims(), [4, 1]);
+/// ```
+pub trait DeterministicPolicy<const BOR: usize>: Module + Send + Sync {
     /// `(batch, ...obs)` → `(batch, ...action)`.
     fn forward(&self, obs: Tensor<BOR>) -> Tensor<2>;
 }
@@ -51,13 +77,41 @@ pub trait DeterministicPolicy<const BOR: usize>: Module {
 /// the critic and actor gradient steps, where the autodiff graph is active,
 /// and on the target critic for target-Q computation, where no gradients
 /// flow.
-pub trait ContinuousQ<const BOR: usize>: Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_reinforcement_learning::algorithms::ddpg::ddpg_model::{
+///     ContinuousQ, MlpCriticConfig,
+/// };
+///
+/// fn score_batch<Q: ContinuousQ<2>>(critic: &Q, obs: Tensor<2>, act: Tensor<2>) -> Tensor<1> {
+///     critic.forward(obs, act)
+/// }
+///
+/// let device = Device::flex();
+/// let critic = MlpCriticConfig {
+///     obs_dim: 3,
+///     action_dim: 1,
+///     hidden: vec![8],
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let q = score_batch(
+///     &critic,
+///     Tensor::zeros([4, 3], &device),
+///     Tensor::zeros([4, 1], &device),
+/// );
+/// assert_eq!(q.dims(), [4]);
+/// ```
+pub trait ContinuousQ<const BOR: usize>: Module + Send + Sync {
     /// A `(batch,)` Q-value tensor.
     fn forward(&self, obs: Tensor<BOR>, act: Tensor<2>) -> Tensor<1>;
 }
 
 /// Construction-time knobs for [`MlpActor`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpActorConfig {
     /// Observation feature count, flattened.
     pub obs_dim: usize,
@@ -127,7 +181,7 @@ impl<const BOR: usize> DeterministicPolicy<BOR> for MlpActor {
 }
 
 /// Construction-time knobs for [`MlpCritic`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpCriticConfig {
     /// Observation feature count, flattened.
     pub obs_dim: usize,

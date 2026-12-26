@@ -14,6 +14,7 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
 use burn::tensor::{Device, Tensor, TensorData};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::replay::{PrioritizedReplaySettings, UniformReplayConfig};
 use crate::target::TargetUpdate;
@@ -24,7 +25,7 @@ use crate::target::TargetUpdate;
 /// [`crate::algorithms::qrdqn::qrdqn_agent::QrDqnAgent`]. The distribution- specific fields are
 /// [`num_quantiles`](Self::num_quantiles) and [`kappa`](Self::kappa); the rest are the standard DQN
 /// knobs (learning rate, `$\gamma$`, `$\tau$`, `$\epsilon$` schedule, replay capacity, …).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QrDqnTrainingConfig {
     /// Minibatch size sampled from the replay buffer each learn step.
     pub batch_size: usize,
@@ -65,7 +66,10 @@ pub struct QrDqnTrainingConfig {
     /// steps**, because they gate whether a gradient step is taken at all.
     /// This config therefore carries two units deliberately, and only this note
     /// distinguishes them: at the default `train_frequency = 4`, a cadence of
-    /// `10_000` gradient updates is 40 000 environment steps.
+    /// `10_000` gradient updates is 40 000 environment steps (Atari scale). For
+    /// classic-control runs using hard syncs, prefer
+    /// `TargetUpdate::hard(125)`–`TargetUpdate::hard(250)` (500–1 000 env steps
+    /// at `train_frequency = 4`), or keep the default `polyak(0.005, 1)`.
     ///
     /// The counter fed to the cadence advances once per attempted optimizer
     /// step — including one skipped by the non-finite-loss guard (ADR 0056), so
@@ -153,7 +157,9 @@ pub struct QrDqnTrainingConfig {
     /// `1.0` is the paper's recommended QR-DQN-1, which outperformed QR-DQN-0 on Atari-57.
     pub kappa: f32,
 
-    /// Optional gradient-norm / gradient-value clipping.
+    /// Optional gradient clipping. Defaults to element-wise value clipping at
+    /// `$\pm 100$` (`GradientClippingConfig::Value(100.0)`); set to `Norm(n)` for
+    /// per-tensor L2-norm clipping or `None` to disable.
     pub clip_grad: Option<GradientClippingConfig>,
 
     /// Optimizer configuration (Adam `$\beta$`'s, `$\epsilon$`, etc.).

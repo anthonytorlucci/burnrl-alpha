@@ -407,7 +407,7 @@ let cfg = DqnTrainingConfig {
 The agent's constructor validates the config and returns
 `Result<_, ConfigError>`; call `cfg.validate()` to check it earlier.
 
-All config structs are `Clone + Debug`. `PrioritizedReplaySettings` also derives `Serialize` / `Deserialize`; the training configs and the policy-head configs do not.
+All config structs (training configs, network and policy-head configs, and `PrioritizedReplaySettings`) as well as `TargetUpdate` derive `Clone + Debug + Serialize + Deserialize`. Validated newtypes (`TargetUpdate`, `Bounds`) enforce their invariants on `Deserialize`, while range and cross-field config invariants remain enforced by `Validate::validate`.
 
 ---
 

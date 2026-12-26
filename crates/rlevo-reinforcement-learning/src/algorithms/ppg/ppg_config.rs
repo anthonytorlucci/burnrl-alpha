@@ -14,13 +14,14 @@
 
 use crate::algorithms::ppo::ppo_config::PpoTrainingConfig;
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 /// Training configuration for a PPG agent.
 ///
 /// Extends [`PpoTrainingConfig`] with the four PPG-specific knobs: the
 /// auxiliary-phase cadence, the number of auxiliary epochs, the distillation
 /// coefficient, and the auxiliary minibatch size.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PpgConfig {
     /// Policy-phase configuration (rollout sizing, clip coefficient, etc.).
     ///

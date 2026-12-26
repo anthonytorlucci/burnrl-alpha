@@ -29,6 +29,7 @@ use burn::tensor::activation::{relu, softplus, tanh};
 use burn::tensor::{Device, Tensor};
 use rlevo_core::bounds::Bounds;
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::sac::sac_model::{SampleOutput, SquashedGaussianPolicy};
 use crate::algorithms::shared::clamp_preserving_nan;
@@ -54,7 +55,7 @@ const MIN_LOG_STD_FLOOR: f32 = -87.0;
 const MAX_LOG_STD_CEILING: f32 = 88.0;
 
 /// Construction-time knobs for [`SquashedGaussianPolicyHead`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SquashedGaussianPolicyHeadConfig {
     /// Observation feature count.
     pub obs_dim: usize,

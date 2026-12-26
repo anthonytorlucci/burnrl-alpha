@@ -29,7 +29,31 @@ use burn::tensor::Tensor;
 /// expected to also implement
 /// [`PpoPolicy`](crate::algorithms::ppo::ppo_policy::PpoPolicy) so the policy
 /// phase runs unchanged.
-pub trait PpgAuxValueHead<const BOR: usize>: burn::module::Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_reinforcement_learning::algorithms::ppg::policies::PpgCategoricalPolicyHeadConfig;
+/// use rlevo_reinforcement_learning::algorithms::ppg::ppg_policy::PpgAuxValueHead;
+///
+/// fn aux_forward<P: PpgAuxValueHead<2>>(head: &P, obs: Tensor<2>) -> (Tensor<1>, Tensor<2>) {
+///     head.aux_value_and_logits(obs)
+/// }
+///
+/// let device = Device::flex();
+/// let head = PpgCategoricalPolicyHeadConfig {
+///     obs_dim: 4,
+///     hidden: 8,
+///     num_actions: 2,
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let (aux_v, logits) = aux_forward(&head, Tensor::zeros([3, 4], &device));
+/// assert_eq!(aux_v.dims(), [3]);
+/// assert_eq!(logits.dims(), [3, 2]);
+/// ```
+pub trait PpgAuxValueHead<const BOR: usize>: burn::module::Module + Send + Sync {
     /// Auxiliary value prediction, shape `(batch,)`.
     ///
     /// Trained in the auxiliary phase against the same target returns as the

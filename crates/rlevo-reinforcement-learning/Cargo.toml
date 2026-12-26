@@ -36,6 +36,9 @@ criterion = { workspace = true }
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1", default-features = false, features = [
     "box2d",
 ] }
+# Round-trips the RL training and network configs through JSON in
+# `tests/config_serde.rs` (matches `rlevo-environments/Cargo.toml`).
+serde_json = "1"
 
 # Render LaTeX in docs (e.g. the cartpole physics) via KaTeX on docs.rs.
 # The header must live inside this crate's own directory — docs.rs builds

@@ -17,6 +17,7 @@ use crate::MAX_BUFFER_CAPACITY;
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
+use serde::{Deserialize, Serialize};
 
 /// Configuration for training a PPO agent.
 ///
@@ -24,7 +25,7 @@ use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 /// instance is parameterised by the same config regardless of whether the env
 /// is discrete or continuous; head-specific knobs (`log_std` init, action
 /// scale) belong to the policy head's own config, not to this one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PpoTrainingConfig {
     // ----- rollout sizing -----
     /// Number of environments stepped in parallel.

@@ -77,9 +77,9 @@ pub struct LearnOutcome {
 /// [`learn_step`](Self::learn_step), [`act_greedy_with`](Self::act_greedy_with),
 /// [`inference_net`](Self::inference_net), and the greedy branch of
 /// [`Agent::act`] — panic if the policy `Slot` was poisoned by a panic inside
-/// an earlier optimizer step, or if the model's atom axis disagrees with
-/// [`C51TrainingConfig::num_atoms`]. See [`learn_step`](Self::learn_step) for
-/// the full panic contract.
+/// an earlier optimizer step, or if the model's output shape disagrees with
+/// `A::ACTION_COUNT` or [`C51TrainingConfig::num_atoms`]. See
+/// [`learn_step`](Self::learn_step) for the full panic contract.
 pub struct C51Agent<M, O, A, const BS: usize>
 where
     M: DqnModel<BS, 3>,
@@ -328,17 +328,25 @@ where
         self.policy_net.get()
     }
 
-    /// Checks a network output's atom axis against the config.
+    /// Checks a network output's action and atom axes against `A::ACTION_COUNT`
+    /// and `C51TrainingConfig::num_atoms`.
     ///
-    /// The model and the config each state the atom count and nothing ties
-    /// them, so a mismatch would otherwise surface as a tensor shape error
-    /// from whichever operation first meets the support.
+    /// Neither [`DqnModel`] nor the config ties the network's output dimensions
+    /// to `A::ACTION_COUNT` and `num_atoms`, so a mismatch would otherwise
+    /// surface as a shape error or out-of-range action index deep inside
+    /// `gather` / `from_index`.
     ///
     /// # Panics
     ///
-    /// Panics if `logits` is not `(batch, actions, num_atoms)`.
-    fn assert_atom_count(&self, logits: &Tensor<3>) {
-        let [_, _, model_atoms] = logits.dims();
+    /// Panics if `logits` is not `(batch, A::ACTION_COUNT, num_atoms)`.
+    fn assert_output_shape(&self, logits: &Tensor<3>) {
+        let [_, model_actions, model_atoms] = logits.dims();
+        assert!(
+            model_actions == A::ACTION_COUNT,
+            "C51Agent: the model outputs {model_actions} actions, but \
+             A::ACTION_COUNT is {}; build the model with the action type's count",
+            A::ACTION_COUNT,
+        );
         let num_atoms = self.config.num_atoms;
         assert!(
             model_atoms == num_atoms,
@@ -462,12 +470,12 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `net`'s output is not `(1, actions, num_atoms)` for the
-    /// config's `num_atoms`. The message names both counts.
-    // Action indices only. `argmax` yields a non-negative index below
-    // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
-    // sign; where an index round-trips through f32 it stays far below the 2^24
-    // exact-integer limit. `from_index` bounds-checks on the way back.
+    /// Panics if `net`'s output is not `(1, A::ACTION_COUNT, num_atoms)`. The
+    /// message names both counts.
+    // Action indices only. `assert_output_shape` guarantees `logits` has
+    // `A::ACTION_COUNT` action rows, so `argmax` yields a non-negative index
+    // below `A::ACTION_COUNT` and the i64 -> usize narrowing can neither wrap
+    // nor lose a sign. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn act_greedy_with(&self, net: &M, support: &Tensor<1>, obs: &O) -> A {
         // Function-local scratch for the same `&self` / `Sync` reason as
@@ -477,7 +485,7 @@ where
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
         let batched: Tensor<BS> = upload_one::<O, BS>(obs, &self.plain_device);
         let logits: Tensor<3> = net.forward(batched); // (1, A, N)
-        self.assert_atom_count(&logits);
+        self.assert_output_shape(&logits);
         let probs: Tensor<3> = activation::softmax(logits, 2);
         let support_3d: Tensor<3> = support.clone().unsqueeze::<3>(); // (1, 1, N)
         let q: Tensor<2> = (probs * support_3d).sum_dim(2).squeeze_dim::<2>(2); // (1, A)
@@ -720,8 +728,9 @@ where
     /// network, so a panic in any of them (a shape mismatch, a device error, a
     /// failed host read) leaves the agent fully usable.
     ///
-    /// Panics if the model's output is not `(batch, actions, num_atoms)` for
-    /// the config's `num_atoms`. The message names both counts.
+    /// Panics if the model's output is not `(batch, A::ACTION_COUNT, num_atoms)`
+    /// for the action type's count and the config's `num_atoms`. The message
+    /// names both counts.
     ///
     /// # Errors
     ///
@@ -797,7 +806,7 @@ where
 
         // --- Target (plain device, no autodiff) ---
         let next_logits_inner: Tensor<3> = self.target_net.forward(next_tensor_inner);
-        self.assert_atom_count(&next_logits_inner);
+        self.assert_output_shape(&next_logits_inner);
         let next_probs_all: Tensor<3> = activation::softmax(next_logits_inner, 2);
 
         let support_3d_plain: Tensor<3> = self.support_plain.tensor().clone().unsqueeze::<3>();
@@ -822,6 +831,7 @@ where
         // network, so a panic in the forward pass, the loss, or `backward`
         // leaves `policy_net` populated and the agent usable.
         let logits: Tensor<3> = self.policy().forward(obs_tensor); // (B, A, N)
+        self.assert_output_shape(&logits);
 
         // Scalar Q-mean diagnostic runs on the plain device via `.inner()`,
         // reusing the cached plain support and keeping the diagnostic off the
@@ -1272,6 +1282,71 @@ mod tests {
         let agent = agent_with_a_mismatched_atom_count();
         let (net, support) = (agent.inference_net(), agent.inference_support());
         let _ = agent.act_greedy_with(&net, &support, &TestObs([0.0, 0.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 3 actions, but A::ACTION_COUNT is 2")]
+    fn test_c51_act_greedy_with_names_a_model_and_action_mismatch() {
+        use crate::algorithms::dqn::dqn_model::{MlpDistributionalQ, MlpDistributionalQConfig};
+
+        let device = Device::flex();
+        let net: MlpDistributionalQ = MlpDistributionalQConfig {
+            obs_dim: 2,
+            hidden: vec![4],
+            num_actions: TEST_ACTIONS + 1,
+            num_atoms: TEST_ATOMS,
+        }
+        .try_init(&device)
+        .expect("valid network");
+        let config = C51TrainingConfig {
+            num_atoms: TEST_ATOMS,
+            support: Bounds::new(-1.0, 1.0),
+            ..Default::default()
+        };
+        let agent =
+            C51Agent::<MlpDistributionalQ, TestObs, TestAction, 2>::new(net, config, device)
+                .expect("valid config");
+        let (snap, support) = (agent.inference_net(), agent.inference_support());
+        let _ = agent.act_greedy_with(&snap, &support, &TestObs([0.0, 0.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 1 actions, but A::ACTION_COUNT is 2")]
+    fn test_c51_learn_step_names_a_narrow_model_and_action_mismatch() {
+        use crate::algorithms::dqn::dqn_model::{MlpDistributionalQ, MlpDistributionalQConfig};
+
+        let device = Device::flex();
+        let net: MlpDistributionalQ = MlpDistributionalQConfig {
+            obs_dim: 2,
+            hidden: vec![4],
+            num_actions: 1,
+            num_atoms: TEST_ATOMS,
+        }
+        .try_init(&device)
+        .expect("valid network");
+        let config = C51TrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            num_atoms: TEST_ATOMS,
+            support: Bounds::new(-1.0, 1.0),
+            ..Default::default()
+        };
+        let mut agent =
+            C51Agent::<MlpDistributionalQ, TestObs, TestAction, 2>::new(net, config, device)
+                .expect("valid config");
+        for i in 0..4 {
+            // Small loop bound, exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let x = i as f32;
+            agent.remember(
+                TestObs([x, -x]),
+                &TestAction(i % TEST_ACTIONS),
+                1.0,
+                TestObs([x + 1.0, -x]),
+                EpisodeStatus::Running,
+            );
+        }
+        let _ = agent.learn_step(&mut StdRng::seed_from_u64(0));
     }
 
     #[test]
