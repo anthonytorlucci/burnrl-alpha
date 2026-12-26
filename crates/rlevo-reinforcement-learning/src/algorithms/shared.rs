@@ -453,10 +453,7 @@ pub(crate) fn nonzero_widths(
 /// # Visibility
 ///
 /// `#[cfg(test)] pub(crate)` — this is instrumentation, not API. It is reachable
-/// only from this crate's own unit tests, mirroring
-/// [`LogAlpha::nonfinite_grad_warning_fired`](super::sac::sac_alpha), the
-/// existing precedent for a test-only observation hook in this crate's
-/// algorithms. Making it public would commit the
+/// only from this crate's own unit tests. Making it public would commit the
 /// crate to a checksum's stability across backends and dtypes, which nothing
 /// outside a test needs.
 #[cfg(test)]

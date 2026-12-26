@@ -11,6 +11,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`SacAgent::skipped_alpha_updates` and `rl/skipped_alpha_updates`**
+  (`rlevo_reinforcement_learning::algorithms::sac`): replaces `LogAlpha`'s
+  three one-shot `bool` latches with ADR 0072 decade-scheduled skip counters
+  ($1, 10, 100, \dots$) and surfaces the aggregate count on `SacAgent` and
+  through `Agent::emit_metrics` (ADR 0118).
 - **`PpgAuxValueHead::aux_value_and_logits`**
   (`rlevo_reinforcement_learning::algorithms::ppg::ppg_policy`): additive
   provided method computing auxiliary values and policy logits in a single
@@ -679,6 +684,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **SAC $\alpha$ optimizer precision, caching, and docs**
+  (`rlevo_reinforcement_learning::algorithms::sac`): `LogAlpha::adam_step`
+  now accepts `alpha_lr` in `f64` directly instead of truncating to `f32` at
+  the `SacAgent::learn_step` call site, caches `alpha = exp(log_alpha)` as a
+  field load instead of recomputing `exp()` twice per step, adds
+  `LogAlpha::from_alpha`, and reframes stale Burn 0.20 comments as historical
+  notes.
 - **SAC policy head validation, evaluation, and numerical cleanup**
   (`rlevo_reinforcement_learning::algorithms::sac`):
   `SquashedGaussianPolicyHeadConfig::validate` now rejects `log_std`

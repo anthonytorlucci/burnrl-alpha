@@ -117,8 +117,8 @@ where
     // Plain snapshot of `actor`, refreshed after each actor update
     // and used by the target-Q computation. Kept separately from the live
     // actor so `learn_step` never has to call `.valid()` on a Module that
-    // also participates in the critic autodiff graph — on Burn 0.20's
-    // shared autodiff server, running `.valid()` mid-learn was unstable.
+    // also participates in the critic autodiff graph (observed on Burn 0.20;
+    // re-test when revisiting Burn's autodiff graph handling).
     actor_snapshot: Actor,
     critic_1: Slot<Critic>,
     critic_2: Slot<Critic>,
@@ -285,8 +285,7 @@ where
             ),
         };
         let initial_alpha = config.initial_alpha;
-        let log_alpha_init = initial_alpha.max(f32::MIN_POSITIVE).ln();
-        let log_alpha = LogAlpha::new(log_alpha_init);
+        let log_alpha = LogAlpha::from_alpha(initial_alpha);
         let target_entropy = config
             .target_entropy
             .unwrap_or_else(|| -(A::COMPONENTS as f32));
@@ -410,12 +409,14 @@ where
     ///
     /// # Does NOT include `$\alpha$`-update skips
     ///
-    /// The temperature (`$\alpha$`) update carries its own, separate non-finite guard on
-    /// `LogAlpha` (ADR 0056, Decision 5), which was deliberately kept distinct from the shared
-    /// `FiniteLossGuard` — it guards a closed-form Adam step driven by the batch-mean log-prob, not
-    /// a `backward()` over a loss tensor. Its skips are **not** summed here. This accessor is
-    /// therefore "all non-finite *gradient* skips", not "all non-finite events in the agent"; do
-    /// not read a `0` here as proof that nothing was skipped.
+    /// The temperature (`$\alpha$`) update carries its own, separate guard on
+    /// `LogAlpha` (ADR 0056, Decision 5; ADR 0118), which guards a closed-form
+    /// scalar Adam step driven by the batch-mean log-prob rather than a
+    /// `backward()` over a loss tensor. Its skips are reported separately via
+    /// [`skipped_alpha_updates`](Self::skipped_alpha_updates) and
+    /// `rl/skipped_alpha_updates` rather than summed here. This accessor is
+    /// therefore "all non-finite *gradient* skips", not "all non-finite events
+    /// in the agent"; check both counters when diagnosing instability.
     ///
     /// # Relationship to [`critic_updates`](Self::critic_updates)
     ///
@@ -448,6 +449,18 @@ where
         self.skipped_critic_1_updates()
             .saturating_add(self.skipped_critic_2_updates())
             .saturating_add(self.skipped_actor_updates())
+    }
+
+    /// Total `$\alpha$`-temperature updates skipped by `LogAlpha`'s guards
+    /// (non-finite gradient/LR, raw moment overflow, or bias-corrected moment
+    /// overflow; ADR 0118).
+    ///
+    /// Reported through [`Agent::emit_metrics`] as `rl/skipped_alpha_updates`,
+    /// kept distinct from [`skipped_updates`](Self::skipped_updates) so the
+    /// three neural-network gradient sites remain comparable across algorithms.
+    #[must_use]
+    pub const fn skipped_alpha_updates(&self) -> u64 {
+        self.log_alpha.skipped_updates()
     }
 
     /// Most recent `$\alpha$` value (exposed for metrics / tests).
@@ -553,8 +566,8 @@ where
 
         // Run action-selection on the plain device so the autodiff graph
         // isn't expanded every env step — the result is never `.backward`'d
-        // and the orphan graphs otherwise accumulate in Burn 0.20's shared
-        // server (and interfere with later critic backwards).
+        // (orphan graphs also interfered with later critic backwards on Burn
+        // 0.20; ADR 0117 standardises plain-device inference across all agents).
         let batched_inner: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
 
         let action_dim = self.actor.get().action_dim();
@@ -838,11 +851,6 @@ where
     // it into helpers to satisfy the line count would thread that borrow through
     // signatures without making the sequence easier to follow.
     #[allow(clippy::too_many_lines)]
-    // Config knobs are stored as f64 for ergonomics; every tensor in this crate is
-    // f32. This is the intended narrowing point, and the values are hyperparameters
-    // (rates, discounts, epsilons) where f32 has far more precision than the
-    // schedules that produce them.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn learn_step(
         &mut self,
         rng: &mut (impl Rng + ?Sized),
@@ -934,9 +942,10 @@ where
         let q1_pred: Tensor<1> = self.critic_1.get().forward(obs_t.clone(), action_t.clone());
         let q2_pred: Tensor<1> = self.critic_2.get().forward(obs_t.clone(), action_t);
 
-        // Drop the min-pair scalar to the plain device before reading it:
-        // on Burn 0.20 `into_scalar` directly on an autodiff tensor can
-        // prune shared leaves that the next learn_step still needs.
+        // Drop the min-pair scalar to the plain device before reading it
+        // (observed on Burn 0.20: `into_scalar` directly on an autodiff tensor
+        // could prune shared leaves needed by later steps; re-test when
+        // revisiting Burn's autodiff graph handling).
         let q_mean = q1_pred
             .clone()
             .min_pair(q2_pred.clone())
@@ -946,10 +955,9 @@ where
 
         let loss_1_tensor = (q1_pred - target.clone()).powi_scalar(2).mean();
         let loss_2_tensor = (q2_pred - target).powi_scalar(2).mean();
-        // Drop to the plain device before reading the scalar so the
-        // autodiff graph retaining `target`'s leaf isn't pruned prematurely
-        // — on Burn 0.20, calling `into_scalar` directly on an autodiff
-        // tensor can free shared nodes that the next backward still needs.
+        // Drop to the plain device before reading the scalar so the autodiff
+        // graph retaining `target`'s leaf isn't pruned prematurely (observed
+        // on Burn 0.20; re-test when revisiting Burn's autodiff graph handling).
         let loss_1 = loss_1_tensor.clone().inner().into_scalar::<f32>();
         let loss_2 = loss_2_tensor.clone().inner().into_scalar::<f32>();
 
@@ -1003,13 +1011,14 @@ where
             let log_prob = sample.log_prob;
             // NOTE: canonical SAC uses `min(Q1(s,a), Q2(s,a))` in the actor
             // loss to pessimise the Q estimate the policy optimises against.
-            // Running backward through *both* critics consumes both critics'
-            // param nodes in Burn 0.20's autodiff server and causes the next
-            // learn step's second-critic backward to panic. We follow DDPG /
-            // TD3's practical variant and score the actor against `critic_1`
-            // alone; the pessimism still enters the policy via the Bellman
-            // target's min-of-twin-target-Q backup, which is the term that
-            // drives most of the overestimation control anyway.
+            // Running backward through *both* critics consumed both critics'
+            // param nodes in Burn's autodiff server (observed on Burn 0.20;
+            // re-test when revisiting Burn's autodiff graph handling) and
+            // caused the next learn step's second-critic backward to panic. We
+            // follow DDPG / TD3's practical variant and score the actor against
+            // `critic_1` alone; the pessimism still enters the policy via the
+            // Bellman target's min-of-twin-target-Q backup, which is the term
+            // that drives most of the overestimation control anyway.
             let min_q_pi: Tensor<1> = self.critic_1.get().forward(obs_t.clone(), sample.action);
 
             let alpha_scalar = self.log_alpha.alpha();
@@ -1047,11 +1056,8 @@ where
             // `log_prob_mean`, not the actor loss, and keeps the `$\alpha$` cadence honest even if
             // the actor step was skipped this iteration.
             if self.config.autotune {
-                self.log_alpha.adam_step(
-                    log_prob_mean,
-                    self.target_entropy,
-                    self.config.alpha_lr as f32,
-                );
+                self.log_alpha
+                    .adam_step(log_prob_mean, self.target_entropy, self.config.alpha_lr);
             }
             self.last_alpha = self.log_alpha.alpha();
         }
@@ -1119,10 +1125,10 @@ pub(crate) fn sample_noise(
 /// until the buffer holds `learning_starts` transitions. While evaluating it
 /// does nothing.
 ///
-/// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
+/// [`emit_metrics`](Agent::emit_metrics) reports seven [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
 /// ([`step`](SacAgent::step)), then `rl/critic_updates`,
-/// `rl/skipped_updates`, `rl/dropped_transitions`,
+/// `rl/skipped_updates`, `rl/skipped_alpha_updates`, `rl/dropped_transitions`,
 /// `rl/dropped_observations` and `rl/degenerate_action_selections`, each
 /// what the accessor of that name returns.
 impl<Actor, Critic, O, A, const BOR: usize> Agent<O, A> for SacAgent<Actor, Critic, O, A, BOR>
@@ -1160,6 +1166,7 @@ where
             rl_counter("env_steps", self.step() as u64),
             rl_counter("critic_updates", self.critic_updates() as u64),
             rl_counter("skipped_updates", self.skipped_updates()),
+            rl_counter("skipped_alpha_updates", self.skipped_alpha_updates()),
             rl_counter("dropped_transitions", self.dropped_transitions()),
             rl_counter("dropped_observations", self.dropped_observations()),
             rl_counter(
@@ -2251,12 +2258,19 @@ mod driven_tests {
             ContinuousMaskEnv::new(PERIOD, EpisodeStatus::Terminated),
             &mut rng,
         );
+        // Give `skipped_alpha_updates` a distinct non-zero count (4) so
+        // `assert_rl_counters` catches any swap with `skipped_updates` (0) or
+        // the drop/degenerate counters (1, 2, 3).
+        for _ in 0..4 {
+            agent.log_alpha.adam_step(f32::NAN, -1.0, 1e-3);
+        }
         assert_rl_counters(
             &agent.emit_metrics(),
             &[
                 ("env_steps", agent.step() as u64),
                 ("critic_updates", agent.critic_updates() as u64),
                 ("skipped_updates", agent.skipped_updates()),
+                ("skipped_alpha_updates", agent.skipped_alpha_updates()),
                 ("dropped_transitions", agent.dropped_transitions()),
                 ("dropped_observations", agent.dropped_observations()),
                 (
@@ -2482,5 +2496,95 @@ mod driven_tests {
         let action = MaskContinuousAction::from_slice(&[0.0]);
         agent.remember(obs, &action, 1.0, obs, EpisodeStatus::Running);
         let _ = agent.learn_step(&mut rng);
+    }
+
+    #[derive(burn::module::Module, Debug)]
+    struct NanLogProbSacActor {
+        inner: TinySacActor,
+    }
+
+    impl SquashedGaussianPolicy<2> for NanLogProbSacActor {
+        fn action_dim(&self) -> usize {
+            self.inner.action_dim()
+        }
+
+        fn forward_sample(
+            &self,
+            obs: Tensor<2>,
+            eps: Tensor<2>,
+        ) -> crate::algorithms::sac::sac_model::SampleOutput {
+            let mut out = self.inner.forward_sample(obs, eps);
+            let batch = out.log_prob.dims()[0];
+            out.log_prob = Tensor::from_data(
+                TensorData::new(vec![f32::NAN; batch], [batch]),
+                &out.log_prob.device(),
+            );
+            out
+        }
+
+        fn deterministic_action(&self, obs: Tensor<2>) -> Tensor<2> {
+            self.inner.deterministic_action(obs)
+        }
+    }
+
+    /// A non-finite `log_prob_mean` during `learn_step` increments
+    /// `SacAgent::skipped_alpha_updates()` and surfaces through
+    /// `Agent::emit_metrics` as `rl/skipped_alpha_updates` (ADR 0118).
+    #[test]
+    fn test_sac_agent_skipped_alpha_updates_surfaces_in_accessor_and_emit_metrics() {
+        use rlevo_core::action::ContinuousAction;
+        use rlevo_core::fitness::Metric;
+
+        let device = Device::flex();
+        let actor = NanLogProbSacActor {
+            inner: TinySacActor::new(&device),
+        };
+        let mut agent = SacAgent::<
+            NanLogProbSacActor,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(
+            actor,
+            tiny_critic(&device),
+            tiny_critic(&device),
+            SacTrainingConfig {
+                learning_starts: 1,
+                batch_size: 1,
+                policy_frequency: 1,
+                autotune: true,
+                replay_buffer_capacity: 8,
+                ..SacTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(1081);
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let action = MaskContinuousAction::from_slice(&[0.0]);
+        agent.remember(obs, &action, 1.0, obs, EpisodeStatus::Running);
+
+        assert_eq!(
+            agent.skipped_alpha_updates(),
+            0,
+            "fresh agent must start with zero skipped alpha updates"
+        );
+        let _ = agent.learn_step(&mut rng).expect("polyak ok");
+        assert_eq!(
+            agent.skipped_alpha_updates(),
+            1,
+            "NaN log_prob_mean must increment skipped_alpha_updates"
+        );
+
+        let alpha_metric = agent.emit_metrics().into_iter().find_map(|m| match m {
+            Metric::Counter { name, count } if name == "rl/skipped_alpha_updates" => Some(count),
+            _ => None,
+        });
+        assert_eq!(
+            alpha_metric,
+            Some(1),
+            "emit_metrics must report rl/skipped_alpha_updates = 1"
+        );
     }
 }
