@@ -211,7 +211,7 @@ impl Default for DqnTrainingConfig {
             epsilon_end: 0.01,
             epsilon_decay: 0.995,
             target_update: TargetUpdate::polyak(0.005, 1),
-            replay_buffer_capacity: 10000,
+            replay_buffer_capacity: 10_000,
             learning_starts: 1000,
             train_frequency: 4,
             double_q: false,

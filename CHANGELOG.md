@@ -717,6 +717,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **Crate-wide RL doc contracts, lint/style sweep, and agent orchestration
+  tests** (`rlevo_reinforcement_learning`):
+  - Fixed `ppg::losses::policy_kl_categorical`'s doc comment claiming scalar
+    `shape ()` where it returns `Tensor<1>` (`shape [1]`), added `# Invariants`
+    sections to `DqnModel`, `DeterministicPolicy`, `ContinuousQ`,
+    `SquashedGaussianPolicy`, `SampleOutput`, `PpoValue`, `PpoPolicy`,
+    `PolicyOutput`, `LogProbEntropy`, and `PpgAuxValueHead`, added `# Panics`
+    sections to panicking `PpoPolicy` impl methods in `ppo/policies/` and
+    `ppg/policies/`, and documented empty-batch behavior on `ppo::losses`.
+  - Replaced `if ... { 1.0 } else { 0.0 }` bool-to-float conversions with
+    `f32::from(...)` across all six off-policy `learn_step`s and
+    `qrdqn::quantile_loss`, added `#[must_use]` to pure non-`Result`/`Option`
+    public accessors and helpers across all eight agents, `Slot`,
+    `EpsilonGreedy`, and `smoothed_target_action`, and cleaned up literal and
+    parenthesis style nits.
+  - Added agent-level orchestration tests across all six off-policy agents
+    covering replay-buffer FIFO eviction at capacity, `can_learn`/`should_train`
+    gating (`learning_starts`, `buffer_len < batch_size`, `train_frequency`),
+    and continuous training-stochasticity vs `set_training(false)` determinism.
 - **Off-policy shared fixes: `q_mean` carry-forward, `polyak_update` boundary
   fast paths, continuous action-path allocations, TD3 `policy_noise` bound,
   and `Slot`/staging regression tests** (`rlevo_reinforcement_learning`):

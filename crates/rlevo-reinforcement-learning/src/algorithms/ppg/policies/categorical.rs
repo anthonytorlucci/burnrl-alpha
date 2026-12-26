@@ -158,6 +158,10 @@ impl PpoPolicy<2> for PpgCategoricalPolicyHead {
     /// - `action` — shape `(batch, 1)`, integer action index.
     /// - `log_prob` — shape `(batch,)`, log-probability of the sampled action.
     /// - `entropy` — shape `(batch,)`, per-row categorical entropy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the logits tensor cannot be read back as `f32`.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24
@@ -235,6 +239,11 @@ impl PpoPolicy<2> for PpgCategoricalPolicyHead {
     /// The returned vector always has length `1` (one action index). The `f32`
     /// cast is lossless for action indices within the 24-bit float mantissa
     /// range, which covers all practical discrete action spaces.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for `action`, or if `action` cannot be
+    /// converted to `i64`.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24

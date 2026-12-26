@@ -598,6 +598,7 @@ impl<M> Slot<M> {
     /// # Returns
     ///
     /// A `Slot` for which [`is_poisoned`](Self::is_poisoned) is `false`.
+    #[must_use]
     pub fn new(module: M) -> Self {
         Self(Some(module))
     }
@@ -622,6 +623,7 @@ impl<M> Slot<M> {
     /// [`ModuleOptimizer::step`]. The agent cannot be recovered and must be rebuilt;
     /// the [`Slot`] docs explain why. Check [`is_poisoned`](Self::is_poisoned)
     /// first if a caller needs to handle this without unwinding.
+    #[must_use]
     pub fn get(&self) -> &M {
         self.0.as_ref().expect(POISONED)
     }
@@ -634,6 +636,7 @@ impl<M> Slot<M> {
     /// `true` if the slot is empty, in which case [`get`](Self::get) and
     /// [`step_with`](Self::step_with) will panic and the owning agent must be
     /// rebuilt. `false` in every other case.
+    #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.0.is_none()
     }

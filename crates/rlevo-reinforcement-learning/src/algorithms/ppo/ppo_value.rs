@@ -18,9 +18,15 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 
 /// Contract implemented by any network usable as a PPO value function.
 ///
-/// The `BOR` const generic is the batched observation tensor rank (usually
-/// `2` for vector observations of shape `[batch, features]`). The output is
-/// shape `(batch_size,)`.
+/// The `BOR` const generic is the batched observation tensor rank
+/// (`BOR = O::SHAPE.len() + 1`, usually `2` for vector observations of shape
+/// `[batch, features]`). The output is shape `(batch_size,)`.
+///
+/// # Invariants
+///
+/// - `forward` must return shape `[obs.dims()[0]]`.
+/// - Finite observations should yield finite value estimates; non-finite
+///   outputs trigger the agent's finite-loss guard during updates.
 ///
 /// # Examples
 ///

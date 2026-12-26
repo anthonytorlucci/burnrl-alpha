@@ -734,6 +734,11 @@ impl PpoPolicy<2> for TanhGaussianPolicyHead {
     /// This is the buffer representation for continuous actions. The environment-facing value
     /// (`$\text{scale} \cdot \tanh(z)$`) is produced separately by
     /// [`raw_to_env_row`](Self::raw_to_env_row).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for `action`, or if `action` cannot be
+    /// converted to `f32`.
     fn action_row_from_tensor(action: &Self::ActionTensor, row: usize) -> Vec<f32> {
         let [_, action_dim] = action.dims();
         action

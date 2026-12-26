@@ -80,6 +80,9 @@ pub struct SquashedGaussianPolicyHeadConfig {
     /// leaves `f32`'s normal range or overflows to `$+\infty$`.
     pub log_std: Bounds,
     /// Multiplier applied to `tanh(z)` before the env sees the action.
+    ///
+    /// Must be finite and strictly positive (enforced by
+    /// [`Validate::validate`]).
     pub action_scale: f32,
     /// Bias added after the tanh-scale so asymmetric ranges (e.g., `[0, 1]`)
     /// can be encoded.

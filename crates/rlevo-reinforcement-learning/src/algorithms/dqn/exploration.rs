@@ -54,6 +54,7 @@ impl EpsilonGreedy {
     }
 
     /// Samples whether the agent should take a random action this step.
+    #[must_use]
     pub fn should_explore<R: Rng + ?Sized>(&self, rng: &mut R) -> bool {
         rng.random::<f64>() < self.epsilon
     }

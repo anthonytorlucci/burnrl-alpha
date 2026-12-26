@@ -23,18 +23,27 @@ pub struct LogitShapeMismatch {
 /// Mean per-batch categorical KL divergence `$KL(\pi_{old} \Vert \pi_{new})$`.
 ///
 /// Both inputs are raw logits of shape `(batch, num_actions)`; the function
-/// softmaxes internally. Returns a scalar tensor (shape `()`) suitable for
-/// adding to other losses.
+/// softmaxes internally. Returns a rank-1 scalar tensor of shape `[1]`
+/// suitable for adding to other losses or reading via `.into_scalar()`.
 ///
 /// `$KL = \sum \text{softmax}(\text{old}) \cdot (\text{log\_softmax}(\text{old}) - \text{log\_softmax}(\text{new}))$`, averaged
 /// over the batch axis.
 ///
-/// The divergence is not symmetric, and the order of the arguments is its
-/// direction. Nothing here stops a gradient: the distillation target is fixed
-/// because the caller uploads `old_logits` from the host, off the graph.
+/// # Arguments
 ///
-/// A logit of `-inf` in `old_logits` gives `NaN`, as does an empty batch.
-/// The caller's finite-loss guard skips the step.
+/// - `old_logits` — frozen reference policy logits of shape
+///   `(batch, num_actions)`.
+/// - `new_logits` — current policy logits of the same shape
+///   `(batch, num_actions)`.
+///
+/// # Invariants
+///
+/// - The divergence is not symmetric, and the argument order is its direction.
+/// - Nothing here stops a gradient: `old_logits` must be detached from the
+///   autodiff graph (the caller uploads frozen host logits); passing a live
+///   forward-pass tensor would leak gradients into `$\pi_{old}$`.
+/// - A logit of `$-\infty$` in `old_logits` yields `NaN`, as does an empty
+///   batch; the caller's finite-loss guard skips the step.
 ///
 /// # Errors
 ///

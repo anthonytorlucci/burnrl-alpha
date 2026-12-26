@@ -481,7 +481,7 @@ mod tests {
                                 } else {
                                     kappa * (u.abs() - 0.5 * kappa)
                                 };
-                                let indicator = if u < 0.0 { 1.0 } else { 0.0 };
+                                let indicator = f64::from(u < 0.0);
                                 (tau - indicator).abs() * huber / kappa
                             })
                             .sum();

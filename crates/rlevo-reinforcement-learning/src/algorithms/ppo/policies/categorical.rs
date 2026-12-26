@@ -112,6 +112,9 @@ impl PpoPolicy<2> for CategoricalPolicyHead {
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24
     // exact-integer limit. `from_index` bounds-checks on the way back.
+    /// # Panics
+    ///
+    /// Panics if the logits tensor cannot be read back as `f32`.
     #[allow(clippy::cast_possible_wrap)]
     fn sample_with_logprob(
         &self,
@@ -196,6 +199,11 @@ impl PpoPolicy<2> for CategoricalPolicyHead {
     /// The buffer representation for discrete actions is the integer index
     /// cast to `f32`, so `action_tensor_from_flat` can invert this by casting
     /// back to `i64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for `action`, or if `action` cannot be
+    /// converted to `i64`.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24
@@ -216,6 +224,10 @@ impl PpoPolicy<2> for CategoricalPolicyHead {
     /// Rebuilds the action tensor from a flat `f32` buffer slice of length
     /// `n_rows` (one index per row), casting each value to `i64` and reshaping
     /// to `(n_rows, 1)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `flat.len() != n_rows`.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24
@@ -236,6 +248,10 @@ impl PpoPolicy<2> for CategoricalPolicyHead {
     /// `Vec<f32>`, evaluated on the frozen plain (non-autodiff) device.
     ///
     /// No sampling noise — appropriate for evaluation and throughput benchmarking.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the argmax tensor cannot be read back as `i64`.
     // Action indices only. `argmax` yields a non-negative index below
     // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
     // sign; where an index round-trips through f32 it stays far below the 2^24

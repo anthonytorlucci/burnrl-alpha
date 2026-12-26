@@ -27,8 +27,24 @@ use burn::tensor::Tensor;
 /// Implemented by any policy network used with
 /// [`PpgAgent`](crate::algorithms::ppg::ppg_agent::PpgAgent). The network is
 /// expected to also implement
-/// [`PpoPolicy`](crate::algorithms::ppo::ppo_policy::PpoPolicy) so the policy
+/// [`PpoPolicy`](crate::algorithms::ppo::ppo_policy::PpoPolicy) (enforced by
+/// the trait bounds on
+/// [`PpgAgent`](crate::algorithms::ppg::ppg_agent::PpgAgent)) so the policy
 /// phase runs unchanged.
+///
+/// The `BOR` const generic is the batched observation tensor rank
+/// (`BOR = O::SHAPE.len() + 1`).
+///
+/// # Invariants
+///
+/// - [`aux_value`](Self::aux_value) must return shape `[obs.dims()[0]]`.
+/// - [`logits`](Self::logits) must return shape `[obs.dims()[0], num_actions]`
+///   with finite entries for finite observations — PPG captures a frozen
+///   `old_logits` snapshot across the entire auxiliary buffer for `e_aux`
+///   epochs, so a single non-finite row poisons the whole KL distillation
+///   target.
+/// - [`aux_value_and_logits`](Self::aux_value_and_logits) must return values
+///   matching `aux_value` and `logits` on the same input.
 ///
 /// # Examples
 ///

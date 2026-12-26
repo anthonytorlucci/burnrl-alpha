@@ -32,6 +32,14 @@ use rand::Rng;
 
 /// Result of sampling from a policy: action tensor plus its log-probability
 /// and entropy under the current policy.
+///
+/// # Invariants
+///
+/// - `log_prob` and `entropy` both have shape `(batch,)`, matching the
+///   leading batch axis of `action`.
+/// - For finite inputs, `log_prob` is finite (and `$\leq 0$` for discrete
+///   distributions) and `entropy` is finite (and `$\geq 0$` for discrete
+///   distributions).
 #[derive(Debug, Clone)]
 pub struct PolicyOutput<A> {
     /// Sampled action batch. Shape and dtype are policy-specific.
@@ -44,6 +52,13 @@ pub struct PolicyOutput<A> {
 }
 
 /// Log-probability and entropy of GIVEN actions under the current policy.
+///
+/// # Invariants
+///
+/// - `log_prob` and `entropy` both have shape `(batch,)`.
+/// - For finite inputs, `log_prob` is finite (and `$\leq 0$` for discrete
+///   distributions) and `entropy` is finite (and `$\geq 0$` for discrete
+///   distributions).
 #[derive(Debug, Clone)]
 pub struct LogProbEntropy {
     /// Log-probability of each row's action under the current policy.
@@ -54,8 +69,20 @@ pub struct LogProbEntropy {
 
 /// Contract implemented by any network usable as a PPO policy.
 ///
-/// The `BOR` const generic is the batched observation tensor rank (usually
-/// `2` for vector observations of shape `[batch, features]`).
+/// The `BOR` const generic is the batched observation tensor rank
+/// (`BOR = O::SHAPE.len() + 1`, usually `2` for vector observations of shape
+/// `[batch, features]`).
+///
+/// # Invariants
+///
+/// - [`sample_with_logprob`](Self::sample_with_logprob) and
+///   [`evaluate`](Self::evaluate) must return finite `log_prob` and `entropy`
+///   tensors of shape `[obs.dims()[0]]` for finite inputs; PPO computes
+///   `$\exp(\text{new\_log\_prob} - \text{old\_log\_prob})$` directly and
+///   relies on `FiniteLossGuard` only as a backstop against divergence.
+/// - [`action_row_from_tensor`](Self::action_row_from_tensor) and
+///   [`action_tensor_from_flat`](Self::action_tensor_from_flat) must round-trip
+///   rows of width [`action_dim`](Self::action_dim) faithfully.
 ///
 /// # Examples
 ///

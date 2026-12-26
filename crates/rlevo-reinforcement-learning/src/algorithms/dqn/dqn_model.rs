@@ -26,11 +26,11 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// - **`OUT = 3`:** a return distribution per action, a `(batch,
 ///   num_actions, num_atoms)` tensor. [`C51Agent`] reads it as
 ///   **unnormalised logits** over a fixed atom support: it takes a `softmax`
-///   along the atom axis and the expected Q-value `$\sum_i z_i \cdot p_i$`.
-///   [`QrDqnAgent`] reads it as **raw quantile values** at the midpoints
-///   `$\tau_i = (i + 0.5)/N$`, so a network applies no activation at its
-///   head. The network is the same for both; the agent decides what the
-///   numbers mean.
+///   along the atom axis (axis `2`) and the expected Q-value
+///   `$\sum_i z_i \cdot p_i$`. [`QrDqnAgent`] reads it as **raw quantile
+///   values** at the midpoints `$\tau_i = (i + 0.5)/N$`, so a network applies
+///   no activation at its head. The network is the same for both; the agent
+///   decides what the numbers mean.
 ///
 /// The agent runs `forward` on the policy network, which trains, and on the
 /// target network, a [`valid`](Module::valid) snapshot of the policy that
@@ -39,9 +39,18 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// network, so it is not part of this trait.
 ///
 /// The `BOR` const generic is the observation tensor rank *including* the
-/// leading batch dimension (e.g. `BOR = 2` for vector observations of shape
-/// `[batch_size, features]`; `BOR = 4` for image observations of shape
-/// `[batch_size, channels, height, width]`).
+/// leading batch dimension (`BOR = O::SHAPE.len() + 1`, e.g. `BOR = 2` for
+/// vector observations of shape `[batch_size, features]`; `BOR = 4` for image
+/// observations of shape `[batch_size, channels, height, width]`).
+///
+/// # Invariants
+///
+/// - `forward` must preserve the batch length `observations.dims()[0]`, emit
+///   width `A::ACTION_COUNT` on axis `1`, and (when `OUT = 3`) emit the
+///   configured `num_atoms` / `num_quantiles` on axis `2`. The agents assert
+///   these dimensions and panic with both counts on a mismatch.
+/// - Finite inputs should yield finite outputs; non-finite outputs trigger the
+///   agent's finite-loss guard on `learn_step`.
 ///
 /// # Examples
 ///

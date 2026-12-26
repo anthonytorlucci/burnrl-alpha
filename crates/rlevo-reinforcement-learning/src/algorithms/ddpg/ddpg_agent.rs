@@ -277,11 +277,13 @@ where
     }
 
     /// Number of transitions currently stored.
+    #[must_use]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }
 
     /// Global env-step count.
+    #[must_use]
     pub fn step(&self) -> usize {
         self.step
     }
@@ -500,6 +502,7 @@ where
     /// # Panics
     ///
     /// Panics if the actor slot is poisoned — see `Slot::get`.
+    #[must_use]
     pub fn inference_net(&self) -> Actor {
         let _ = self.actor.get();
         self.actor_snapshot.clone()
@@ -527,6 +530,7 @@ where
     /// match the action type this agent was built for. Making this path
     /// fallible so the first of those becomes an `Err` instead is deferred
     /// and tracked separately.
+    #[must_use]
     pub fn act_with(&self, net: &Actor, obs: &O) -> A {
         // Function-local for the same `&self` / `Sync` reason as `act`.
         let mut scratch: Vec<f32> = Vec::new();
@@ -828,7 +832,7 @@ where
             t.next_obs.write_host_row(&mut next_flat);
             action_flat.extend_from_slice(&t.action);
             rewards.push(t.reward);
-            terminated.push(if t.status.is_terminated() { 1.0 } else { 0.0 });
+            terminated.push(f32::from(t.status.is_terminated()));
         }
 
         let obs_t: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, batch_size, &device);
@@ -987,6 +991,7 @@ where
     }
 
     /// Most recent actor loss (persists between policy updates).
+    #[must_use]
     pub fn last_actor_loss(&self) -> f32 {
         self.last_actor_loss
     }
@@ -2376,5 +2381,78 @@ mod driven_tests {
             distinct_ids.len() >= 2,
             "multi-row staging test must sample at least two distinct transitions"
         );
+    }
+
+    /// Pins DDPG replay-buffer FIFO eviction at capacity, `can_learn` gating
+    /// when drops keep `buffer_len < batch_size`, and training exploration vs
+    /// deterministic evaluation via `set_training(false)` (#176).
+    #[test]
+    fn test_ddpg_orchestration_eviction_can_learn_and_eval_determinism() {
+        use rlevo_core::action::ContinuousAction;
+
+        let device = Device::flex();
+        let config = DdpgTrainingConfig {
+            replay_buffer_capacity: 4,
+            batch_size: 4,
+            learning_starts: 2,
+            exploration_noise: 0.4,
+            ..DdpgTrainingConfig::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.2, -0.3]);
+        let act = MaskContinuousAction::from_slice(&[0.1]);
+        let mut rng = StdRng::seed_from_u64(11);
+
+        // 3 stored + 1 dropped -> step = 4 >= learning_starts, but buffer_len = 3 < batch_size.
+        for _ in 0..3 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.step(), 4, "step counts dropped transitions too");
+        assert_eq!(agent.buffer_len(), 3, "dropped transition is not stored");
+        assert!(
+            agent.learn_step(&mut rng).expect("polyak ok").is_none(),
+            "can_learn must gate on buffer_len >= batch_size"
+        );
+
+        // Push 3 more transitions: buffer reaches 4 and holds capacity via FIFO eviction.
+        for _ in 0..3 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        assert_eq!(
+            agent.buffer_len(),
+            4,
+            "pushing past capacity must evict oldest entry and hold len == 4"
+        );
+        assert!(
+            agent.learn_step(&mut rng).expect("polyak ok").is_some(),
+            "primed DDPG agent must learn once buffer_len >= batch_size"
+        );
+
+        // Post-warm-up training adds Gaussian noise; eval mode is deterministic
+        // and matches `act_with(&inference_net(), &obs)`.
+        let train_samples: Vec<MaskContinuousAction> =
+            (0..8).map(|_| agent.act(&obs, &mut rng)).collect();
+        assert!(
+            train_samples.iter().any(|&a| a != train_samples[0]),
+            "training DDPG act with exploration_noise > 0 must vary across draws"
+        );
+
+        agent.set_training(false);
+        let expected = agent.act_with(&agent.inference_net(), &obs);
+        for _ in 0..8 {
+            assert_eq!(
+                agent.act(&obs, &mut rng),
+                expected,
+                "evaluating DDPG agent must act deterministically and match act_with"
+            );
+        }
     }
 }

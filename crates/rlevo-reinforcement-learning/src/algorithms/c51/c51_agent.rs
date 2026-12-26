@@ -233,16 +233,19 @@ where
     }
 
     /// Current exploration rate (`$\epsilon$`).
+    #[must_use]
     pub fn epsilon(&self) -> f64 {
         self.exploration.value()
     }
 
     /// Number of transitions currently stored.
+    #[must_use]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }
 
     /// Global **environment** step count.
+    #[must_use]
     pub fn step(&self) -> usize {
         self.step
     }
@@ -264,6 +267,7 @@ where
     ///
     /// [`C51TrainingConfig::target_update`]: crate::algorithms::c51::c51_config::C51TrainingConfig::target_update
     /// [`learn_step`]: Self::learn_step
+    #[must_use]
     pub fn gradient_updates(&self) -> usize {
         self.gradient_updates
     }
@@ -320,6 +324,7 @@ where
     /// `pub`, and a shared borrow rather than a clone: `M` is the
     /// caller's own network type, so this hands back nothing the caller did not
     /// supply, and `&` cannot perturb agent state.
+    #[must_use]
     pub fn target_net(&self) -> &M {
         &self.target_net
     }
@@ -442,6 +447,7 @@ where
     /// Panics if the policy network was lost to a panic inside an earlier
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
+    #[must_use]
     pub fn inference_net(&self) -> M {
         let _ = self.policy(); // poison check
         self.policy_snapshot.clone()
@@ -451,6 +457,7 @@ where
     ///
     /// Pair with [`act_greedy_with`](Self::act_greedy_with); the support is
     /// built once at construction and handle-cloned here.
+    #[must_use]
     pub fn inference_support(&self) -> Tensor<1> {
         self.support_plain.tensor().clone()
     }
@@ -477,6 +484,7 @@ where
     // below `A::ACTION_COUNT` and the i64 -> usize narrowing can neither wrap
     // nor lose a sign. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[must_use]
     pub fn act_greedy_with(&self, net: &M, support: &Tensor<1>, obs: &O) -> A {
         // Function-local scratch for the same `&self` / `Sync` reason as
         // `act_greedy`; same per-call allocation cost, same zero cost for the
@@ -788,7 +796,7 @@ where
             t.next_obs.write_host_row(&mut next_flat);
             action_idxs.push(t.action as i64);
             rewards.push(t.reward);
-            terminated.push(if t.status.is_terminated() { 1.0 } else { 0.0 });
+            terminated.push(f32::from(t.status.is_terminated()));
         }
 
         let device = self.device.clone();
@@ -2470,6 +2478,93 @@ mod driven_tests {
         assert!(
             distinct_ids.len() >= 2,
             "multi-row staging test must sample at least two distinct transitions"
+        );
+    }
+
+    /// Pins C51 replay-buffer FIFO eviction at capacity, `can_learn` gating,
+    /// and `should_train` cadence gating on `train_frequency` (#176).
+    #[test]
+    fn test_c51_orchestration_eviction_can_learn_and_train_frequency() {
+        let device = Device::flex();
+        let config = C51TrainingConfig {
+            replay_buffer_capacity: 4,
+            batch_size: 3,
+            learning_starts: 4,
+            train_frequency: 3,
+            ..C51TrainingConfig::default()
+        };
+        let atoms = config.num_atoms;
+        let mut agent =
+            C51Agent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(atoms, &device),
+                config,
+                device.clone(),
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let act = MaskDiscreteAction::from_index(0);
+        let mut rng = StdRng::seed_from_u64(5);
+
+        for expected_len in 1..=3 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+            assert_eq!(
+                agent.buffer_len(),
+                expected_len,
+                "buffer grows up to capacity"
+            );
+            assert_eq!(
+                agent.should_train(),
+                expected_len == 3,
+                "should_train tracks train_frequency = 3 independently of learning_starts"
+            );
+            assert!(
+                !agent.can_learn(),
+                "can_learn must stay false before learning_starts"
+            );
+            assert!(
+                agent.learn_step(&mut rng).expect("polyak ok").is_none(),
+                "learn_step must return None before learning_starts"
+            );
+        }
+
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.step(), 4, "dropped transition still counts as a step");
+        assert_eq!(agent.buffer_len(), 3, "dropped transition is not stored");
+        assert!(!agent.should_train(), "step 4 is off train_frequency = 3");
+
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        assert_eq!(
+            agent.buffer_len(),
+            4,
+            "pushing past capacity must evict oldest entry and hold len == 4"
+        );
+        assert!(agent.should_train(), "step 6 hits train_frequency = 3");
+        assert!(
+            agent.learn_step(&mut rng).expect("polyak ok").is_some(),
+            "primed C51 agent must run a learn step"
+        );
+
+        let mut gated =
+            C51Agent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(atoms, &device),
+                C51TrainingConfig {
+                    replay_buffer_capacity: 4,
+                    batch_size: 4,
+                    learning_starts: 2,
+                    train_frequency: 1,
+                    ..C51TrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid config");
+        for _ in 0..3 {
+            gated.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        gated.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert!(
+            gated.learn_step(&mut rng).expect("polyak ok").is_none(),
+            "can_learn must gate on buffer_len >= batch_size"
         );
     }
 }
