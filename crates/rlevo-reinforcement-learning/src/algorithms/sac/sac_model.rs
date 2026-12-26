@@ -24,6 +24,13 @@ use burn::tensor::Tensor;
 pub use crate::algorithms::ddpg::ddpg_model::ContinuousQ;
 
 /// Paired squashed-action sample and per-row log-probability.
+///
+/// # Invariants
+///
+/// - `action` has shape `(batch, action_dim)` and lies in the env's action
+///   range.
+/// - `log_prob` has shape `(batch,)` and holds the finite log-density of
+///   `action` (including the tanh Jacobian correction).
 #[derive(Debug, Clone)]
 pub struct SampleOutput {
     /// Post-squash action tensor of shape `(batch, ...action)` already in the
@@ -43,6 +50,16 @@ pub struct SampleOutput {
 /// be applied by the implementor so the returned `action` is already in the
 /// env-visible range and the returned `log_prob` is the true log-density of
 /// that squashed sample.
+///
+/// # Invariants
+///
+/// - `BOR` equals `O::SHAPE.len() + 1` (observation rank plus batch axis).
+/// - Both [`forward_sample`](Self::forward_sample) and
+///   [`deterministic_action`](Self::deterministic_action) must preserve
+///   `obs.dims()[0]` on axis `0` and emit `self.action_dim()` on axis `1`.
+/// - Finite observations and finite `eps` should yield finite `action` and
+///   finite `log_prob` values; non-finite outputs trigger the agent's
+///   finite-loss and `LogAlpha` guards.
 ///
 /// # Examples
 ///

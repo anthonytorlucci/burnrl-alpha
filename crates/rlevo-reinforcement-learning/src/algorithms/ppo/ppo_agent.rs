@@ -234,6 +234,7 @@ where
     /// Panics if the policy network was lost to a panic inside an earlier
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
+    #[must_use]
     pub fn inference_net(&self) -> P {
         let _ = self.policy();
         self.policy_snapshot.clone()
@@ -246,6 +247,7 @@ where
     /// This is the policy to use for evaluation and throughput benchmarking;
     /// [`act`](Self::act) samples from the stochastic policy, which injects
     /// exploration noise into the returned action.
+    #[must_use]
     pub fn act_greedy_env_row_with(&self, net: &P, obs: &O) -> Vec<f32> {
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         net.deterministic_env_row(batched)
@@ -330,21 +332,25 @@ where
     }
 
     /// Current iteration (one per rollout+update pair).
+    #[must_use]
     pub fn iteration(&self) -> usize {
         self.iteration
     }
 
     /// Current global env-step count.
+    #[must_use]
     pub fn step(&self) -> usize {
         self.step
     }
 
     /// Current rollout-buffer length (steps pushed this iteration).
+    #[must_use]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }
 
     /// Target total iterations used for LR annealing (supplied at `new`).
+    #[must_use]
     pub fn total_iterations(&self) -> usize {
         self.total_iterations
     }
@@ -507,6 +513,7 @@ where
     }
 
     /// Immutable access to the current config.
+    #[must_use]
     pub fn config(&self) -> &PpoTrainingConfig {
         &self.config
     }
@@ -532,6 +539,7 @@ where
     }
 
     /// Current learning rate after annealing.
+    #[must_use]
     pub fn current_learning_rate(&self) -> f64 {
         if self.config.anneal_lr {
             annealed_learning_rate(

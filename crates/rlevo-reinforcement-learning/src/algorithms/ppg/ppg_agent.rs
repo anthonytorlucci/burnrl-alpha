@@ -223,6 +223,7 @@ where
     /// Panics if the policy network was lost to a panic inside an earlier
     /// optimizer step. Such an agent is poisoned and must be rebuilt — see
     /// `Slot`.
+    #[must_use]
     pub fn inference_net(&self) -> P {
         let _ = self.policy();
         self.policy_snapshot.clone()
@@ -238,6 +239,7 @@ where
     /// snapshot from [`inference_net`](Self::inference_net). `Agent::act`
     /// itself also runs on the plain device via the agent's cached snapshot
     /// (ADR 0117).
+    #[must_use]
     pub fn act_greedy_env_row_with(&self, net: &P, obs: &O) -> Vec<f32> {
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         net.deterministic_env_row(batched)
@@ -336,16 +338,19 @@ where
     }
 
     /// Number of policy-phase updates completed so far.
+    #[must_use]
     pub fn iteration(&self) -> usize {
         self.iteration
     }
 
     /// Total environment steps taken across all rollouts.
+    #[must_use]
     pub fn step(&self) -> usize {
         self.step
     }
 
     /// Number of transitions currently held in the rollout buffer.
+    #[must_use]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }
@@ -353,6 +358,7 @@ where
     /// Number of rollout slices currently held in the auxiliary buffer.
     ///
     /// The auxiliary phase fires when this reaches `config.n_iteration`.
+    #[must_use]
     pub fn aux_buffer_slices(&self) -> usize {
         self.aux_buffer.num_slices()
     }
@@ -361,6 +367,7 @@ where
     ///
     /// Used only for learning-rate annealing; has no effect when
     /// `config.ppo.anneal_lr` is `false`.
+    #[must_use]
     pub fn total_iterations(&self) -> usize {
         self.total_iterations
     }
@@ -567,6 +574,7 @@ where
     }
 
     /// The active configuration.
+    #[must_use]
     pub fn config(&self) -> &PpgConfig {
         &self.config
     }
@@ -611,6 +619,7 @@ where
     /// reports `0.0`. Anything that must step at the rate of the phase that just
     /// ran reads `policy_phase_lr` instead; that is exactly what the auxiliary
     /// phase does (see `maybe_aux_phase`).
+    #[must_use]
     pub fn current_learning_rate(&self) -> f64 {
         if self.config.ppo.anneal_lr {
             annealed_learning_rate(

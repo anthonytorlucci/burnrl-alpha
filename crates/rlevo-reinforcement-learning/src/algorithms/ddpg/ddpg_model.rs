@@ -36,6 +36,12 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// autodiff graph is active, and on the frozen target actor during target-Q
 /// computation, where it is not.
 ///
+/// # Invariants
+///
+/// - Output shape must be `[obs.dims()[0], A::COMPONENTS]` (`BOR = O::SHAPE.len() + 1`).
+/// - Finite observations should produce finite actions; non-finite actor
+///   outputs trigger the agent's finite-loss guard during `learn_step`.
+///
 /// # Examples
 ///
 /// ```rust
@@ -77,6 +83,13 @@ pub trait DeterministicPolicy<const BOR: usize>: Module + Send + Sync {
 /// the critic and actor gradient steps, where the autodiff graph is active,
 /// and on the target critic for target-Q computation, where no gradients
 /// flow.
+///
+/// # Invariants
+///
+/// - Output shape must be `[obs.dims()[0]]`, matching the leading batch axis
+///   of both `obs` and `act` (`BOR = O::SHAPE.len() + 1`).
+/// - Finite inputs should produce finite Q-values; non-finite outputs trigger
+///   the agent's finite-loss guard during `learn_step`.
 ///
 /// # Examples
 ///
@@ -121,8 +134,9 @@ pub struct MlpActorConfig {
     pub action_dim: usize,
     /// The bound of a symmetric action range: the actor emits
     /// `tanh(..) * action_scale`, in `[-action_scale, action_scale]`.
-    /// `1.0` leaves `tanh`'s range; the agent then clips each component to
-    /// the action's own bounds.
+    /// Must be finite and strictly positive (enforced by
+    /// [`Validate::validate`]). `1.0` leaves `tanh`'s range; the agent then
+    /// clips each component to the action's own bounds.
     pub action_scale: f32,
 }
 

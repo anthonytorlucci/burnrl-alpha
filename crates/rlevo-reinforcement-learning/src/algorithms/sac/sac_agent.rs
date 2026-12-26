@@ -339,11 +339,13 @@ where
     }
 
     /// Number of transitions currently stored.
+    #[must_use]
     pub fn buffer_len(&self) -> usize {
         self.buffer.len()
     }
 
     /// Global env-step count.
+    #[must_use]
     pub fn step(&self) -> usize {
         self.step
     }
@@ -356,6 +358,7 @@ where
     /// [`skipped_updates`](Self::skipped_updates) and its per-site siblings count the subset that
     /// never reached an optimizer, so `applied = critic_updates() - skipped_*` for the
     /// corresponding site.
+    #[must_use]
     pub fn critic_updates(&self) -> usize {
         self.critic_updates
     }
@@ -470,21 +473,25 @@ where
     }
 
     /// Most recent `$\alpha$` value (exposed for metrics / tests).
+    #[must_use]
     pub fn last_alpha(&self) -> f32 {
         self.last_alpha
     }
 
     /// Target entropy H̄ in effect.
+    #[must_use]
     pub fn target_entropy(&self) -> f32 {
         self.target_entropy
     }
 
     /// Most recent actor loss (persists between policy updates).
+    #[must_use]
     pub fn last_actor_loss(&self) -> f32 {
         self.last_actor_loss
     }
 
     /// Most recent batch-mean `$-\log \pi(a|s)$` proxy for policy entropy.
+    #[must_use]
     pub fn last_entropy(&self) -> f32 {
         self.last_entropy
     }
@@ -902,7 +909,7 @@ where
             t.next_obs.write_host_row(&mut next_flat);
             action_flat.extend_from_slice(&t.action);
             rewards.push(t.reward);
-            terminated.push(if t.status.is_terminated() { 1.0 } else { 0.0 });
+            terminated.push(f32::from(t.status.is_terminated()));
         }
 
         let obs_t: Tensor<BOR> = upload_rows::<O, BOR>(obs_flat, batch_size, &device);
@@ -2991,5 +2998,75 @@ mod driven_tests {
             distinct_ids.len() >= 2,
             "multi-row staging test must sample at least two distinct transitions"
         );
+    }
+
+    /// Pins SAC replay-buffer FIFO eviction at capacity, `can_learn` gating,
+    /// and stochastic training vs deterministic evaluation via
+    /// `set_training(false)` (#176).
+    #[test]
+    fn test_sac_orchestration_eviction_can_learn_and_eval_determinism() {
+        use rlevo_core::action::ContinuousAction;
+
+        let device = Device::flex();
+        let config = SacTrainingConfig {
+            replay_buffer_capacity: 4,
+            batch_size: 4,
+            learning_starts: 2,
+            autotune: false,
+            ..SacTrainingConfig::default()
+        };
+        let mut agent =
+            SacAgent::<TinySacActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                TinySacActor::new(&device),
+                tiny_critic(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.2, -0.3]);
+        let act = MaskContinuousAction::from_slice(&[0.1]);
+        let mut rng = StdRng::seed_from_u64(17);
+
+        for _ in 0..3 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.step(), 4, "step counts dropped transitions too");
+        assert_eq!(agent.buffer_len(), 3, "dropped transition is not stored");
+        assert!(
+            agent.learn_step(&mut rng).expect("polyak ok").is_none(),
+            "can_learn must gate on buffer_len >= batch_size"
+        );
+
+        for _ in 0..3 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        assert_eq!(
+            agent.buffer_len(),
+            4,
+            "pushing past capacity must evict oldest entry and hold len == 4"
+        );
+        assert!(
+            agent.learn_step(&mut rng).expect("polyak ok").is_some(),
+            "primed SAC agent must learn once buffer_len >= batch_size"
+        );
+
+        let train_samples: Vec<MaskContinuousAction> =
+            (0..8).map(|_| agent.act(&obs, &mut rng)).collect();
+        assert!(
+            train_samples.iter().any(|&a| a != train_samples[0]),
+            "training SAC act must sample stochastically across draws"
+        );
+
+        agent.set_training(false);
+        let eval_first = agent.act(&obs, &mut rng);
+        for _ in 0..8 {
+            assert_eq!(
+                agent.act(&obs, &mut rng),
+                eval_first,
+                "evaluating SAC agent must emit deterministic mean actions"
+            );
+        }
     }
 }

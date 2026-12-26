@@ -53,6 +53,7 @@ use crate::algorithms::shared::clip_to_action_bounds;
 // Narrowing to the tensor's own dtype is the intent, and the sample is finite
 // by construction.
 #[allow(clippy::cast_possible_truncation)]
+#[must_use]
 pub fn smoothed_target_action(
     target_action: Tensor<2>,
     policy_noise: f32,
@@ -141,7 +142,7 @@ mod tests {
             let data = out.into_data().convert::<f32>();
             for v in data.as_slice::<f32>().unwrap() {
                 assert!(
-                    (*v) >= -noise_clip - 1e-6 && (*v) <= noise_clip + 1e-6,
+                    *v >= -noise_clip - 1e-6 && *v <= noise_clip + 1e-6,
                     "value {v} outside [-{noise_clip}, +{noise_clip}]"
                 );
             }

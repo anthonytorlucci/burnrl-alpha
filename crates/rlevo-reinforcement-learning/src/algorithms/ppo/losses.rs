@@ -77,8 +77,13 @@ fn same_len(
 /// an empty batch. The caller's finite-loss guard skips the step in each
 /// non-finite case.
 ///
-/// `clip_coef` at or above one leaves the window open below, since a ratio
-/// is never negative.
+/// # Arguments
+///
+/// - `new_log_probs`, `old_log_probs`, `advantages` — rank-1 tensors of equal
+///   length `(batch,)`.
+/// - `clip_coef` — positive clipping epsilon (typically in `(0, 1)`). Values
+///   at or above `1.0` leave the lower bound open because a probability ratio
+///   is never negative.
 ///
 /// # Errors
 ///
@@ -175,7 +180,8 @@ pub fn normalize_advantages(advantages: Tensor<1>) -> Tensor<1> {
 /// Schulman's "k3" approximate KL divergence: `$\text{mean}((r - 1) - \log r)$`.
 ///
 /// Always non-negative (in expectation); used as a sanity-check diagnostic
-/// and, when `target_kl` is configured, as an early-stop trigger.
+/// and, when `target_kl` is configured, as an early-stop trigger. An empty
+/// batch produces `NaN` via `.mean()`.
 ///
 /// # Errors
 ///
@@ -202,7 +208,8 @@ pub fn approx_kl(
 /// This is the *pre-update* / naive KL estimator `$\text{mean}(-\log r)$`, reported
 /// alongside the k3 estimator from [`approx_kl`]. Together they bracket the
 /// true KL and help diagnose PPO step size (Huang et al. 2022, detail #12).
-/// Unlike k3 it can be negative for a finite sample.
+/// Unlike k3 it can be negative for a finite sample. An empty batch produces
+/// `NaN` via `.mean()`.
 ///
 /// # Errors
 ///
