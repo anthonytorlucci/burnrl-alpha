@@ -246,6 +246,26 @@ where
     (low, high)
 }
 
+/// Maximum continuous action width buffered on the stack in [`with_action_buf`].
+const INLINE_ACTION_BUF_CAP: usize = 8;
+
+/// Calls `f` with a zeroed `&mut [f32]` of length `len`, using a stack array
+/// when `len <= INLINE_ACTION_BUF_CAP` and falling back to a `Vec<f32>` for
+/// wider continuous action spaces.
+///
+/// Continuous agents call this on `select` / `act_with` to avoid a per-step
+/// heap allocation without needing `generic_const_exprs` on `A::COMPONENTS`
+/// (ADR 0100).
+pub(crate) fn with_action_buf<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    if len <= INLINE_ACTION_BUF_CAP {
+        let mut buf = [0.0_f32; INLINE_ACTION_BUF_CAP];
+        f(&mut buf[..len])
+    } else {
+        let mut buf = vec![0.0_f32; len];
+        f(&mut buf)
+    }
+}
+
 /// Clips a batch of actions to `[low, high]` **per component**.
 ///
 /// This is TD3 Eq. 14's outer clip, shared by DDPG's target path (which is the
@@ -2389,5 +2409,112 @@ mod tests {
             },
             f,
         )
+    }
+
+    #[test]
+    fn test_with_action_buf_handles_inline_and_heap_widths() {
+        for len in [
+            0_u8,
+            1,
+            4,
+            u8::try_from(INLINE_ACTION_BUF_CAP).expect("cap fits in u8"),
+            u8::try_from(INLINE_ACTION_BUF_CAP + 1).expect("cap+1 fits in u8"),
+            17,
+        ] {
+            let copied: Vec<f32> = with_action_buf(usize::from(len), |buf| {
+                assert_eq!(
+                    buf.len(),
+                    usize::from(len),
+                    "buffer length must match requested width"
+                );
+                assert!(
+                    buf.iter().all(|&v| v == 0.0),
+                    "with_action_buf must supply a zeroed slice"
+                );
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let idx = u8::try_from(i).expect("index fits in u8");
+                    *dst = f32::from(idx) + 0.5;
+                }
+                buf.to_vec()
+            });
+            let expected: Vec<f32> = (0..len).map(|i| f32::from(i) + 0.5).collect();
+            assert_eq!(
+                copied, expected,
+                "with_action_buf must preserve written values for width {len}"
+            );
+        }
+    }
+
+    /// Pins `upload_rows` row order and element layout for both rank-2 feature
+    /// observations and rank-4 image observations (#374).
+    #[test]
+    fn test_upload_rows_preserves_row_order_and_layout_for_rank2_and_rank4() {
+        #[derive(Debug, Clone, Copy)]
+        struct Obs2([f32; 3]);
+        impl Observation for Obs2 {
+            const SHAPE: &'static [usize] = &[3];
+        }
+        impl HostRow for Obs2 {
+            fn write_host_row(&self, buf: &mut Vec<f32>) {
+                buf.extend_from_slice(&self.0);
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        struct ObsImg([f32; 8]);
+        impl Observation for ObsImg {
+            const SHAPE: &'static [usize] = &[2, 2, 2];
+        }
+        impl HostRow for ObsImg {
+            fn write_host_row(&self, buf: &mut Vec<f32>) {
+                buf.extend_from_slice(&self.0);
+            }
+        }
+
+        let device = Device::flex();
+
+        // Rank-2: 3 rows of 3 distinct elements.
+        let rows2 = [
+            Obs2([1.0, 2.0, 3.0]),
+            Obs2([10.0, 20.0, 30.0]),
+            Obs2([100.0, 200.0, 300.0]),
+        ];
+        let mut flat2 = Vec::new();
+        for r in &rows2 {
+            r.write_host_row(&mut flat2);
+        }
+        let t2: Tensor<2> = upload_rows::<Obs2, 2>(flat2, rows2.len(), &device);
+        assert_eq!(t2.dims(), [3, 3], "rank-2 batch shape must be [3, 3]");
+        let got2: Vec<f32> = t2.into_data().convert::<f32>().try_into_vec().expect("f32");
+        assert_eq!(
+            got2,
+            vec![1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 100.0, 200.0, 300.0],
+            "rank-2 staged rows must preserve exact row and element order"
+        );
+
+        // Rank-4: 2 rows of [2, 2, 2] distinct elements.
+        let rows4 = [
+            ObsImg([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            ObsImg([11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0]),
+        ];
+        let mut flat4 = Vec::new();
+        for r in &rows4 {
+            r.write_host_row(&mut flat4);
+        }
+        let t4: Tensor<4> = upload_rows::<ObsImg, 4>(flat4, rows4.len(), &device);
+        assert_eq!(
+            t4.dims(),
+            [2, 2, 2, 2],
+            "rank-4 batch shape must be [2, 2, 2, 2]"
+        );
+        let got4: Vec<f32> = t4.into_data().convert::<f32>().try_into_vec().expect("f32");
+        assert_eq!(
+            got4,
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0,
+                18.0,
+            ],
+            "rank-4 staged rows must preserve exact [batch, C, H, W] order"
+        );
     }
 }

@@ -8,7 +8,7 @@
 //! minimises the categorical cross-entropy against the policy's log-probabilities.
 
 use rlevo_core::agent::{Agent, Transition};
-use rlevo_core::fitness::Metric;
+use rlevo_core::fitness::{Metric, UPDATE_TARGET};
 use std::marker::PhantomData;
 
 use burn::optim::{GradientsParams, ModuleOptimizer};
@@ -936,11 +936,32 @@ where
             }
         }
 
-        Ok(Some(LearnOutcome {
+        let outcome = LearnOutcome {
             loss: loss_value,
             q_mean,
             entropy: entropy_value,
-        }))
+        };
+        self.log_update(&outcome);
+        Ok(Some(outcome))
+    }
+
+    /// Emits the per-update training statistics on the update-rate target
+    /// ([`UPDATE_TARGET`]): every field but `step` is a metric under `rl/`.
+    ///
+    /// None of [`emit_metrics`](Agent::emit_metrics)'s counters are repeated
+    /// here.
+    fn log_update(&self, outcome: &LearnOutcome) {
+        let q_mean = outcome.q_mean.is_finite().then_some(outcome.q_mean);
+        let entropy = outcome.entropy.is_finite().then_some(outcome.entropy);
+        tracing::info!(
+            target: UPDATE_TARGET,
+            step = self.step,
+            "rl/loss" = outcome.loss,
+            "rl/q_mean" = q_mean,
+            "rl/entropy" = entropy,
+            "rl/epsilon" = self.epsilon(),
+            "c51 update",
+        );
     }
 }
 
@@ -2271,6 +2292,184 @@ mod driven_tests {
                     agent.degenerate_action_selections(),
                 ),
             ],
+        );
+    }
+
+    /// Emits one `rlevo::update` event per applied learn step with `step` and
+    /// `rl/{entropy,epsilon,loss,q_mean}` as finite numbers, and stays silent
+    /// during warm-up or when a non-finite loss skips the update.
+    #[test]
+    fn test_c51_update_event_emits_metrics_and_is_silent_on_warmup_or_skip() {
+        use crate::test_support::{capture_update_events, metric_names};
+        use burn::module::{Module, ModuleMapper, Param};
+
+        struct NanMapper;
+        impl ModuleMapper for NanMapper {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|t| Tensor::full(t.dims(), f32::NAN, &t.device()))
+            }
+        }
+
+        let device = Device::flex();
+        let config = C51TrainingConfig {
+            learning_starts: 4,
+            batch_size: 2,
+            train_frequency: 1,
+            replay_buffer_capacity: 64,
+            ..C51TrainingConfig::default()
+        };
+        let net = atom_net(config.num_atoms, &device);
+        let mut agent =
+            C51Agent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                net, config, device,
+            )
+            .expect("valid config");
+        let mut env = DiscreteMaskEnv::new(PERIOD, EpisodeStatus::Terminated);
+        let mut rng = StdRng::seed_from_u64(13);
+
+        let warmup = capture_update_events(|| drive(&mut env, &mut agent, 3, &mut rng));
+        assert!(
+            warmup.is_empty(),
+            "warm-up steps must emit no rlevo::update events, got {warmup:?}"
+        );
+
+        let updates = capture_update_events(|| drive(&mut env, &mut agent, 2, &mut rng));
+        assert_eq!(
+            updates.iter().map(|e| e.step).collect::<Vec<_>>(),
+            [Some(4), Some(5)],
+            "steps 4 and 5 must each emit one rlevo::update event"
+        );
+        for event in &updates {
+            assert_eq!(
+                metric_names(event),
+                ["rl/entropy", "rl/epsilon", "rl/loss", "rl/q_mean"],
+                "C51 update event must emit the exact rl/* schema"
+            );
+            assert!(
+                event.not_numbers.is_empty(),
+                "all C51 update fields must be numeric, got {:?}",
+                event.not_numbers
+            );
+            assert!(
+                event.metrics.values().all(|v| v.is_finite()),
+                "all C51 update metrics must be finite: {event:?}"
+            );
+        }
+
+        let poisoned = agent.policy_net.get().clone().map(&mut NanMapper);
+        agent.policy_net = Slot::new(poisoned);
+        let skipped = capture_update_events(|| {
+            let outcome = agent.learn_step(&mut rng).expect("polyak ok");
+            assert!(
+                outcome.is_none(),
+                "non-finite loss must skip and return None"
+            );
+        });
+        assert!(
+            skipped.is_empty(),
+            "skipped C51 learn_step must emit no rlevo::update event, got {skipped:?}"
+        );
+    }
+
+    /// Multi-row staging content test (#374) for C51.
+    #[test]
+    fn test_c51_learn_step_stages_multi_row_obs_and_next_obs_in_paired_order() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        type ForwardLog = Arc<Mutex<Vec<(bool, Vec<f32>)>>>;
+
+        #[derive(burn::module::Module, Debug)]
+        struct SpyDistNet {
+            inner: MlpDistributionalQ,
+            #[module(skip)]
+            seen: ForwardLog,
+        }
+
+        impl DqnModel<2, 3> for SpyDistNet {
+            fn forward(&self, observations: Tensor<2>) -> Tensor<3> {
+                let is_ad = observations.device().is_autodiff();
+                let vals: Vec<f32> = observations
+                    .clone()
+                    .inner()
+                    .into_data()
+                    .convert::<f32>()
+                    .try_into_vec()
+                    .expect("f32 obs");
+                self.seen.lock().expect("lock").push((is_ad, vals));
+                self.inner.forward(observations)
+            }
+        }
+
+        let device = Device::flex();
+        let config = C51TrainingConfig {
+            learning_starts: 0,
+            batch_size: 4,
+            train_frequency: 1,
+            replay_buffer_capacity: 16,
+            ..C51TrainingConfig::default()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let net = SpyDistNet {
+            inner: atom_net(config.num_atoms, &device),
+            seen: Arc::clone(&seen),
+        };
+        let mut agent = C51Agent::<SpyDistNet, MaskObservation, MaskDiscreteAction, 2>::new(
+            net, config, device,
+        )
+        .expect("valid config");
+
+        for k in 1_u8..=4 {
+            let kf = f32::from(k);
+            agent.remember(
+                MaskObservation::new([kf, kf * 10.0]),
+                &MaskDiscreteAction::from_index(usize::from(k) % 2),
+                1.0,
+                MaskObservation::new([-kf, -kf * 10.0]),
+                EpisodeStatus::Running,
+            );
+        }
+
+        let mut rng = StdRng::seed_from_u64(42);
+        agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("primed agent learns");
+
+        let log = seen.lock().expect("lock");
+        let obs_vals = &log
+            .iter()
+            .find(|(is_ad, _)| *is_ad)
+            .expect("autodiff policy forward on obs_t")
+            .1;
+        let next_vals = &log
+            .iter()
+            .find(|(is_ad, _)| !*is_ad)
+            .expect("plain target forward on next_t_inner")
+            .1;
+
+        assert_eq!(obs_vals.len(), 8, "4 rows x 2 features for obs_t");
+        assert_eq!(next_vals.len(), 8, "4 rows x 2 features for next_t_inner");
+
+        let mut distinct_ids = HashSet::new();
+        for row in 0..4 {
+            let k = obs_vals[2 * row];
+            assert!(
+                [1.0_f32, 2.0, 3.0, 4.0].contains(&k),
+                "obs row {row} must carry a stored positive obs id, got {k}"
+            );
+            assert_eq!(obs_vals[2 * row + 1], k * 10.0, "obs row {row} layout");
+            assert_eq!(next_vals[2 * row], -k, "next_obs row {row} id pairing");
+            assert_eq!(
+                next_vals[2 * row + 1],
+                -k * 10.0,
+                "next_obs row {row} feature pairing"
+            );
+            distinct_ids.insert(k.to_bits());
+        }
+        assert!(
+            distinct_ids.len() >= 2,
+            "multi-row staging test must sample at least two distinct transitions"
         );
     }
 }

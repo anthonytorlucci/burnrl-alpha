@@ -322,3 +322,151 @@ impl SquashedGaussianPolicy<2> for TinySacActor {
         activation::tanh(self.mean.forward(obs))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fault-injection & spy critics for Slot disjointness (#320) and staging (#374)
+// ---------------------------------------------------------------------------
+
+/// Zero-parameter [`Module`] that panics inside [`Module::map`] when `armed` is
+/// set, letting tests provoke a real unwind *inside* `ModuleOptimizer::step`
+/// during `learn_step` without altering production code (#320).
+#[derive(Clone, Debug)]
+pub(crate) struct PanicOnMap {
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PanicOnMap {
+    pub(crate) fn new(armed: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { armed }
+    }
+}
+
+impl burn::module::ModuleDisplayDefault for PanicOnMap {
+    fn content(&self, content: burn::module::Content) -> Option<burn::module::Content> {
+        Some(content)
+    }
+}
+
+impl burn::module::ModuleDisplay for PanicOnMap {}
+
+impl burn::module::Module for PanicOnMap {
+    fn collect_devices(&self, devices: burn::module::Devices) -> burn::module::Devices {
+        devices
+    }
+
+    fn fork(self, _device: &Device) -> Self {
+        self
+    }
+
+    fn to_device(self, _device: &Device) -> Self {
+        self
+    }
+
+    fn visit<Visitor: burn::module::ModuleVisitor>(&self, _visitor: &mut Visitor) {}
+
+    fn map<Mapper: burn::module::ModuleMapper>(self, _mapper: &mut Mapper) -> Self {
+        assert!(
+            !self.armed.load(std::sync::atomic::Ordering::SeqCst),
+            "simulated panic inside optimizer step"
+        );
+        self
+    }
+
+    fn train(self) -> Self {
+        self
+    }
+
+    fn valid(&self) -> Self {
+        self.clone()
+    }
+
+    fn materialize(self) -> Self {
+        self
+    }
+}
+
+/// [`ContinuousQ`] wrapper that can panic either in `forward` (borrow region)
+/// or inside `Module::map` (inside `ModuleOptimizer::step`) on demand (#320).
+#[derive(Module, Debug)]
+pub(crate) struct FaultyCritic {
+    inner: MlpCritic,
+    #[module(skip)]
+    panic_on_forward: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tripwire: PanicOnMap,
+}
+
+impl FaultyCritic {
+    pub(crate) fn new(
+        device: &Device,
+        panic_on_forward: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        panic_on_map: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            inner: tiny_critic(device),
+            panic_on_forward,
+            tripwire: PanicOnMap::new(panic_on_map),
+        }
+    }
+}
+
+impl crate::algorithms::ddpg::ddpg_model::ContinuousQ<2> for FaultyCritic {
+    fn forward(&self, observations: Tensor<2>, actions: Tensor<2>) -> Tensor<1> {
+        assert!(
+            !self
+                .panic_on_forward
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "simulated panic inside critic forward"
+        );
+        self.inner.forward(observations, actions)
+    }
+}
+
+/// Recorded inputs from one [`SpyCritic::forward`] invocation:
+/// `(is_autodiff, flattened_obs, flattened_actions)`.
+pub(crate) type CriticCall = (bool, Vec<f32>, Vec<f32>);
+
+/// [`ContinuousQ`] wrapper that records every `(obs, action)` batch it sees,
+/// used to pin multi-row minibatch staging in DDPG, TD3, and SAC (#374).
+#[derive(Module, Debug)]
+pub(crate) struct SpyCritic {
+    inner: MlpCritic,
+    #[module(skip)]
+    seen: std::sync::Arc<std::sync::Mutex<Vec<CriticCall>>>,
+}
+
+impl SpyCritic {
+    pub(crate) fn new(
+        device: &Device,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<CriticCall>>>,
+    ) -> Self {
+        Self {
+            inner: tiny_critic(device),
+            seen,
+        }
+    }
+}
+
+impl crate::algorithms::ddpg::ddpg_model::ContinuousQ<2> for SpyCritic {
+    fn forward(&self, observations: Tensor<2>, actions: Tensor<2>) -> Tensor<1> {
+        let is_ad = observations.device().is_autodiff();
+        let obs_vals: Vec<f32> = observations
+            .clone()
+            .inner()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec()
+            .expect("f32 obs");
+        let act_vals: Vec<f32> = actions
+            .clone()
+            .inner()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec()
+            .expect("f32 actions");
+        self.seen
+            .lock()
+            .expect("lock")
+            .push((is_ad, obs_vals, act_vals));
+        self.inner.forward(observations, actions)
+    }
+}

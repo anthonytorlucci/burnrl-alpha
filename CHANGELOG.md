@@ -11,6 +11,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **All six off-policy RL agents emit per-update `rlevo::update` telemetry**
+  (`rlevo_reinforcement_learning`): `DqnAgent`, `C51Agent`, `QrDqnAgent`,
+  `DdpgAgent`, `Td3Agent`, and `SacAgent` now log one `tracing::info!` event
+  at `rlevo_core::fitness::UPDATE_TARGET` per applied `learn_step`, carrying
+  `step` and `rl/*` scalars matching each agent's `LearnOutcome` (plus
+  `rl/epsilon` on DQN, C51, and QR-DQN). Optional delayed-update fields
+  (`rl/actor_loss` on DDPG/TD3/SAC and `rl/entropy` on SAC) are omitted on
+  critic-only iterations rather than logged as `0.0`, and warm-up or skipped
+  updates emit no event (`UpdateLayer` in `rlevo-rerun` records these curves
+  automatically alongside PPO and PPG).
 - **`Serialize` and `Deserialize` across all `rlevo-reinforcement-learning`
   configs and `TargetUpdate`**: `TargetUpdate` serializes as a flat
   `{ tau, every }` wire representation and routes `Deserialize` through
@@ -707,6 +717,31 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **Off-policy shared fixes: `q_mean` carry-forward, `polyak_update` boundary
+  fast paths, continuous action-path allocations, TD3 `policy_noise` bound,
+  and `Slot`/staging regression tests** (`rlevo_reinforcement_learning`):
+  - `DdpgAgent`, `Td3Agent`, and `SacAgent` now compute `q_mean` on the plain
+    device via `.inner()` and carry `last_q_mean` forward across skipped
+    non-finite critic updates (for twin-critic TD3 and SAC, `last_q_mean`
+    advances only when both critics apply).
+  - `polyak_update` (`utils.rs`) short-circuits `tau == 1.0` (hard copy) and
+    `tau == 0.0` (no-op), avoiding redundant tensor ops and preventing IEEE
+    `NaN * 0.0 = NaN` from preserving a `NaN` in `target` on a hard copy or
+    poisoning `target` from a `NaN` in `active` on a no-op update.
+  - Eliminated per-action `Vec<f32>` heap allocations for continuous action
+    spaces of up to 8 components in `DdpgAgent`/`Td3Agent`/`SacAgent`
+    (`select`, `act_with`, `remember`) via a stack-buffered `with_action_buf`
+    helper, `GaussianNoise::apply_into`, and an inline-8 `ActionVec` payload
+    in `ContinuousTransition` (preserving ADR 0050's erased transition layout
+    with zero new dependencies).
+  - `Td3TrainingConfig::validate` now bounds `policy_noise` to
+    `[0.0, 6.0 * noise_clip]`, rejecting configs where $>99.7\%$ of draws
+    saturate the clip into a two-point $\pm\text{noise\_clip}$ distribution
+    (or where `policy_noise > 0` is paired with `noise_clip == 0`).
+  - Added end-to-end `Slot` borrow-region and multi-slot disjointness tests
+    across DDPG, TD3, and SAC, plus multi-row minibatch staging content and
+    row-pairing tests across all eight RL agents (and `upload_rows` for
+    rank-2 and rank-4 observations).
 - **DQN-family action-width guards, QR-DQN `quantile_taus` caching,
   `learn_step` clone/autodiff cleanup, and docs**
   (`rlevo_reinforcement_learning`):

@@ -3165,4 +3165,119 @@ mod tests {
         };
         assert_eq!(aux_a, aux_a, "AuxPhaseStats must implement PartialEq");
     }
+
+    #[derive(Module, Debug)]
+    struct SpyAuxValue {
+        inner: TestValue,
+        #[module(skip)]
+        seen_autodiff: std::sync::Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
+    }
+
+    impl PpoValue<2> for SpyAuxValue {
+        fn forward(&self, obs: Tensor<2>) -> Tensor<1> {
+            if obs.device().is_autodiff() {
+                let vals: Vec<f32> = obs
+                    .clone()
+                    .inner()
+                    .into_data()
+                    .convert::<f32>()
+                    .try_into_vec()
+                    .expect("f32 obs");
+                self.seen_autodiff.lock().expect("lock").push(vals);
+            }
+            self.inner.forward(obs)
+        }
+    }
+
+    /// Multi-row staging content test (#374) for PPG: pins both the policy
+    /// phase (`ppg_agent.rs`) and auxiliary phase (`ppg/aux_buffer.rs`)
+    /// minibatch staging sites against row reorder, swap, or interleave.
+    #[test]
+    fn test_ppg_policy_and_aux_phases_stage_multi_row_observations_with_intact_rows() {
+        use crate::test_support::MaskDiscreteAction as Act;
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        let device = Device::flex();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy: PpgCategoricalPolicyHead = PpgCategoricalPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 4,
+            num_actions: 2,
+        }
+        .try_init(&device)
+        .expect("valid head config");
+        let value = SpyAuxValue {
+            inner: TestValue::init(&device),
+            seen_autodiff: Arc::clone(&seen),
+        };
+        let config = PpgConfig {
+            n_iteration: 1,
+            e_aux: 1,
+            aux_batch_size: 4,
+            ppo: PpoTrainingConfig {
+                num_envs: 1,
+                num_steps: 4,
+                num_minibatches: 1,
+                update_epochs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut agent = PpgAgent::<PpgCategoricalPolicyHead, SpyAuxValue, TestObs, 2>::new(
+            policy, value, config, device, 10,
+        )
+        .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(42);
+
+        for k in 1_u8..=4 {
+            let kf = f32::from(k);
+            let obs = TestObs([kf, kf * 10.0]);
+            let next = TestObs([-kf, -kf * 10.0]);
+            let action: Act = agent.act(&obs, &mut rng);
+            agent.on_transition(
+                Transition {
+                    obs: &obs,
+                    action: &action,
+                    reward: 1.0,
+                    next_obs: &next,
+                    status: EpisodeStatus::Running,
+                },
+                &mut rng,
+            );
+        }
+
+        let batches = seen.lock().expect("lock");
+        assert!(
+            batches.len() >= 2,
+            "n_iteration = 1 must run both policy-phase value update and aux-phase value update, got {} calls",
+            batches.len()
+        );
+        for (phase_idx, batch) in batches.iter().enumerate() {
+            assert_eq!(
+                batch.len(),
+                8,
+                "PPG phase {phase_idx} batch must hold 4 rows x 2 features"
+            );
+            let mut seen_ids = BTreeSet::new();
+            for row in 0..4 {
+                let k = batch[2 * row];
+                assert!(
+                    [1.0_f32, 2.0, 3.0, 4.0].contains(&k),
+                    "PPG phase {phase_idx} row {row} must carry a positive rollout obs, got {k}"
+                );
+                assert_eq!(
+                    batch[2 * row + 1],
+                    k * 10.0,
+                    "PPG phase {phase_idx} row {row} second feature must stay paired with first"
+                );
+                seen_ids.insert(k.to_bits());
+            }
+            assert_eq!(
+                seen_ids.len(),
+                4,
+                "PPG phase {phase_idx} must stage all 4 distinct rollout rows"
+            );
+        }
+    }
 }

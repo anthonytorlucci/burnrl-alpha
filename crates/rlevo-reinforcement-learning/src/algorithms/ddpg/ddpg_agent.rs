@@ -9,7 +9,7 @@
 //! and run gradient updates on a cadence of the caller's own.
 
 use rlevo_core::agent::{Agent, Transition};
-use rlevo_core::fitness::Metric;
+use rlevo_core::fitness::{Metric, UPDATE_TARGET};
 use std::marker::PhantomData;
 
 use burn::optim::{GradientsParams, ModuleOptimizer};
@@ -18,7 +18,9 @@ use rand::Rng;
 use rand::RngExt;
 
 use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
-use crate::replay::{ContinuousTransition, ReplayStrategy, UniformReplay, UniformReplayConfig};
+use crate::replay::{
+    ActionVec, ContinuousTransition, ReplayStrategy, UniformReplay, UniformReplayConfig,
+};
 use rlevo_core::action::BoundedAction;
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
@@ -32,6 +34,7 @@ use crate::algorithms::shared::param_checksum;
 use crate::algorithms::shared::{
     FiniteLossGuard, FiniteObsGuard, FiniteRewardGuard, Slot, UNIFORM_REPLAY_BETA,
     action_bound_tensors, assert_bounds_match_components, clip_to_action_bounds, rl_counter,
+    with_action_buf,
 };
 use crate::utils::{PolyakError, compute_target_q_values, polyak_update};
 
@@ -120,6 +123,9 @@ where
     /// Most recent *applied* critic loss — carried forward across a non-finite
     /// skip so the reported metric never folds in a NaN (ADR 0056, Decision 3).
     last_critic_loss: f32,
+    /// Most recent *applied* batch-mean predicted Q-value — carried forward
+    /// alongside [`Self::last_critic_loss`] on a skipped critic update.
+    last_q_mean: f32,
     /// Non-finite-loss guard for the critic loss site (ADR 0056). Skips
     /// the update on every occurrence; the `warn!` escalates by decades — skips
     /// 1, 10, 100, … — each carrying the running total (ADR 0072, Decision 1),
@@ -259,6 +265,7 @@ where
             critic_updates: 0,
             last_actor_loss: 0.0,
             last_critic_loss: 0.0,
+            last_q_mean: 0.0,
             critic_guard: FiniteLossGuard::new("ddpg/critic"),
             actor_guard: FiniteLossGuard::new("ddpg/actor"),
             reward_guard: FiniteRewardGuard::new("ddpg/remember"),
@@ -435,17 +442,20 @@ where
     /// Panics if the actor slot is poisoned — see [`Slot::get`]. This requires
     /// a prior panic *inside* the actor's optimizer step; a panic anywhere else
     /// in [`learn_step`](Self::learn_step) leaves this method working. Also
-    /// panics if the actor's output tensor is not `f32`: that host-read is an
-    /// `.expect` on a named invariant, the form the Error Handling section of
-    /// `docs/rules.md` sanctions here because `act` returns a bare action and so
-    /// has no error channel to report the failure through — making the path
-    /// fallible is a breaking change, deferred and tracked separately.
+    /// panics if the actor's output tensor is not `f32`, or if it yields fewer
+    /// than `A::COMPONENTS` values: that host-read is an `.expect` on a named
+    /// invariant, the form the Error Handling section of `docs/rules.md`
+    /// sanctions here because `act` returns a bare action and so has no error
+    /// channel to report the failure through — making the path fallible is a
+    /// breaking change, deferred and tracked separately.
     fn select(&self, obs: &O, training: bool, rng: &mut (impl Rng + ?Sized)) -> A {
         if training && self.step < self.config.learning_starts {
-            let sample: Vec<f32> = (0..A::COMPONENTS)
-                .map(|i| rng.random_range(self.low[i]..=self.high[i]))
-                .collect();
-            return A::from_slice(&sample);
+            return with_action_buf(A::COMPONENTS, |buf| {
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    *dst = rng.random_range(self.low[i]..=self.high[i]);
+                }
+                A::from_slice(buf)
+            });
         }
 
         // `&self` (agents must stay `Sync` — the evolution layer evaluates them in parallel), so
@@ -462,16 +472,21 @@ where
         let raw: Tensor<2> = self.actor_snapshot.forward(batched);
         let data = raw.into_data().convert::<f32>();
         let slice = data.as_slice::<f32>().expect("actor output is f32");
-        let mean: Vec<f32> = slice.iter().take(A::COMPONENTS).copied().collect();
-        let out = if training {
-            self.exploration.apply(&mean, self.low, self.high, rng)
-        } else {
-            mean.iter()
-                .enumerate()
-                .map(|(i, v)| v.clamp(self.low[i], self.high[i]))
-                .collect()
-        };
-        A::from_slice(&out)
+        let mean = &slice[..A::COMPONENTS];
+        with_action_buf(A::COMPONENTS, |out| {
+            if training {
+                self.exploration
+                    .apply_into(mean, self.low, self.high, out, rng);
+            } else {
+                for (dst, ((&v, &lo), &hi)) in out
+                    .iter_mut()
+                    .zip(mean.iter().zip(self.low.iter()).zip(self.high.iter()))
+                {
+                    *dst = v.clamp(lo, hi);
+                }
+            }
+            A::from_slice(out)
+        })
     }
 
     /// Snapshots the actor onto the plain (non-autodiff) device for repeated
@@ -521,10 +536,17 @@ where
         let raw: Tensor<2> = net.forward(batched);
         let data = raw.into_data().convert::<f32>();
         let slice = data.as_slice::<f32>().expect("actor output is f32");
-        let out: Vec<f32> = (0..A::COMPONENTS)
-            .map(|i| slice[i].clamp(self.low[i], self.high[i]))
-            .collect();
-        A::from_slice(&out)
+        with_action_buf(A::COMPONENTS, |out| {
+            for (dst, ((&v, &lo), &hi)) in out.iter_mut().zip(
+                slice[..A::COMPONENTS]
+                    .iter()
+                    .zip(self.low.iter())
+                    .zip(self.high.iter()),
+            ) {
+                *dst = v.clamp(lo, hi);
+            }
+            A::from_slice(out)
+        })
     }
 
     /// Appends a transition to the replay buffer, evicting the oldest entry
@@ -587,7 +609,7 @@ where
         }
         self.buffer.push(ContinuousTransition {
             obs,
-            action: action.as_slice().to_vec(),
+            action: ActionVec::from_slice(action.as_slice()),
             reward,
             next_obs,
             status,
@@ -845,7 +867,7 @@ where
         // Everything up to `step_with` runs on a borrow of the slot, so a panic
         // in the forward/loss/backward region cannot poison the agent.
         let q_pred: Tensor<1> = self.critic.get().forward(obs_t.clone(), action_t);
-        let q_mean = q_pred.clone().mean().into_scalar::<f32>();
+        let q_mean = q_pred.clone().inner().mean().into_scalar::<f32>();
         let td_error = q_pred - target;
         let critic_loss_tensor = td_error.powi_scalar(2).mean();
         let critic_loss = critic_loss_tensor.clone().into_scalar::<f32>();
@@ -853,16 +875,20 @@ where
         // ADR 0056: `critic_loss` is already host-resident, so the
         // finiteness check costs no extra sync. A non-finite loss skips the
         // critic `backward()` + optimizer step (Burn would otherwise fold NaN
-        // into the weights silently); the value is excluded from the reported
-        // metric (`last_critic_loss` carries its last applied value forward).
+        // into the weights silently); both `last_critic_loss` and `last_q_mean`
+        // carry their last applied values forward rather than folding in a NaN.
         // `critic_updates` (the actor cadence counter) still advances
         // unconditionally, per ADR 0056, Decision 3.
-        if self.critic_guard.check(critic_loss) {
+        let critic_applied = self.critic_guard.check(critic_loss);
+        if critic_applied {
             let grads = critic_loss_tensor.backward();
             let grads = GradientsParams::from_grads(grads, self.critic.get());
             self.critic
                 .step_with(&mut self.critic_opt, self.config.critic_lr, grads);
             self.last_critic_loss = critic_loss;
+            if q_mean.is_finite() {
+                self.last_q_mean = q_mean;
+            }
         }
         self.critic_updates += 1;
 
@@ -929,14 +955,35 @@ where
                 polyak_update(&self.critic.get().valid(), self.target_critic.clone(), tau)?;
         }
 
-        Ok(Some(LearnOutcome {
-            // Report the most recent *applied* critic loss so a skipped
-            // (non-finite) step carries its last healthy value forward rather
-            // than poisoning the metric with a NaN (ADR 0056, Decision 3).
+        let outcome = LearnOutcome {
+            // Report the most recent *applied* critic loss and Q-mean so a
+            // skipped (non-finite) step carries its last healthy values forward
+            // rather than poisoning the metrics with a NaN (ADR 0056, Decision 3).
             critic_loss: self.last_critic_loss,
             actor_loss: actor_loss_opt,
-            q_mean,
-        }))
+            q_mean: self.last_q_mean,
+        };
+        if critic_applied || actor_loss_opt.is_some() {
+            self.log_update(&outcome);
+        }
+        Ok(Some(outcome))
+    }
+
+    /// Emits the per-update training statistics on the update-rate target
+    /// ([`UPDATE_TARGET`]): every field but `step` is a metric under `rl/`.
+    ///
+    /// None of [`emit_metrics`](Agent::emit_metrics)'s counters are repeated
+    /// here. `rl/actor_loss` is omitted on critic-only steps (or when the actor
+    /// update was skipped for a non-finite loss), never logged as `0.0`.
+    fn log_update(&self, outcome: &LearnOutcome) {
+        tracing::info!(
+            target: UPDATE_TARGET,
+            step = self.step,
+            "rl/critic_loss" = outcome.critic_loss,
+            "rl/actor_loss" = outcome.actor_loss,
+            "rl/q_mean" = outcome.q_mean,
+            "ddpg update",
+        );
     }
 
     /// Most recent actor loss (persists between policy updates).
@@ -2012,6 +2059,322 @@ mod driven_tests {
                     agent.degenerate_action_selections(),
                 ),
             ],
+        );
+    }
+
+    /// A skipped critic update carries `last_q_mean` forward instead of
+    /// returning a `NaN` in `LearnOutcome.q_mean` (#1083).
+    #[test]
+    fn test_ddpg_agent_nonfinite_critic_carries_forward_q_mean() {
+        use burn::module::{Module, ModuleMapper, Param};
+        use rlevo_core::action::ContinuousAction;
+
+        struct NanMapper;
+        impl ModuleMapper for NanMapper {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|t| Tensor::full(t.dims(), f32::NAN, &t.device()))
+            }
+        }
+
+        let device = Device::flex();
+        let config = DdpgTrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            replay_buffer_capacity: 16,
+            policy_frequency: 2,
+            ..Default::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let action = MaskContinuousAction::from_slice(&[0.5]);
+        for x in [0.5_f32, 1.0, 1.5, 2.0] {
+            agent.remember(
+                MaskObservation::new([x, -x]),
+                &action,
+                1.0,
+                MaskObservation::new([x + 0.1, -x - 0.1]),
+                EpisodeStatus::Running,
+            );
+        }
+
+        let mut rng = StdRng::seed_from_u64(3);
+        let healthy = agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("primed agent learns");
+        assert!(
+            healthy.q_mean.is_finite() && healthy.q_mean != 0.0,
+            "baseline healthy q_mean must be finite and non-zero, got {}",
+            healthy.q_mean
+        );
+
+        let poisoned = agent.critic.get().clone().map(&mut NanMapper);
+        agent.critic = Slot::new(poisoned);
+        let skipped = agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("learn_step still returns outcome on critic skip");
+        assert_eq!(
+            agent.skipped_critic_updates(),
+            1,
+            "poisoned critic must record one skip"
+        );
+        assert!(
+            skipped.q_mean.is_finite(),
+            "q_mean must remain finite on a skipped critic update, got {}",
+            skipped.q_mean
+        );
+        assert_eq!(
+            skipped.q_mean, healthy.q_mean,
+            "skipped critic update must carry forward the last healthy q_mean"
+        );
+    }
+
+    /// Emits `rlevo::update` events with `rl/actor_loss` omitted on
+    /// critic-only iterations and present on actor iterations, and stays
+    /// silent during warm-up (`WD10(b)`).
+    #[test]
+    fn test_ddpg_update_event_omits_actor_loss_on_critic_only_steps() {
+        use crate::test_support::{capture_update_events, metric_names};
+        use burn::module::{Module, ModuleMapper, Param};
+
+        struct NanMapper;
+        impl ModuleMapper for NanMapper {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|t| Tensor::full(t.dims(), f32::NAN, &t.device()))
+            }
+        }
+
+        let device = Device::flex();
+        let config = DdpgTrainingConfig {
+            learning_starts: 4,
+            batch_size: 2,
+            policy_frequency: 2,
+            replay_buffer_capacity: 64,
+            ..DdpgTrainingConfig::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let mut env = ContinuousMaskEnv::new(PERIOD, EpisodeStatus::Terminated);
+        let mut rng = StdRng::seed_from_u64(19);
+
+        let warmup = capture_update_events(|| drive(&mut env, &mut agent, 3, &mut rng));
+        assert!(
+            warmup.is_empty(),
+            "warm-up steps must emit no rlevo::update events, got {warmup:?}"
+        );
+
+        let events = capture_update_events(|| drive(&mut env, &mut agent, 2, &mut rng));
+        assert_eq!(
+            events.iter().map(|e| e.step).collect::<Vec<_>>(),
+            [Some(4), Some(5)],
+            "steps 4 and 5 must each emit one rlevo::update event"
+        );
+        assert_eq!(
+            metric_names(&events[0]),
+            ["rl/critic_loss", "rl/q_mean"],
+            "critic-only DDPG step must omit rl/actor_loss rather than logging 0.0"
+        );
+        assert_eq!(
+            metric_names(&events[1]),
+            ["rl/actor_loss", "rl/critic_loss", "rl/q_mean"],
+            "actor-update DDPG step must include rl/actor_loss"
+        );
+        for event in &events {
+            assert!(
+                event.not_numbers.is_empty(),
+                "all DDPG update fields must be numeric, got {:?}",
+                event.not_numbers
+            );
+            assert!(
+                event.metrics.values().all(|v| v.is_finite()),
+                "all DDPG update metrics must be finite: {event:?}"
+            );
+        }
+
+        // Poison the critic on a critic-only step (critic_updates will be 3,
+        // odd for policy_frequency = 2) so every update is skipped: no event
+        // may be emitted.
+        let poisoned = agent.critic.get().clone().map(&mut NanMapper);
+        agent.critic = Slot::new(poisoned);
+        let skipped = capture_update_events(|| {
+            let outcome = agent.learn_step(&mut rng).expect("polyak ok");
+            assert!(outcome.is_some(), "DDPG returns carried-forward outcome");
+        });
+        assert!(
+            skipped.is_empty(),
+            "fully skipped DDPG learn_step must emit no rlevo::update event, got {skipped:?}"
+        );
+    }
+
+    /// Pins DDPG's `Slot` borrow-region resilience and actor/critic disjoint
+    /// poison windows (#320).
+    #[test]
+    fn test_ddpg_slot_borrow_region_and_critic_disjointness() {
+        use crate::test_support::FaultyCritic;
+        use rlevo_core::action::ContinuousAction;
+        use std::panic::AssertUnwindSafe;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let device = Device::flex();
+        let panic_fwd = Arc::new(AtomicBool::new(false));
+        let panic_map = Arc::new(AtomicBool::new(false));
+        let critic = FaultyCritic::new(&device, Arc::clone(&panic_fwd), Arc::clone(&panic_map));
+        let config = DdpgTrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            policy_frequency: 2,
+            replay_buffer_capacity: 16,
+            ..Default::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, FaultyCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                critic,
+                config,
+                device,
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.2, -0.3]);
+        let action = MaskContinuousAction::from_slice(&[0.1]);
+        for _ in 0..4 {
+            agent.remember(obs, &action, 1.0, obs, EpisodeStatus::Running);
+        }
+        let mut rng = StdRng::seed_from_u64(5);
+
+        // 1. Panic in critic forward (borrow region): neither slot is poisoned.
+        panic_fwd.store(true, Ordering::SeqCst);
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = agent.learn_step(&mut rng);
+        }));
+        assert!(unwound.is_err(), "armed forward panic must unwind");
+        assert!(
+            !agent.critic.is_poisoned() && !agent.actor.is_poisoned(),
+            "borrow-region panic must leave both critic and actor slots intact"
+        );
+        panic_fwd.store(false, Ordering::SeqCst);
+        agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("agent must recover after borrow-region panic");
+
+        // 2. Panic inside critic's optimizer step: poisons critic alone,
+        //    leaving actor intact and usable for inference.
+        panic_map.store(true, Ordering::SeqCst);
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = agent.learn_step(&mut rng);
+        }));
+        assert!(
+            unwound.is_err(),
+            "armed map panic must unwind inside step_with"
+        );
+        assert!(
+            agent.critic.is_poisoned(),
+            "critic slot must be poisoned after panic inside its optimizer step"
+        );
+        assert!(
+            !agent.actor.is_poisoned(),
+            "actor slot must remain unpoisoned when critic's optimizer step panics"
+        );
+        let _ = agent.inference_net();
+        let _ = agent.act(&obs, &mut rng);
+    }
+
+    /// Multi-row staging content test (#374) for DDPG: pins `obs_flat`,
+    /// `next_flat`, and `action_flat` row-by-row pairing.
+    #[test]
+    fn test_ddpg_learn_step_stages_multi_row_obs_next_obs_and_actions_in_order() {
+        use crate::test_support::SpyCritic;
+        use rlevo_core::action::ContinuousAction;
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        let device = Device::flex();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let critic = SpyCritic::new(&device, Arc::clone(&seen));
+        let config = DdpgTrainingConfig {
+            batch_size: 4,
+            learning_starts: 0,
+            policy_frequency: 2,
+            replay_buffer_capacity: 16,
+            ..Default::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, SpyCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                critic,
+                config,
+                device,
+            )
+            .expect("valid config");
+
+        for k in 1_u8..=4 {
+            let kf = f32::from(k);
+            agent.remember(
+                MaskObservation::new([kf, kf * 10.0]),
+                &MaskContinuousAction::from_slice(&[kf * 0.2]),
+                1.0,
+                MaskObservation::new([-kf, -kf * 10.0]),
+                EpisodeStatus::Running,
+            );
+        }
+
+        let mut rng = StdRng::seed_from_u64(42);
+        agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("primed agent learns");
+
+        let log = seen.lock().expect("lock");
+        let (_, obs_vals, act_vals) = log
+            .iter()
+            .find(|(is_ad, _, _)| *is_ad)
+            .expect("autodiff critic forward on (obs_t, action_t)");
+        let (_, next_vals, _) = log
+            .iter()
+            .find(|(is_ad, _, _)| !*is_ad)
+            .expect("plain target_critic forward on next_t_inner");
+
+        assert_eq!(obs_vals.len(), 8, "4 rows x 2 features for obs_t");
+        assert_eq!(next_vals.len(), 8, "4 rows x 2 features for next_t_inner");
+        assert_eq!(act_vals.len(), 4, "4 rows x 1 component for action_t");
+
+        let mut distinct_ids = HashSet::new();
+        for row in 0..4 {
+            let k = obs_vals[2 * row];
+            assert!(
+                [1.0_f32, 2.0, 3.0, 4.0].contains(&k),
+                "obs row {row} must carry a stored positive id, got {k}"
+            );
+            assert_eq!(obs_vals[2 * row + 1], k * 10.0, "obs row {row} layout");
+            assert_eq!(next_vals[2 * row], -k, "next_obs row {row} pairing");
+            assert_eq!(
+                next_vals[2 * row + 1],
+                -k * 10.0,
+                "next_obs row {row} layout"
+            );
+            assert!(
+                (act_vals[row] - k * 0.2).abs() < 1e-6,
+                "action row {row} must match obs row {row}'s paired transition"
+            );
+            distinct_ids.insert(k.to_bits());
+        }
+        assert!(
+            distinct_ids.len() >= 2,
+            "multi-row staging test must sample at least two distinct transitions"
         );
     }
 }
