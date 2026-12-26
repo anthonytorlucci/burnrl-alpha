@@ -50,7 +50,8 @@
 //! in range on every backend. Assert on **finiteness** of the projected row,
 //! never on its sum: the pre-fix Metal row summed to exactly `1.0`.
 
-use burn::tensor::{IndexingUpdateOp, Int, Tensor};
+use burn::tensor::{Device, IndexingUpdateOp, Int, Tensor, TensorData};
+use rlevo_core::bounds::Bounds;
 
 use crate::algorithms::shared::clamp_preserving_nan;
 
@@ -76,7 +77,7 @@ use crate::algorithms::shared::clamp_preserving_nan;
 /// for `num_atoms < 2` this returns [`f32::NAN`] rather than panicking or dividing by zero, so the
 /// degeneracy propagates visibly instead of silently producing `$\pm\infty$` coordinates. Callers
 /// that require a well-formed support validate `num_atoms >= 2` up front
-/// (`C51TrainingConfig::validate`, and the assertion in [`project_distribution`]).
+/// (`C51TrainingConfig::validate`, and the assertion in [`C51Support::new`]).
 #[must_use]
 // Structural size of the distributional support (atom / quantile count). The
 // configs cap these in the low hundreds, so the value is exact in f32; a
@@ -89,19 +90,114 @@ pub fn atom_spacing(v_min: f32, v_max: f32, num_atoms: usize) -> f32 {
     (v_max - v_min) / (num_atoms as f32 - 1.0)
 }
 
+/// Precomputed fixed categorical atom support `[z_0, …, z_{N-1}]` on one device.
+///
+/// Bundles the uniform grid tensor together with the bounds, atom count, and
+/// spacing `$\Delta z$` it was built from so [`project_distribution`] cannot be
+/// called with a tensor whose bounds or atom count disagree with its scalar
+/// arguments.
+#[derive(Clone, Debug)]
+pub struct C51Support {
+    tensor: Tensor<1>,
+    v_min: f32,
+    v_max: f32,
+    num_atoms: usize,
+    delta_z: f32,
+}
+
+impl C51Support {
+    /// Builds a uniform categorical support over `bounds` with `num_atoms` atoms
+    /// on `device`.
+    ///
+    /// # Panics
+    /// - If `num_atoms < 2`. A categorical support needs at least two atoms for
+    ///   the `N - 1` spacing denominator to be meaningful.
+    /// - If the atom spacing `$\Delta z = (v_\max - v_\min) / (N - 1)$` is not
+    ///   finite and strictly positive — i.e. `bounds` is degenerate
+    ///   (`lo == hi`), has an infinite endpoint, or overflows/underflows in
+    ///   `f32`.
+    // Structural size of the distributional support (atom / quantile count). The
+    // configs cap these in the low hundreds, so the value is exact in f32; a
+    // non-finite or zero spacing is rejected by assertion before use.
+    #[allow(clippy::cast_precision_loss)]
+    #[must_use]
+    pub fn new(bounds: Bounds, num_atoms: usize, device: &Device) -> Self {
+        assert!(
+            num_atoms >= 2,
+            "C51 requires at least two atoms (got {num_atoms})"
+        );
+        let v_min = bounds.lo();
+        let v_max = bounds.hi();
+        let delta_z = atom_spacing(v_min, v_max, num_atoms);
+        // A zero or non-finite spacing makes `b` NaN in `project_distribution` —
+        // for every element of every batch, for the whole run, because `delta_z`
+        // is config and not data. The projection operator is NaN-safe (it
+        // neither hides the NaN nor derives an out-of-range index from it), so
+        // this is not a safety guard: it is the difference between naming the
+        // mis-specified support here and emitting an all-NaN target forever
+        // while the loss guard only counts the skips and warns on its decade
+        // schedule (ADR 0072 §1). Fail loudly.
+        assert!(
+            delta_z.is_finite() && delta_z > 0.0,
+            "C51 support must satisfy v_max > v_min with finite bounds \
+             (got v_min={v_min}, v_max={v_max}, num_atoms={num_atoms}, delta_z={delta_z})",
+        );
+        let data: Vec<f32> = (0..num_atoms)
+            .map(|i| bounds.clamp(v_min + (i as f32) * delta_z))
+            .collect();
+        let tensor = Tensor::from_data(TensorData::new(data, vec![num_atoms]), device);
+        Self {
+            tensor,
+            v_min,
+            v_max,
+            num_atoms,
+            delta_z,
+        }
+    }
+
+    /// Underlying `(num_atoms,)` support tensor `[z_0, …, z_{N-1}]`.
+    #[must_use]
+    pub fn tensor(&self) -> &Tensor<1> {
+        &self.tensor
+    }
+
+    /// Lower bound `$z_0$`.
+    #[must_use]
+    pub const fn v_min(&self) -> f32 {
+        self.v_min
+    }
+
+    /// Upper bound `$z_{N-1}$`.
+    #[must_use]
+    pub const fn v_max(&self) -> f32 {
+        self.v_max
+    }
+
+    /// Number of atoms `$N$`.
+    #[must_use]
+    pub const fn num_atoms(&self) -> usize {
+        self.num_atoms
+    }
+
+    /// Uniform spacing `$\Delta z = (v_\max - v_\min) / (N - 1)$`.
+    #[must_use]
+    pub const fn delta_z(&self) -> f32 {
+        self.delta_z
+    }
+}
+
 /// Projects the target distribution onto the fixed categorical support.
 ///
 /// # Parameters
 /// - `next_probs`: target-network probability mass for the bootstrap action,
-///   shape `(batch_size, num_atoms)`. Must sum to `$\approx$`1 along the atom axis.
-/// - `rewards`: per-sample reward `r`, shape `(batch,)`.
+///   shape `(batch_size, num_atoms)`. Must sum to `$\approx$`1 along the atom axis
+///   for finite inputs; non-finite entries propagate through to the caller's
+///   `FiniteLossGuard` rather than panicking (ADR 0066).
+/// - `rewards`: per-sample reward `r`, shape `(batch_size,)`.
 /// - `terminated`: per-sample terminal mask in `{0.0, 1.0}`, shape `(batch_size,)`.
-/// - `support`: atom values `$z_0 \cdots z_{N-1}$`, shape `(num_atoms,)`, assumed
-///   uniformly spaced between `v_min` and `v_max`.
+/// - `support`: precomputed [`C51Support`] holding the uniform grid tensor,
+///   bounds `[v_min, v_max]`, atom count `N`, and spacing `$\Delta z$`.
 /// - `gamma`: discount factor, `$\gamma$`.
-/// - `v_min`, `v_max`: support bounds used for clamping.
-/// - `num_atoms`: `N`. Kept as an explicit argument because it feeds the
-///   `delta_z` computation without an extra GPU round-trip.
 ///
 /// # Returns
 /// A `(batch_size, num_atoms)` tensor of projected probabilities. Rows sum to `$\approx$`1 for
@@ -110,70 +206,53 @@ pub fn atom_spacing(v_min: f32, v_max: f32, num_atoms: usize) -> f32 {
 /// satisfied while being wrong.
 ///
 /// # Panics
-/// - If `num_atoms < 2`. A categorical support needs at least two atoms for the
-///   `N-1` spacing denominator to be meaningful.
-/// - If the atom spacing `$\Delta z = (v_\max - v_\min) / (N - 1)$` is not finite and
-///   strictly positive — i.e. the support is degenerate (`v_max == v_min`) or
-///   inverted (`v_max < v_min`), or a bound is non-finite. This is *not*
-///   implied by `num_atoms >= 2`: a well-sized `num_atoms = 51` support with
-///   `v_min == v_max` gives `$\Delta z = 0$`, so `$b = (Tz - \text{v\_min}) / \Delta z$` is `NaN` for
-///   **every** element of **every** batch, for the whole run.
-///
-///   The assertion is a config-degeneracy backstop, not a memory-safety guard.
-///   The operator is `NaN`-safe by construction — `clamp_preserving_nan`
-///   keeps the `NaN` observable and the clamp on the derived `Int` indices
-///   keeps the scatter in range on both backends — so a degenerate support
-///   could no longer corrupt anything; it would merely emit an all-`NaN` target
-///   on every step. That is a run which trains on nothing and reports it only
-///   as a log line, through the caller's `FiniteLossGuard`: every update is
-///   skipped and counted, but the `warn!` follows a decade schedule — skips 1,
-///   10, 100, … (ADR 0072) — so the operator learns *how much* was thrown
-///   away only by reading the running total off a warning. `$\Delta z$` is a
-///   *configuration* constant rather than per-batch data, so the right response
-///   is to reject it at the call site with a message naming the offending
-///   bounds, not to let it propagate.
-#[allow(clippy::too_many_arguments)]
+/// - If `next_probs.dims()[1] != support.num_atoms()`.
+/// - If `rewards.dims() != [batch_size]` or `terminated.dims() != [batch_size]`.
 // Structural size of the distributional support (atom / quantile count). The
 // configs cap these in the low hundreds, so the value is exact in f32 and
 // cannot wrap an `i64`; a non-finite or zero spacing is rejected by assertion
-// before use.
+// in `C51Support::new`.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
 #[must_use]
 pub fn project_distribution(
     next_probs: Tensor<2>,
     rewards: Tensor<1>,
     terminated: Tensor<1>,
-    support: Tensor<1>,
+    support: &C51Support,
     gamma: f32,
-    v_min: f32,
-    v_max: f32,
-    num_atoms: usize,
 ) -> Tensor<2> {
     let [batch_size, n_atoms] = next_probs.dims();
-    debug_assert_eq!(
+    let num_atoms = support.num_atoms();
+    assert_eq!(
         n_atoms, num_atoms,
-        "next_probs atom axis must match num_atoms",
+        "next_probs atom axis ({n_atoms}) must match support.num_atoms() ({num_atoms})",
     );
-    assert!(num_atoms >= 2, "C51 requires at least two atoms");
+    assert_eq!(
+        rewards.dims(),
+        [batch_size],
+        "rewards shape ({:?}) must match next_probs batch size ({batch_size})",
+        rewards.dims(),
+    );
+    assert_eq!(
+        terminated.dims(),
+        [batch_size],
+        "terminated shape ({:?}) must match next_probs batch size ({batch_size})",
+        terminated.dims(),
+    );
+
     let device = next_probs.device();
-    let delta_z = atom_spacing(v_min, v_max, num_atoms);
-    // A zero or non-finite spacing makes `b` NaN below — for every element of
-    // every batch, for the whole run, because `delta_z` is config and not data.
-    // The operator below is NaN-safe (it neither hides the NaN nor derives an
-    // out-of-range index from it), so this is not a safety guard: it is the
-    // difference between naming the mis-specified support here and emitting an
-    // all-NaN target forever while the loss guard only counts the skips and
-    // warns on its decade schedule (ADR 0072 §1). Fail loudly.
-    assert!(
-        delta_z.is_finite() && delta_z > 0.0,
-        "C51 support must satisfy v_max > v_min with finite bounds \
-         (got v_min={v_min}, v_max={v_max}, num_atoms={num_atoms}, delta_z={delta_z})",
-    );
+    if batch_size == 0 {
+        return Tensor::zeros([0, num_atoms], &device);
+    }
+
+    let v_min = support.v_min();
+    let v_max = support.v_max();
+    let delta_z = support.delta_z();
 
     // Broadcast each argument to (B, N).
     let rewards_bn: Tensor<2> = rewards.unsqueeze_dim::<2>(1); // (B, 1)
     let terminated_bn: Tensor<2> = terminated.unsqueeze_dim::<2>(1); // (B, 1)
-    let support_bn: Tensor<2> = support.unsqueeze_dim::<2>(0); // (1, N)
+    let support_bn: Tensor<2> = support.tensor().clone().unsqueeze_dim::<2>(0); // (1, N)
 
     // Bellman shift: `$Tz = \max \left ( v_\min , \min (r + \gamma \cdot (1 - \text{terminated}) \cdot z, v_\max \right )$`.
     let keep = terminated_bn.neg().add_scalar(1.0); // 1 − terminated
@@ -248,17 +327,9 @@ pub fn project_distribution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::Device;
-    use burn::tensor::TensorData;
 
-    // Test fixture data: the loop counter and element count are bounded by small
-    // constants declared in this test, far below f32's 2^24 exact-integer limit,
-    // so every generated value is represented exactly.
-    #[allow(clippy::cast_precision_loss)]
-    fn make_support(v_min: f32, v_max: f32, n: usize, device: &Device) -> Tensor<1> {
-        let delta = atom_spacing(v_min, v_max, n);
-        let data: Vec<f32> = (0..n).map(|i| v_min + (i as f32) * delta).collect();
-        Tensor::from_data(TensorData::new(data, vec![n]), device)
+    fn make_support(v_min: f32, v_max: f32, n: usize, device: &Device) -> C51Support {
+        C51Support::new(Bounds::new(v_min, v_max), n, device)
     }
 
     fn into_vec(tensor: Tensor<2>) -> Vec<f32> {
@@ -283,11 +354,11 @@ mod tests {
         let terminated = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
         let support = make_support(-1.0, 1.0, 3, &device);
 
-        let out = project_distribution(next_probs, rewards, terminated, support, 1.0, -1.0, 1.0, 3);
+        let out = project_distribution(next_probs, rewards, terminated, &support, 1.0);
         let v = into_vec(out);
-        assert!((v[0] - 0.5).abs() < 1e-6);
-        assert!((v[1] - 0.3).abs() < 1e-6);
-        assert!((v[2] - 0.2).abs() < 1e-6);
+        assert!((v[0] - 0.5).abs() < 1e-6, "atom 0 mismatch: {}", v[0]);
+        assert!((v[1] - 0.3).abs() < 1e-6, "atom 1 mismatch: {}", v[1]);
+        assert!((v[2] - 0.2).abs() < 1e-6, "atom 2 mismatch: {}", v[2]);
     }
 
     #[test]
@@ -305,8 +376,7 @@ mod tests {
         let terminated = Tensor::<1>::from_data(TensorData::new(vec![1.0_f32], vec![1]), &device);
         let support = make_support(-1.0, 1.0, 3, &device);
 
-        let out =
-            project_distribution(next_probs, rewards, terminated, support, 0.99, -1.0, 1.0, 3);
+        let out = project_distribution(next_probs, rewards, terminated, &support, 0.99);
         let v = into_vec(out);
         assert!(v[0].abs() < 1e-6, "atom 0 should be empty, got {}", v[0]);
         assert!(
@@ -332,11 +402,81 @@ mod tests {
         let terminated = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
         let support = make_support(-1.0, 1.0, 3, &device);
 
-        let out = project_distribution(next_probs, rewards, terminated, support, 1.0, -1.0, 1.0, 3);
+        let out = project_distribution(next_probs, rewards, terminated, &support, 1.0);
         let v = into_vec(out);
-        assert!(v[0].abs() < 1e-6);
-        assert!(v[1].abs() < 1e-6);
-        assert!((v[2] - 1.0).abs() < 1e-6);
+        assert!(v[0].abs() < 1e-6, "atom 0 should be empty, got {}", v[0]);
+        assert!(v[1].abs() < 1e-6, "atom 1 should be empty, got {}", v[1]);
+        assert!(
+            (v[2] - 1.0).abs() < 1e-6,
+            "top atom should hold all mass, got {}",
+            v[2]
+        );
+    }
+
+    #[test]
+    fn test_projection_clamps_below_support() {
+        // Finite reward ≪ v_min `$\Rightarrow$` Tz clamps at v_min for every atom `$\Rightarrow$`
+        // all mass lands at the bottom atom.
+        let device: Device = Device::flex();
+        let next_probs =
+            Tensor::<2>::from_data(TensorData::new(vec![1.0_f32 / 3.0; 3], vec![1, 3]), &device);
+        let rewards = Tensor::<1>::from_data(TensorData::new(vec![-100.0_f32], vec![1]), &device);
+        let terminated = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+
+        let out = project_distribution(next_probs, rewards, terminated, &support, 1.0);
+        let v = into_vec(out);
+        assert!(
+            (v[0] - 1.0).abs() < 1e-6,
+            "bottom atom should hold all mass, got {}",
+            v[0]
+        );
+        assert!(v[1].abs() < 1e-6, "atom 1 should be empty, got {}", v[1]);
+        assert!(v[2].abs() < 1e-6, "atom 2 should be empty, got {}", v[2]);
+    }
+
+    #[test]
+    fn test_projection_gamma_zero_ignores_next_support() {
+        // With `gamma == 0.0` and `terminated == 0.0`, `$Tz_i = r$` for every atom
+        // regardless of where `next_probs` places its mass.
+        let device: Device = Device::flex();
+        let next_probs = Tensor::<2>::from_data(
+            TensorData::new(vec![0.0_f32, 0.2, 0.8], vec![1, 3]),
+            &device,
+        );
+        let rewards = Tensor::<1>::from_data(TensorData::new(vec![-0.5_f32], vec![1]), &device);
+        let terminated = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+
+        let out = project_distribution(next_probs, rewards, terminated, &support, 0.0);
+        let v = into_vec(out);
+        assert!(
+            (v[0] - 0.5).abs() < 1e-6,
+            "atom 0 should hold half the mass, got {}",
+            v[0]
+        );
+        assert!(
+            (v[1] - 0.5).abs() < 1e-6,
+            "atom 1 should hold half the mass, got {}",
+            v[1]
+        );
+        assert!(v[2].abs() < 1e-6, "atom 2 should be empty, got {}", v[2]);
+    }
+
+    #[test]
+    fn test_projection_handles_empty_batch() {
+        let device: Device = Device::flex();
+        let next_probs = Tensor::<2>::zeros([0, 3], &device);
+        let rewards = Tensor::<1>::zeros([0], &device);
+        let terminated = Tensor::<1>::zeros([0], &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+
+        let out = project_distribution(next_probs, rewards, terminated, &support, 0.99);
+        assert_eq!(
+            out.dims(),
+            [0, 3],
+            "empty batch must project to shape [0, num_atoms]"
+        );
     }
 
     #[test]
@@ -368,7 +508,7 @@ mod tests {
         );
         let support = make_support(-2.0, 2.0, n, &device);
 
-        let out = project_distribution(next_probs, rewards, terminated, support, 0.9, -2.0, 2.0, n);
+        let out = project_distribution(next_probs, rewards, terminated, &support, 0.9);
         let v = into_vec(out);
         for row in v.chunks(n) {
             let s: f32 = row.iter().sum();
@@ -401,9 +541,7 @@ mod tests {
         let terminated = Tensor::<1>::from_data(TensorData::new(vec![1.0_f32], vec![1]), &device);
         let support = make_support(v_min, v_max, n, &device);
 
-        let out = project_distribution(
-            next_probs, rewards, terminated, support, 0.99, v_min, v_max, n,
-        );
+        let out = project_distribution(next_probs, rewards, terminated, &support, 0.99);
         into_vec(out)
     }
 
@@ -502,9 +640,7 @@ mod tests {
             Tensor::<1>::from_data(TensorData::new(vec![0.0_f32; batch], vec![batch]), &device);
         let support = make_support(v_min, v_max, n, &device);
 
-        let out = project_distribution(
-            next_probs, rewards_t, terminated, support, 0.99, v_min, v_max, n,
-        );
+        let out = project_distribution(next_probs, rewards_t, terminated, &support, 0.99);
         into_vec(out)
     }
 
@@ -611,47 +747,107 @@ mod tests {
         );
     }
 
-    /// Drives one projection on an arbitrary (possibly degenerate) support.
-    ///
-    /// Deliberately does *not* pre-validate `v_min`/`v_max`: the point is to
-    /// reach [`project_distribution`]'s own guard. Note `make_support` calls
-    /// `atom_spacing` too, so for a degenerate support the support tensor
-    /// itself is degenerate — the tests below assert on the panic *message* to
-    /// confirm the guard fired rather than some incidental failure.
-    // Test fixture data: the loop counter and element count are bounded by small
-    // constants declared in this test, far below f32's 2^24 exact-integer limit,
-    // so every generated value is represented exactly.
-    #[allow(clippy::cast_precision_loss)]
-    fn project_on_support(v_min: f32, v_max: f32, n: usize) -> Vec<f32> {
-        let device: Device = Device::flex();
+    #[test]
+    fn test_support_clamps_top_atom_against_f32_max_ulp_overflow() {
+        // On `[0.5 * f32::MAX, f32::MAX]` with 51 atoms, `v_min + 50.0 * delta_z`
+        // rounds 1 ULP past `f32::MAX` to `+inf`. Clamping each atom to `bounds`
+        // keeps every atom finite and prevents terminal backups (`0.0 * +inf`)
+        // from poisoning the projection with `NaN`.
+        let device = Device::flex();
+        let bounds = Bounds::new(0.5 * f32::MAX, f32::MAX);
+        let num_atoms = 51;
+        let support = C51Support::new(bounds, num_atoms, &device);
+        let atoms: Vec<f32> = support
+            .tensor()
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 atoms");
+        assert!(
+            atoms.iter().all(|z| z.is_finite()),
+            "every support atom must stay finite near f32::MAX: {atoms:?}"
+        );
+        assert!(
+            atoms.iter().all(|&z| z >= bounds.lo() && z <= bounds.hi()),
+            "every support atom must lie within [lo, hi]"
+        );
+
         let next_probs = Tensor::<2>::from_data(
-            TensorData::new(vec![1.0_f32 / (n as f32); n], vec![1, n]),
+            TensorData::new(vec![1.0_f32 / 51.0; num_atoms], vec![1, num_atoms]),
             &device,
         );
-        let rewards = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
-        let terminated = Tensor::<1>::from_data(TensorData::new(vec![0.0_f32], vec![1]), &device);
-        let support = make_support(v_min, v_max, n, &device);
-
-        let out = project_distribution(
-            next_probs, rewards, terminated, support, 0.99, v_min, v_max, n,
+        let rewards =
+            Tensor::<1>::from_data(TensorData::new(vec![0.75 * f32::MAX], vec![1]), &device);
+        let terminated = Tensor::<1>::from_data(TensorData::new(vec![1.0_f32], vec![1]), &device);
+        let projected = into_vec(project_distribution(
+            next_probs, rewards, terminated, &support, 0.99,
+        ));
+        assert!(
+            projected.iter().all(|p| p.is_finite()),
+            "terminal projection near f32::MAX must remain finite, got {projected:?}"
         );
-        into_vec(out)
+        let sum: f32 = projected.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "terminal projection near f32::MAX must sum to 1, got {sum}"
+        );
     }
 
     #[test]
     #[should_panic(expected = "C51 support must satisfy v_max > v_min")]
-    fn test_projection_rejects_degenerate_support_v_min_equals_v_max() {
+    fn test_support_rejects_degenerate_bounds() {
         // `$\Delta z = 0 \Rightarrow b = \text{NaN} \Rightarrow$` every index collapses to 0 and
         // the whole distribution silently lands on atom 0. Must panic instead.
-        let _ = project_on_support(5.0, 5.0, 51);
+        let device = Device::flex();
+        let _ = C51Support::new(Bounds::new(5.0, 5.0), 51, &device);
+    }
+
+    #[test]
+    #[should_panic(expected = "C51 requires at least two atoms")]
+    fn test_support_rejects_fewer_than_two_atoms() {
+        let device = Device::flex();
+        let _ = C51Support::new(Bounds::new(-1.0, 1.0), 1, &device);
     }
 
     #[test]
     #[should_panic(expected = "C51 support must satisfy v_max > v_min")]
-    fn test_projection_rejects_inverted_support_v_min_greater_than_v_max() {
-        // `$\Delta$`z < 0 `$\Rightarrow$` the atom coordinate runs backwards; the support is not a
-        // valid ordered categorical support at all.
-        let _ = project_on_support(1.0, -1.0, 51);
+    fn test_support_rejects_overflowing_span() {
+        let device = Device::flex();
+        let _ = C51Support::new(Bounds::new(-f32::MAX, f32::MAX), 51, &device);
+    }
+
+    #[test]
+    #[should_panic(expected = "next_probs atom axis")]
+    fn test_projection_panics_on_atom_count_mismatch() {
+        let device = Device::flex();
+        let next_probs = Tensor::<2>::zeros([2, 4], &device);
+        let rewards = Tensor::<1>::zeros([2], &device);
+        let terminated = Tensor::<1>::zeros([2], &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+        let _ = project_distribution(next_probs, rewards, terminated, &support, 0.99);
+    }
+
+    #[test]
+    #[should_panic(expected = "rewards shape")]
+    fn test_projection_panics_on_rewards_batch_mismatch() {
+        let device = Device::flex();
+        let next_probs = Tensor::<2>::zeros([2, 3], &device);
+        let rewards = Tensor::<1>::zeros([3], &device);
+        let terminated = Tensor::<1>::zeros([2], &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+        let _ = project_distribution(next_probs, rewards, terminated, &support, 0.99);
+    }
+
+    #[test]
+    #[should_panic(expected = "terminated shape")]
+    fn test_projection_panics_on_terminated_batch_mismatch() {
+        let device = Device::flex();
+        let next_probs = Tensor::<2>::zeros([2, 3], &device);
+        let rewards = Tensor::<1>::zeros([2], &device);
+        let terminated = Tensor::<1>::zeros([1], &device);
+        let support = make_support(-1.0, 1.0, 3, &device);
+        let _ = project_distribution(next_probs, rewards, terminated, &support, 0.99);
     }
 
     #[test]
@@ -727,8 +923,9 @@ mod backend_parity {
     //! them.
 
     use burn::tensor::{Device, Tensor, TensorData};
+    use rlevo_core::bounds::Bounds;
 
-    use super::{atom_spacing, project_distribution};
+    use super::{C51Support, project_distribution};
 
     /// Support bounds and atom count every case below shares.
     const V_MIN: f32 = -10.0;
@@ -747,9 +944,6 @@ mod backend_parity {
     #[allow(clippy::cast_precision_loss)]
     fn project_rows(rewards: &[f32], device: &Device) -> Vec<f32> {
         let batch = rewards.len();
-        let delta = atom_spacing(V_MIN, V_MAX, N_ATOMS);
-        let support_data: Vec<f32> = (0..N_ATOMS).map(|i| V_MIN + (i as f32) * delta).collect();
-
         let next_probs = Tensor::<2>::from_data(
             TensorData::new(
                 vec![1.0_f32 / (N_ATOMS as f32); batch * N_ATOMS],
@@ -761,15 +955,13 @@ mod backend_parity {
             Tensor::<1>::from_data(TensorData::new(rewards.to_vec(), vec![batch]), device);
         let terminated =
             Tensor::<1>::from_data(TensorData::new(vec![0.0_f32; batch], vec![batch]), device);
-        let support = Tensor::<1>::from_data(TensorData::new(support_data, vec![N_ATOMS]), device);
+        let support = C51Support::new(Bounds::new(V_MIN, V_MAX), N_ATOMS, device);
 
-        project_distribution(
-            next_probs, rewards_t, terminated, support, 0.99, V_MIN, V_MAX, N_ATOMS,
-        )
-        .into_data()
-        .convert::<f32>()
-        .try_into_vec::<f32>()
-        .expect("f32 host read of the projected distribution")
+        project_distribution(next_probs, rewards_t, terminated, &support, 0.99)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 host read of the projected distribution")
     }
 
     #[test]

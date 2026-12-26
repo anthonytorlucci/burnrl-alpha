@@ -12,12 +12,13 @@
 //! diff that deletes a `config::ordered` line "because the type now guarantees
 //! it" reads as a pure refactor while being a semantic loosening.
 //!
-//! In **this crate** zero width is never legitimate: both `Bounds` fields are a `$\log \sigma$`
+//! In **this crate** zero width is never legitimate: two `Bounds` fields are a `$\log \sigma$`
 //! clamp range, and pinning it collapses `$\sigma$` to a constant — for PPO permanently, because
 //! `log_std` is a single shared `Param` whose gradient freezes at step 0; for SAC into a
 //! state-independently deterministic scale, which is precisely the quantity the entropy temperature
-//! is tuned against. Neither produces a `NaN`, a panic, or a failed assertion. Both produce a run
-//! that trains and reports finite numbers.
+//! is tuned against. The third is C51's categorical return `support`: zero width makes the atom
+//! spacing `$\Delta z = 0$`, which turns every projected bin index into `NaN`. None of these is a
+//! usable setting.
 //!
 //! That is why the scan is **crate-scoped** rather than workspace-wide, and the
 //! scope is itself the ADR-recorded decision (ADR 0068 §Context, following ADR
@@ -185,10 +186,17 @@ struct ExemptField {
     why: &'static str,
 }
 
-/// Every `Bounds` field in `rlevo-reinforcement-learning` that must re-assert strictness. Two rows,
-/// both the `$\log \sigma$` clamp of a continuous-action Gaussian head (ADR 0068 §Context: the
-/// entire strict population in the workspace).
+/// Every `Bounds` field in `rlevo-reinforcement-learning` that must re-assert strictness:
+/// the `$\log \sigma$` clamps of the two continuous-action Gaussian heads and C51's fixed
+/// categorical return support.
 static STRICT_BOUNDS_FIELDS: &[StrictField] = &[
+    StrictField {
+        config: "C51TrainingConfig",
+        field: "support",
+        why: "C51's atom spacing is `(hi - lo) / (num_atoms - 1)`. A zero-width support \
+              gives `delta_z == 0`, so every Bellman projection divides by zero and turns \
+              every target row into `NaN`",
+    },
     StrictField {
         config: "TanhGaussianPolicyHeadConfig",
         field: "log_std",

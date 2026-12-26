@@ -36,6 +36,7 @@ use rand::rngs::StdRng;
 
 use rlevo::harness::evaluator::train;
 use rlevo_core::action::DiscreteAction;
+use rlevo_core::bounds::Bounds;
 use rlevo_core::environment::Environment;
 
 use rlevo_environments::classic::{CartPole, CartPoleAction, CartPoleConfig, CartPoleObservation};
@@ -143,8 +144,7 @@ fn train_c51_agent() -> C51CartPoleAgent {
         train_frequency: 4,
         replay_buffer_capacity: 50_000,
         num_atoms: NUM_ATOMS,
-        v_min: 0.0,
-        v_max: 500.0,
+        support: Bounds::new(0.0, 500.0),
         ..Default::default()
     };
     let model = MlpDistributionalQConfig {

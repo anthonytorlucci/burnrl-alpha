@@ -15,6 +15,63 @@
 
 use burn::tensor::Tensor;
 
+/// Probability distribution tensor of shape `(batch, num_atoms)` whose rows
+/// lie on the probability simplex (e.g. projected C51 targets).
+///
+/// Wrapping the raw `Tensor<2>` separates probability inputs from [`LogProbs`]
+/// at compile time so [`categorical_cross_entropy_per_sample`] and
+/// [`categorical_kl_per_sample`] cannot have their arguments transposed.
+#[derive(Clone, Debug)]
+pub struct Probs(Tensor<2>);
+
+impl Probs {
+    /// Wraps a `(batch, num_atoms)` probability tensor.
+    #[must_use]
+    pub const fn new(tensor: Tensor<2>) -> Self {
+        Self(tensor)
+    }
+
+    /// Returns the tensor's `[batch, num_atoms]` dimensions.
+    #[must_use]
+    pub fn dims(&self) -> [usize; 2] {
+        self.0.dims()
+    }
+
+    /// Unwraps the inner `Tensor<2>`.
+    #[must_use]
+    pub fn into_inner(self) -> Tensor<2> {
+        self.0
+    }
+}
+
+/// Log-probability tensor of shape `(batch, num_atoms)` (typically produced by
+/// `activation::log_softmax`).
+///
+/// Distinct from [`Probs`] so swapping target probabilities and predicted
+/// log-probabilities fails to compile.
+#[derive(Clone, Debug)]
+pub struct LogProbs(Tensor<2>);
+
+impl LogProbs {
+    /// Wraps a `(batch, num_atoms)` log-probability tensor.
+    #[must_use]
+    pub const fn new(tensor: Tensor<2>) -> Self {
+        Self(tensor)
+    }
+
+    /// Returns the tensor's `[batch, num_atoms]` dimensions.
+    #[must_use]
+    pub fn dims(&self) -> [usize; 2] {
+        self.0.dims()
+    }
+
+    /// Unwraps the inner `Tensor<2>`.
+    #[must_use]
+    pub fn into_inner(self) -> Tensor<2> {
+        self.0
+    }
+}
+
 /// Per-sample cross-entropy between `target_probs` and `predicted_log_probs`.
 ///
 /// # Shapes
@@ -33,12 +90,23 @@ use burn::tensor::Tensor;
 /// `predicted_log_probs` must already be log-probabilities along the atom
 /// axis (typically produced via `tensor.log_softmax(atom_axis)`); no
 /// normalisation is done internally.
+///
+/// # Panics
+///
+/// Panics if `target_probs.dims() != predicted_log_probs.dims()`.
 #[must_use]
 pub fn categorical_cross_entropy_per_sample(
-    target_probs: Tensor<2>,
-    predicted_log_probs: Tensor<2>,
+    target_probs: Probs,
+    predicted_log_probs: LogProbs,
 ) -> Tensor<1> {
-    (target_probs * predicted_log_probs)
+    assert_eq!(
+        target_probs.dims(),
+        predicted_log_probs.dims(),
+        "target_probs shape ({:?}) must match predicted_log_probs shape ({:?})",
+        target_probs.dims(),
+        predicted_log_probs.dims(),
+    );
+    (target_probs.into_inner() * predicted_log_probs.into_inner())
         .sum_dim(1)
         .squeeze_dim::<1>(1)
         .neg()
@@ -83,16 +151,19 @@ const KL_LOG_FLOOR: f32 = 1e-30;
 ///
 /// The result is the non-negative KL per batch element. `predicted_log_probs`
 /// must already be log-probabilities along the atom axis.
+///
+/// # Panics
+///
+/// Panics if `target_probs.dims() != predicted_log_probs.dims()`.
 #[must_use]
-pub fn categorical_kl_per_sample(
-    target_probs: Tensor<2>,
-    predicted_log_probs: Tensor<2>,
-) -> Tensor<1> {
-    // `$\text{CE} = -\sum t\log p$`.
-    let ce = categorical_cross_entropy_per_sample(target_probs.clone(), predicted_log_probs);
+pub fn categorical_kl_per_sample(target_probs: Probs, predicted_log_probs: LogProbs) -> Tensor<1> {
+    let target = target_probs.into_inner();
+    // `$\text{CE} = -\sum t\log p$`; also asserts that `target` and
+    // `predicted_log_probs` share the same `[batch, num_atoms]` shape.
+    let ce = categorical_cross_entropy_per_sample(Probs::new(target.clone()), predicted_log_probs);
     // `$\sum t\log t$` (`$= -H(t) \leq 0$`). The clamp floors log(0) so a zero atom's `$t\log t$`
     // is `$0 \cdot \log(\text{TINY}) = 0$` rather than `$0 \cdot (-\infty) = \text{NaN}$`.
-    let neg_entropy = (target_probs.clone() * target_probs.clamp_min(KL_LOG_FLOOR).log())
+    let neg_entropy = (target.clone() * target.clamp_min(KL_LOG_FLOOR).log())
         .sum_dim(1)
         .squeeze_dim::<1>(1);
     // `$\text{KL} = \text{CE} - H(t) = \text{CE} + \sum t\log t$`.
@@ -114,9 +185,9 @@ mod tests {
     #[test]
     fn cross_entropy_zero_on_identity() {
         // CE(p, log p) when the distribution is one-hot is exactly 0 (log 1).
-        let target = tensor_2d(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2, 3);
+        let target = Probs::new(tensor_2d(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2, 3));
         let logits = tensor_2d(vec![10.0, -10.0, -10.0, -10.0, 10.0, -10.0], 2, 3);
-        let log_p = activation::log_softmax(logits, 1);
+        let log_p = LogProbs::new(activation::log_softmax(logits, 1));
         let loss = categorical_cross_entropy_per_sample(target, log_p)
             .into_data()
             .convert::<f32>()
@@ -137,11 +208,11 @@ mod tests {
         // The return must carry the batch axis: a 4-row input yields 4 values,
         // and their mean must equal the pre-ADR-0050 reduced-in-callee value.
         let batch = 4;
-        let target = tensor_2d(
+        let target = Probs::new(tensor_2d(
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.0],
             batch,
             3,
-        );
+        ));
         let logits = tensor_2d(
             vec![
                 0.3, -0.1, 0.7, -0.4, 1.2, 0.0, 0.9, 0.2, -0.6, 0.1, 0.5, -0.2,
@@ -149,7 +220,7 @@ mod tests {
             batch,
             3,
         );
-        let log_p = activation::log_softmax(logits, 1);
+        let log_p = LogProbs::new(activation::log_softmax(logits, 1));
         let per_sample = categorical_cross_entropy_per_sample(target, log_p);
         assert_eq!(
             per_sample.dims(),
@@ -187,8 +258,8 @@ mod tests {
 
     /// Builds `predicted_log_probs` from explicit probabilities by taking their
     /// natural log — the exact log-probs the KL formula expects.
-    fn log_of(probs: Vec<f32>, rows: usize, cols: usize) -> Tensor<2> {
-        tensor_2d(probs, rows, cols).log()
+    fn log_of(probs: Vec<f32>, rows: usize, cols: usize) -> LogProbs {
+        LogProbs::new(tensor_2d(probs, rows, cols).log())
     }
 
     #[test]
@@ -201,7 +272,7 @@ mod tests {
         //   `$\text{CE}_B = -(0.9\ln 0.7 + 0.1\ln 0.3) = 0.44140473$`
         //   `$H_B = -(0.9\ln 0.9 + 0.1\ln 0.1) = 0.32508297$`
         //   `$\text{KL}_B = \text{CE}_B - H_B = 0.11632176$`
-        let target = tensor_2d(vec![0.5, 0.5, 0.9, 0.1], 2, 2);
+        let target = Probs::new(tensor_2d(vec![0.5, 0.5, 0.9, 0.1], 2, 2));
         let log_p = log_of(vec![0.6, 0.4, 0.7, 0.3], 2, 2);
         let kl = to_vec(categorical_kl_per_sample(target, log_p));
         assert!(
@@ -226,7 +297,7 @@ mod tests {
     /// per-sample target entropy `H(t)`, which CE ignores.
     #[test]
     fn kl_and_ce_rank_transitions_in_opposite_order() {
-        let target = tensor_2d(vec![0.5, 0.5, 0.9, 0.1], 2, 2);
+        let target = Probs::new(tensor_2d(vec![0.5, 0.5, 0.9, 0.1], 2, 2));
         let log_p = log_of(vec![0.6, 0.4, 0.7, 0.3], 2, 2);
         let ce = to_vec(categorical_cross_entropy_per_sample(
             target.clone(),
@@ -251,7 +322,7 @@ mod tests {
     fn kl_equals_ce_for_a_one_hot_target() {
         // A one-hot target has H(t) = 0, so KL = CE exactly — and the exact-zero
         // atom must contribute 0, not NaN, to the entropy term.
-        let target = tensor_2d(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2, 3);
+        let target = Probs::new(tensor_2d(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2, 3));
         let log_p = log_of(vec![0.8, 0.1, 0.1, 0.2, 0.5, 0.3], 2, 3);
         let ce = to_vec(categorical_cross_entropy_per_sample(
             target.clone(),
@@ -273,10 +344,11 @@ mod tests {
     #[test]
     fn kl_is_nonnegative_and_zero_on_identity() {
         // `$D_{KL}(t \Vert t) = 0$`, and `$\text{KL} \geq 0$` for any distributions.
-        let target = tensor_2d(vec![0.2, 0.3, 0.5, 0.6, 0.1, 0.3], 2, 3);
+        let raw_target = tensor_2d(vec![0.2, 0.3, 0.5, 0.6, 0.1, 0.3], 2, 3);
+        let target = Probs::new(raw_target.clone());
         let identical = to_vec(categorical_kl_per_sample(
             target.clone(),
-            target.clone().log(),
+            LogProbs::new(raw_target.log()),
         ));
         for (n, k) in identical.iter().enumerate() {
             assert!(k.abs() < 1e-5, "KL(t ‖ t) must be ~0 (sample {n}), got {k}");
@@ -297,7 +369,7 @@ mod tests {
         // For any valid probability distributions, CE `$\geq$` 0.
         let n = 4;
         let batch = 3;
-        let target = tensor_2d(vec![1.0 / n as f32; batch * n], batch, n);
+        let target = Probs::new(tensor_2d(vec![1.0 / n as f32; batch * n], batch, n));
         let logits = tensor_2d(
             vec![
                 0.5, -0.2, 1.1, -0.7, 0.0, 0.9, -1.3, 0.4, -0.5, 0.2, 0.8, -0.1,
@@ -305,7 +377,7 @@ mod tests {
             batch,
             n,
         );
-        let log_p = activation::log_softmax(logits, 1);
+        let log_p = LogProbs::new(activation::log_softmax(logits, 1));
         let losses = categorical_cross_entropy_per_sample(target, log_p)
             .into_data()
             .convert::<f32>()
@@ -317,7 +389,107 @@ mod tests {
                 loss >= 0.0,
                 "cross-entropy must be non-negative, got {loss}"
             );
-            assert!(loss.is_finite());
+            assert!(loss.is_finite(), "cross-entropy must be finite, got {loss}");
         }
+    }
+
+    #[test]
+    fn cross_entropy_backward_matches_analytical_logit_gradient() {
+        // For CE(t, log_softmax(z)), d(mean CE)/dz = (softmax(z) - t) / batch.
+        let device = Device::flex().autodiff();
+        let target_raw = Tensor::<2>::from_data(
+            TensorData::new(vec![0.7_f32, 0.2, 0.1, 0.1, 0.3, 0.6], vec![2, 3]),
+            &device,
+        );
+        let logits = Tensor::<2>::from_data(
+            TensorData::new(vec![0.5_f32, -0.2, 0.1, -0.4, 0.8, 0.2], vec![2, 3]),
+            &device,
+        )
+        .require_grad();
+        let probs = activation::softmax(logits.clone().inner(), 1);
+        let expected: Vec<f32> = ((probs - target_raw.clone().inner()) / 2.0)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("expected grads");
+
+        let log_p = LogProbs::new(activation::log_softmax(logits.clone(), 1));
+        let loss = categorical_cross_entropy_per_sample(Probs::new(target_raw), log_p).mean();
+        let grads = loss.backward();
+        let actual: Vec<f32> = logits
+            .grad(&grads)
+            .expect("logits must receive a gradient")
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("actual grads");
+
+        assert!(
+            actual.iter().all(|g| g.is_finite()),
+            "every gradient element must be finite: {actual:?}"
+        );
+        assert!(
+            actual.iter().any(|g| g.abs() > 1e-4),
+            "gradients must be non-zero for mismatched distributions: {actual:?}"
+        );
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!((a - e).abs() < 1e-5, "CE grad[{i}] expected {e}, got {a}");
+        }
+    }
+
+    #[test]
+    fn kl_backward_matches_cross_entropy_logit_gradient() {
+        // Because H(target) is constant w.r.t. logits, dKL/dz == dCE/dz.
+        let device = Device::flex().autodiff();
+        let target_raw = Tensor::<2>::from_data(
+            TensorData::new(vec![0.7_f32, 0.2, 0.1, 0.1, 0.3, 0.6], vec![2, 3]),
+            &device,
+        );
+        let logits = Tensor::<2>::from_data(
+            TensorData::new(vec![0.5_f32, -0.2, 0.1, -0.4, 0.8, 0.2], vec![2, 3]),
+            &device,
+        )
+        .require_grad();
+        let probs = activation::softmax(logits.clone().inner(), 1);
+        let expected: Vec<f32> = ((probs - target_raw.clone().inner()) / 2.0)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("expected grads");
+
+        let log_p = LogProbs::new(activation::log_softmax(logits.clone(), 1));
+        let loss = categorical_kl_per_sample(Probs::new(target_raw), log_p).mean();
+        let grads = loss.backward();
+        let actual: Vec<f32> = logits
+            .grad(&grads)
+            .expect("logits must receive a gradient")
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("actual grads");
+
+        assert!(
+            actual.iter().all(|g| g.is_finite()),
+            "every KL gradient element must be finite: {actual:?}"
+        );
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!((a - e).abs() < 1e-5, "KL grad[{i}] expected {e}, got {a}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "target_probs shape")]
+    fn cross_entropy_panics_on_shape_mismatch() {
+        let target = Probs::new(tensor_2d(vec![0.5, 0.5, 0.5, 0.5], 2, 2));
+        let log_p = log_of(vec![0.5, 0.5, 0.5, 0.5, 0.5, 0.5], 2, 3);
+        let _ = categorical_cross_entropy_per_sample(target, log_p);
+    }
+
+    #[test]
+    #[should_panic(expected = "target_probs shape")]
+    fn kl_panics_on_shape_mismatch() {
+        let target = Probs::new(tensor_2d(vec![0.5, 0.5], 1, 2));
+        let log_p = log_of(vec![0.5, 0.5, 0.5, 0.5], 2, 2);
+        let _ = categorical_kl_per_sample(target, log_p);
     }
 }

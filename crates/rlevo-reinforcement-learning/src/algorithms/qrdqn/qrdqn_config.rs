@@ -3,7 +3,7 @@
 //!
 //! Mirrors [`crate::algorithms::c51::c51_config::C51TrainingConfig`] for all
 //! shared training hyperparameters, but replaces the categorical
-//! distributional fields (`num_atoms`, `v_min`, `v_max`) with
+//! distributional fields (`num_atoms`, `support`) with
 //! [`num_quantiles`](QrDqnTrainingConfig::num_quantiles) and the Huber
 //! threshold [`kappa`](QrDqnTrainingConfig::kappa). QR-DQN learns a
 //! fixed-cardinality quantile function rather than a categorical

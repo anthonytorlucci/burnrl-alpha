@@ -25,9 +25,9 @@ use rlevo_core::environment::EpisodeStatus;
 
 use crate::algorithms::c51::c51_config::C51TrainingConfig;
 use crate::algorithms::c51::loss::{
-    categorical_cross_entropy_per_sample, categorical_kl_per_sample,
+    LogProbs, Probs, categorical_cross_entropy_per_sample, categorical_kl_per_sample,
 };
-use crate::algorithms::c51::projection::project_distribution;
+use crate::algorithms::c51::projection::{C51Support, project_distribution};
 use crate::algorithms::dqn::dqn_model::DqnModel;
 use crate::algorithms::dqn::exploration::EpsilonGreedy;
 use crate::algorithms::shared::{
@@ -70,6 +70,16 @@ pub struct LearnOutcome {
 /// - `target_net` is a [`valid`](burn::module::Module::valid) snapshot of the policy, on the
 ///   plain device, so computing bootstrap distributions never builds an
 ///   autodiff graph.
+///
+/// # Panics
+///
+/// Methods that read the policy network or check its output width —
+/// [`learn_step`](Self::learn_step), [`act_greedy_with`](Self::act_greedy_with),
+/// [`inference_net`](Self::inference_net), and the greedy branch of
+/// [`Agent::act`] — panic if the policy `Slot` was poisoned by a panic inside
+/// an earlier optimizer step, or if the model's atom axis disagrees with
+/// [`C51TrainingConfig::num_atoms`]. See [`learn_step`](Self::learn_step) for
+/// the full panic contract.
 pub struct C51Agent<M, O, A, const BS: usize>
 where
     M: DqnModel<BS, 3>,
@@ -82,10 +92,10 @@ where
     /// without building an autodiff graph.
     policy_snapshot: M,
     target_net: M,
-    /// Fixed atom-support vector `[z_0, …, z_{N-1}]` on `plain_device`, built
-    /// once at construction so greedy action selection and target projection
-    /// never rebuild it per step.
-    support_plain: Tensor<1>,
+    /// Fixed atom-support `[z_0, …, z_{N-1}]` on `plain_device`, built once at
+    /// construction so greedy action selection, diagnostics, and target
+    /// projection never rebuild it per step.
+    support_plain: C51Support,
     optimizer: ModuleOptimizer,
     buffer: ReplayKind<DiscreteTransition<O>>,
     exploration: EpsilonGreedy,
@@ -167,7 +177,7 @@ where
     ///
     /// Returns a [`ConfigError`](rlevo_core::config::ConfigError) if `config`
     /// fails [`C51TrainingConfig::validate`](rlevo_core::config::Validate::validate)
-    /// (e.g. `v_min >= v_max`).
+    /// (e.g. a degenerate support or `num_atoms < 2`).
     pub fn new(
         policy_net: M,
         config: C51TrainingConfig,
@@ -180,7 +190,7 @@ where
         let policy_net = policy_net.train();
         let policy_snapshot = policy_net.valid();
         let target_net = policy_snapshot.clone();
-        let support_plain = Self::build_support_on(&config, &plain_device);
+        let support_plain = C51Support::new(config.support, config.num_atoms, &plain_device);
         let adam = config.optimizer.clone();
         let optimizer = match &config.clip_grad {
             Some(clip) => adam.with_grad_clipping(Some(clip.clone())).init(),
@@ -338,24 +348,6 @@ where
         );
     }
 
-    /// Builds a fresh support tensor `[z_0, z_1, …, z_{N-1}]` on the
-    /// requested backend and device. Small (N=51 default), so we prefer
-    /// allocating on demand over storing a cached copy per backend flavour.
-    // Structural size of the distributional support (atom / quantile count). The
-    // configs cap these in the low hundreds, so the value is exact in f32; a
-    // non-finite or zero spacing is rejected by assertion before use.
-    #[allow(clippy::cast_precision_loss)]
-    fn build_support_on(config: &C51TrainingConfig, device: &Device) -> Tensor<1> {
-        let n = config.num_atoms;
-        let delta = config.delta_z();
-        let data: Vec<f32> = (0..n).map(|i| config.v_min + (i as f32) * delta).collect();
-        Tensor::from_data(TensorData::new(data, vec![n]), device)
-    }
-
-    fn build_support(&self, device: &Device) -> Tensor<1> {
-        Self::build_support_on(&self.config, device)
-    }
-
     /// `$\epsilon$`-greedy action selection using the expected value of the predicted return
     /// distribution.
     ///
@@ -427,7 +419,7 @@ where
     /// [`Slot`].
     fn act_greedy(&self, obs: &O) -> A {
         let _ = self.policy();
-        self.act_greedy_with(&self.policy_snapshot, &self.support_plain, obs)
+        self.act_greedy_with(&self.policy_snapshot, self.support_plain.tensor(), obs)
     }
 
     /// Snapshots the policy network without autodiff ([`valid`](burn::module::Module::valid)).
@@ -452,7 +444,7 @@ where
     /// Pair with [`act_greedy_with`](Self::act_greedy_with); the support is
     /// built once at construction and handle-cloned here.
     pub fn inference_support(&self) -> Tensor<1> {
-        self.support_plain.clone()
+        self.support_plain.tensor().clone()
     }
 
     /// Greedy action selection against a pre-snapshotted plain-device network.
@@ -804,13 +796,12 @@ where
             Tensor::from_data(TensorData::new(terminated, vec![batch_size]), &plain);
 
         // --- Target (plain device, no autodiff) ---
-        let support_inner: Tensor<1> = self.support_plain.clone();
         let next_logits_inner: Tensor<3> = self.target_net.forward(next_tensor_inner);
         self.assert_atom_count(&next_logits_inner);
         let next_probs_all: Tensor<3> = activation::softmax(next_logits_inner, 2);
 
-        let support_3d_inner: Tensor<3> = support_inner.clone().unsqueeze::<3>();
-        let q_next: Tensor<2> = (next_probs_all.clone() * support_3d_inner)
+        let support_3d_plain: Tensor<3> = self.support_plain.tensor().clone().unsqueeze::<3>();
+        let q_next: Tensor<2> = (next_probs_all.clone() * support_3d_plain.clone())
             .sum_dim(2)
             .squeeze_dim::<2>(2); // (B, A)
         let a_star_2: Tensor<2, Int> = q_next.argmax(1); // (B, 1)
@@ -821,11 +812,8 @@ where
             next_probs_chosen,
             rewards_inner,
             terminated_inner,
-            support_inner,
+            &self.support_plain,
             self.config.gamma as f32,
-            self.config.v_min,
-            self.config.v_max,
-            num_atoms,
         );
 
         // --- Policy forward (autodiff) ---
@@ -835,10 +823,11 @@ where
         // leaves `policy_net` populated and the agent usable.
         let logits: Tensor<3> = self.policy().forward(obs_tensor); // (B, A, N)
 
-        let probs_all: Tensor<3> = activation::softmax(logits.clone(), 2);
-        let support_auto: Tensor<1> = self.build_support(&device);
-        let support_3d_auto: Tensor<3> = support_auto.unsqueeze::<3>();
-        let q_all: Tensor<2> = (probs_all.clone() * support_3d_auto)
+        // Scalar Q-mean diagnostic runs on the plain device via `.inner()`,
+        // reusing the cached plain support and keeping the diagnostic off the
+        // autodiff graph.
+        let probs_all: Tensor<3> = activation::softmax(logits.clone().inner(), 2);
+        let q_all: Tensor<2> = (probs_all * support_3d_plain)
             .sum_dim(2)
             .squeeze_dim::<2>(2); // (B, A)
         let q_mean = q_all.mean().into_scalar::<f32>();
@@ -851,16 +840,15 @@ where
         let pred_logits: Tensor<2> = logits.gather(1, action_idx_3d).squeeze_dim::<2>(1);
         let pred_log_p: Tensor<2> = activation::log_softmax(pred_logits, 1);
 
-        // Diagnostic: mean entropy of the predicted distribution at the
-        // taken action. Uses `probs * log_probs` computed with the same
-        // `log_softmax` output for numerical stability.
-        let pred_probs: Tensor<2> = pred_log_p.clone().exp();
-        let entropy: Tensor<1> = (pred_probs * pred_log_p.clone())
-            .sum_dim(1)
-            .squeeze_dim::<1>(1)
-            .neg()
-            .mean();
-        let entropy_value = entropy.into_scalar::<f32>();
+        // Keep plain-device handles for the entropy diagnostic (and PER KL
+        // priority writeback when prioritized replay is enabled) so neither
+        // builds an autodiff graph and uniform replay pays no extra clones.
+        let pred_log_p_inner: Tensor<2> = pred_log_p.clone().inner();
+        let per_inputs = self
+            .buffer
+            .is_prioritized()
+            .then(|| (target_inner.clone(), pred_log_p_inner.clone()));
+        let entropy_value = mean_entropy_from_log_probs(pred_log_p_inner);
 
         // Move the target distribution to the training device and compute the
         // cross-entropy loss.
@@ -868,10 +856,12 @@ where
         // Per-sample `[batch]` cross-entropy, scaled by importance weights before
         // the mean (ADR 0050 §14). The **loss** stays CE — the KL correction is
         // only the priority signal below.
-        let per_sample_ce =
-            categorical_cross_entropy_per_sample(target_autodiff.clone(), pred_log_p.clone());
+        let per_sample_ce = categorical_cross_entropy_per_sample(
+            Probs::new(target_autodiff),
+            LogProbs::new(pred_log_p),
+        );
         let loss_tensor = reduce_weighted_loss(per_sample_ce, &batch, &device);
-        let loss_value = loss_tensor.clone().into_scalar::<f32>();
+        let loss_value = loss_tensor.clone().inner().into_scalar::<f32>();
 
         // An optimizer step is now attempted, so the cadence counter advances —
         // unconditionally, BEFORE the non-finite-loss guard below (ADR 0059 §4,
@@ -916,10 +906,10 @@ where
         // divergence** `$D_{KL}(\text{target} \Vert \text{pred})$`, not the cross-entropy above.
         // They differ by the per-sample target entropy `H(target)` — constant in `$\theta$` (so the
         // gradient is unchanged) but varying per sample (so replay ranking differs). Rainbow
-        // prioritizes by KL "since this is what the algorithm is minimizing". A no-op for uniform
-        // replay.
-        if self.buffer.is_prioritized() {
-            let kl = categorical_kl_per_sample(target_autodiff, pred_log_p);
+        // prioritizes by KL "since this is what the algorithm is minimizing". Runs on the plain
+        // device and is skipped completely for uniform replay.
+        if let Some((target_per, log_p_per)) = per_inputs {
+            let kl = categorical_kl_per_sample(Probs::new(target_per), LogProbs::new(log_p_per));
             let kl_host: Vec<f32> = kl
                 .into_data()
                 .convert::<f32>()
@@ -942,6 +932,23 @@ where
             entropy: entropy_value,
         }))
     }
+}
+
+/// Mean Shannon entropy `$-\frac{1}{B}\sum_{b,i} e^{\log p_{b,i}} \log p_{b,i}$`
+/// across a batch of `(batch, num_atoms)` log-probabilities on the plain device.
+///
+/// Any non-finite result (`NaN` or `$\pm\infty$` from a diverging network) is
+/// normalised to [`f32::NAN`] so downstream diagnostics never observe an
+/// infinite entropy.
+fn mean_entropy_from_log_probs(log_probs: Tensor<2>) -> f32 {
+    let probs: Tensor<2> = log_probs.clone().exp();
+    let raw = (probs * log_probs)
+        .sum_dim(1)
+        .squeeze_dim::<1>(1)
+        .neg()
+        .mean()
+        .into_scalar::<f32>();
+    if raw.is_finite() { raw } else { f32::NAN }
 }
 
 /// Driven through [`Agent`], the agent explores `$\epsilon$`-greedily and
@@ -1020,6 +1027,7 @@ mod tests {
     use super::*;
     use crate::MAX_BUFFER_CAPACITY;
     use crate::algorithms::shared::{param_values, params_are_plain, params_train};
+    use rlevo_core::bounds::Bounds;
     use rlevo_core::config::ConstraintKind;
 
     use burn::module::{Module, ModuleMapper, Param};
@@ -1145,8 +1153,7 @@ mod tests {
             learning_starts: 0,
             learning_rate: 0.01,
             num_atoms: TEST_ATOMS,
-            v_min: -1.0,
-            v_max: 1.0,
+            support: Bounds::new(-1.0, 1.0),
             ..Default::default()
         };
 
@@ -1179,8 +1186,7 @@ mod tests {
             learning_starts: 0,
             learning_rate: 0.01,
             num_atoms: TEST_ATOMS,
-            v_min: -1.0,
-            v_max: 1.0,
+            support: Bounds::new(-1.0, 1.0),
             prioritized_replay: Some(PrioritizedReplaySettings {
                 beta_anneal_steps: 100,
                 ..PrioritizedReplaySettings::default()
@@ -1222,8 +1228,7 @@ mod tests {
             batch_size: 2,
             learning_starts: 0,
             num_atoms: TEST_ATOMS + 3,
-            v_min: -1.0,
-            v_max: 1.0,
+            support: Bounds::new(-1.0, 1.0),
             ..Default::default()
         };
         let mut agent: TestAgent =
@@ -1616,8 +1621,7 @@ mod tests {
         let device = Device::flex();
         let config = C51TrainingConfig {
             num_atoms: TEST_ATOMS,
-            v_min: -1.0,
-            v_max: 1.0,
+            support: Bounds::new(-1.0, 1.0),
             ..Default::default()
         };
         let mut agent: TestAgent =
@@ -1679,8 +1683,7 @@ mod tests {
         let device = Device::flex();
         let config = C51TrainingConfig {
             num_atoms: TEST_ATOMS,
-            v_min: -1.0,
-            v_max: 1.0,
+            support: Bounds::new(-1.0, 1.0),
             ..Default::default()
         };
         C51Agent::new(TestNet::init(&device), config, device).expect("agent constructs")
@@ -1879,7 +1882,7 @@ mod tests {
             "the policy snapshot starts plain"
         );
         assert!(
-            !agent.support_plain.device().is_autodiff(),
+            !agent.support_plain.tensor().device().is_autodiff(),
             "the cached support tensor lives on the plain device"
         );
         // Compared value by value: a sum can stay put while every parameter
@@ -1887,7 +1890,30 @@ mod tests {
         let target_before = param_values(agent.target_net());
         let snapshot_before = param_values(&agent.policy_snapshot);
         let mut rng = StdRng::seed_from_u64(0);
-        agent.learn_step(&mut rng).expect("learn").expect("a step");
+        let outcome = agent.learn_step(&mut rng).expect("learn").expect("a step");
+        assert!(
+            outcome.loss.is_finite() && outcome.loss >= 0.0,
+            "cross-entropy loss must be finite and non-negative, got {}",
+            outcome.loss
+        );
+        assert!(
+            outcome.q_mean.is_finite()
+                && outcome.q_mean >= agent.config.support.lo()
+                && outcome.q_mean <= agent.config.support.hi(),
+            "q_mean must be finite and lie within support {:?}, got {}",
+            agent.config.support,
+            outcome.q_mean
+        );
+        // `TEST_ATOMS` is a small compile-time constant, exact in `f32`.
+        #[allow(clippy::cast_precision_loss)]
+        let max_entropy = (TEST_ATOMS as f32).ln();
+        assert!(
+            outcome.entropy.is_finite()
+                && outcome.entropy >= -1e-5
+                && outcome.entropy <= max_entropy + 1e-5,
+            "entropy must be finite and in [0, ln({TEST_ATOMS})={max_entropy}], got {}",
+            outcome.entropy
+        );
         assert_ne!(
             param_values(agent.target_net()),
             target_before,
@@ -1977,6 +2003,40 @@ mod tests {
             2,
             "both act and act_greedy_with must run one forward pass"
         );
+    }
+
+    #[test]
+    fn test_c51_entropy_helper_computes_exact_values_and_normalises_non_finite() {
+        let device = Device::flex();
+
+        // Uniform distribution over 4 atoms has entropy ln(4).
+        let uniform_lp = Tensor::<2>::from_data(
+            TensorData::new(vec![(0.25_f32).ln(); 8], vec![2, 4]),
+            &device,
+        );
+        let h_uniform = mean_entropy_from_log_probs(uniform_lp);
+        assert!(
+            (h_uniform - 4.0_f32.ln()).abs() < 1e-5,
+            "uniform 4-atom entropy must be ln(4), got {h_uniform}"
+        );
+
+        // Divergent `+inf` log-probs produce `-inf` raw entropy, which must be
+        // normalised to `NaN` rather than leaking an infinite diagnostic.
+        let inf_lp = Tensor::<2>::from_data(
+            TensorData::new(vec![f32::INFINITY, 0.0], vec![1, 2]),
+            &device,
+        );
+        let h_inf = mean_entropy_from_log_probs(inf_lp);
+        assert!(
+            h_inf.is_nan(),
+            "infinite raw entropy must normalise to NaN, got {h_inf}"
+        );
+
+        // `NaN` log-probs stay `NaN`.
+        let nan_lp =
+            Tensor::<2>::from_data(TensorData::new(vec![f32::NAN, 0.0], vec![1, 2]), &device);
+        let h_nan = mean_entropy_from_log_probs(nan_lp);
+        assert!(h_nan.is_nan(), "NaN log-probs must yield NaN, got {h_nan}");
     }
 }
 
