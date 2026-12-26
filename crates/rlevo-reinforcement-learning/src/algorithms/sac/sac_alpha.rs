@@ -10,12 +10,13 @@
 //!
 //! We don't need Burn's autodiff to take this gradient — it's a closed-form
 //! scalar — and threading a single-Param Burn `Module` through the shared
-//! autodiff server turns out to conflict with Burn 0.20's graph memory
-//! manager: an orphan `Param` registered with `require_grad` can cause the
-//! server to prune shared leaf nodes during the critic's first backward,
-//! panicking the second critic's backward with "Node should have a step
-//! registered". Keeping `$\log \alpha$` as a plain `f32` with hand-rolled Adam
-//! sidesteps the interaction entirely.
+//! autodiff server conflicted with Burn's graph memory manager (observed on
+//! Burn 0.20; re-test when revisiting Burn's autodiff graph handling): an
+//! orphan `Param` registered with `require_grad` could cause the server to
+//! prune shared leaf nodes during the critic's first backward, panicking the
+//! second critic's backward with "Node should have a step registered". Keeping
+//! `$\log \alpha$` as a plain `f32` with hand-rolled Adam sidesteps the
+//! interaction entirely.
 //!
 //! # Relation to the published objective
 //!
@@ -114,6 +115,44 @@
 //! to the `$\log \sigma$` clamp on the policy heads, which bounds a different
 //! parameter for a different reason.
 
+/// Per-cause skip counter with ADR 0072's decade warning schedule
+/// (`1, 10, 100, 1000, ...`, advancing by `saturating_mul(10)`).
+///
+/// The warning schedule throttles `tracing::warn!` only — the skip itself
+/// always fires unconditionally on every non-finite / overflowing step
+/// (ADR 0072, ADR 0118).
+#[derive(Debug, Clone, Copy)]
+struct DecadeCounter {
+    skipped: u64,
+    /// Schedules `tracing::warn!` only — never gates the skip.
+    next_warn_at: u64,
+}
+
+impl DecadeCounter {
+    const fn new() -> Self {
+        Self {
+            skipped: 0,
+            next_warn_at: 1,
+        }
+    }
+
+    /// Records one skipped step and returns `Some(total_skipped)` on decade
+    /// thresholds (`1, 10, 100, ...`).
+    fn record(&mut self) -> Option<u64> {
+        self.skipped = self.skipped.saturating_add(1);
+        if self.skipped >= self.next_warn_at {
+            self.next_warn_at = self.next_warn_at.saturating_mul(10);
+            Some(self.skipped)
+        } else {
+            None
+        }
+    }
+
+    const fn count(&self) -> u64 {
+        self.skipped
+    }
+}
+
 /// Stateful `$\log \alpha$` with its own scalar Adam first/second-moment estimates.
 ///
 /// The Adam hyperparameters are fixed at `CleanRL`'s defaults (`$\beta_1 = 0.9$`,
@@ -127,39 +166,22 @@ pub struct LogAlpha {
     // struct-name prefix would break that correspondence for a private field.
     #[allow(clippy::struct_field_names)]
     log_alpha: f32,
+    /// Cached `$\alpha = \exp(\text{clamp}(\log \alpha, \text{LOG\_ALPHA\_MIN}, \text{LOG\_ALPHA\_MAX}))$`,
+    /// updated on construction and at the end of every applied [`adam_step`](Self::adam_step)
+    /// so repeated [`alpha`](Self::alpha) reads per step do not recompute `exp()`.
+    alpha: f32,
     /// Adam first-moment estimate `m`.
     m: f32,
     /// Adam second-moment estimate `v`.
     v: f32,
     /// Number of Adam updates taken (needed for bias correction).
     t: u32,
-    /// One-shot latch for the non-finite-gradient warning.
-    ///
-    /// A plain `bool` rather than an `AtomicBool` (the mechanism used by
-    /// [the PPO Gaussian head][gauss]): [`adam_step`](LogAlpha::adam_step)
-    /// takes `&mut self`, so no interior mutability is needed, and an
-    /// `AtomicBool` would cost this struct its `Clone` derive.
-    ///
-    /// [gauss]: crate::algorithms::ppo::policies::gaussian
-    nonfinite_grad_warned: bool,
-    /// One-shot latch for the moment-overflow warning.
-    ///
-    /// Deliberately *separate* from [`Self::nonfinite_grad_warned`]: the two
-    /// conditions have different causes and different remedies (a NaN source
-    /// versus a diverging actor mean), a single run can hit both, and sharing
-    /// one latch would let whichever fired first silence the other. The
-    /// overflow case is the one that most needs surfacing, since it is
-    /// otherwise entirely silent.
-    moment_overflow_warned: bool,
-    /// One-shot latch for the bias-corrected-moment overflow warning.
-    ///
-    /// A third latch for the same reason the second one exists: this condition
-    /// overflows at a different stage (bias correction, not the raw square),
-    /// occupies a disjoint `grad` band, and — unlike the other two — is
-    /// bounded and self-limiting, so its message is materially different and
-    /// deliberately less alarming. Sharing a latch would let whichever fired
-    /// first suppress the other and misreport which failure actually occurred.
-    bias_corrected_overflow_warned: bool,
+    /// Skip counter + decade warning schedule for non-finite gradients / LRs (ADR 0118).
+    nonfinite_grad_skips: DecadeCounter,
+    /// Skip counter + decade warning schedule for raw moment overflows (ADR 0118).
+    moment_overflow_skips: DecadeCounter,
+    /// Skip counter + decade warning schedule for bias-corrected moment overflows (ADR 0118).
+    bias_corrected_overflow_skips: DecadeCounter,
 }
 
 /// Lower bound on `$\log \alpha$`, chosen so `exp` cannot underflow to a subnormal.
@@ -172,20 +194,29 @@ const LOG_ALPHA_MIN: f32 = -88.0;
 const LOG_ALPHA_MAX: f32 = 88.0;
 
 impl LogAlpha {
-    /// Constructs with `$\log \alpha = \text{init\_log\_alpha}$`. Pass
-    /// `initial_alpha.max(f32::MIN_POSITIVE).ln()` when you want to seed from a target initial
-    /// `$\alpha$`.
+    /// Constructs with `$\log \alpha = \text{init\_log\_alpha}$`. Prefer
+    /// [`from_alpha`](Self::from_alpha) when seeding from an initial `$\alpha$`.
     #[must_use]
     pub fn new(init_log_alpha: f32) -> Self {
+        let alpha = init_log_alpha.clamp(LOG_ALPHA_MIN, LOG_ALPHA_MAX).exp();
         Self {
             log_alpha: init_log_alpha,
+            alpha,
             m: 0.0,
             v: 0.0,
             t: 0,
-            nonfinite_grad_warned: false,
-            moment_overflow_warned: false,
-            bias_corrected_overflow_warned: false,
+            nonfinite_grad_skips: DecadeCounter::new(),
+            moment_overflow_skips: DecadeCounter::new(),
+            bias_corrected_overflow_skips: DecadeCounter::new(),
         }
+    }
+
+    /// Constructs from a target initial `$\alpha > 0$`, clamping `initial_alpha`
+    /// below at [`f32::MIN_POSITIVE`] before taking `ln()` so `$\log \alpha$`
+    /// stays finite.
+    #[must_use]
+    pub fn from_alpha(initial_alpha: f32) -> Self {
+        Self::new(initial_alpha.max(f32::MIN_POSITIVE).ln())
     }
 
     #[cfg(test)]
@@ -195,46 +226,71 @@ impl LogAlpha {
         self.log_alpha
     }
 
-    /// Current `$\alpha = \exp(\log \alpha)$`.
+    /// Cached current `$\alpha = \exp(\log \alpha)$`.
     ///
     /// `$\log \alpha$` is clamped to `[LOG_ALPHA_MIN, LOG_ALPHA_MAX]` before exponentiating, so the
     /// returned `$\alpha$` is always finite. See the [module docs](self) for why the bound never
     /// binds in a healthy run.
     #[must_use]
-    pub fn alpha(&self) -> f32 {
-        self.log_alpha.clamp(LOG_ALPHA_MIN, LOG_ALPHA_MAX).exp()
+    pub const fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Skipped steps caused by a non-finite gradient or learning rate (ADR 0118).
+    #[must_use]
+    pub(crate) const fn nonfinite_grad_skips(&self) -> u64 {
+        self.nonfinite_grad_skips.count()
+    }
+
+    /// Skipped steps caused by raw Adam moment overflow (ADR 0118).
+    #[must_use]
+    pub(crate) const fn moment_overflow_skips(&self) -> u64 {
+        self.moment_overflow_skips.count()
+    }
+
+    /// Skipped steps caused by bias-corrected Adam moment overflow (ADR 0118).
+    #[must_use]
+    pub(crate) const fn bias_corrected_overflow_skips(&self) -> u64 {
+        self.bias_corrected_overflow_skips.count()
+    }
+
+    /// Total `$\alpha$` updates skipped across all three guard causes (ADR 0118).
+    #[must_use]
+    pub(crate) const fn skipped_updates(&self) -> u64 {
+        self.nonfinite_grad_skips()
+            .saturating_add(self.moment_overflow_skips())
+            .saturating_add(self.bias_corrected_overflow_skips())
     }
 
     /// Applies one Adam step with closed-form gradient
     /// `$g = -(\text{log\_prob\_mean} + \text{target\_entropy})$`.
     ///
     /// This is the scalar Adam update with `CleanRL`'s default `$\beta_1/\beta_2/\epsilon$`. The
-    /// learning rate is passed per-step so callers can reuse a
-    /// [`SacTrainingConfig`](super::sac_config::SacTrainingConfig) schedule.
+    /// learning rate is accepted in `f64` to match
+    /// [`SacTrainingConfig::alpha_lr`](super::sac_config::SacTrainingConfig) without premature
+    /// `f32` truncation.
     ///
     /// # Skipped updates
     ///
     /// The step is **skipped in full** — `m`, `v`, `t` and `$\log \alpha$` all left
-    /// untouched — in either of two cases, each with its own one-shot
-    /// `tracing::warn!`:
+    /// untouched — in any of three cases, each counted independently and emitting
+    /// `tracing::warn!` on ADR 0072's decade schedule (`1, 10, 100, ...`; ADR 0118):
     ///
     /// 1. `g` or `lr` is not finite.
-    /// 2. `g` is finite but the *derived* moments `m`/`v` are not, which
-    ///    happens when `$g^2$` overflows `f32` (from `$|g| \gtrsim 10^{21}$`).
-    ///
-    /// Either would poison the moment estimates permanently, since they are
-    /// exponential moving averages — see the [module docs](self).
+    /// 2. `g` is finite but the *derived* moments `m`/`v` overflow `f32`
+    ///    (from `$|g| \gtrsim 10^{21}$`).
+    /// 3. Raw moments are finite but bias-corrected `m_hat`/`v_hat` overflow `f32`.
     ///
     /// # Arguments
     ///
     /// * `log_prob_mean` — batch mean of `$\log \pi(a|s)$` under the current
     ///   policy.
     /// * `target_entropy` — the constraint `$\bar{H}$`, conventionally `$-\text{dim}(A)$`.
-    /// * `lr` — learning rate for this step.
+    /// * `lr` — learning rate for this step (`f64`).
     // Adam's step counter, u32 -> i32 for `powi`. Wrapping would need 2^31 updates,
     // by which point both bias corrections have long since saturated at 1.0.
     #[allow(clippy::cast_possible_wrap)]
-    pub fn adam_step(&mut self, log_prob_mean: f32, target_entropy: f32, lr: f32) {
+    pub fn adam_step(&mut self, log_prob_mean: f32, target_entropy: f32, lr: f64) {
         const BETA1: f32 = 0.9;
         const BETA2: f32 = 0.999;
         const EPS: f32 = 1e-8;
@@ -250,31 +306,8 @@ impl LogAlpha {
         // `$\infty \cdot 0$`), and `NaN` defeats the clamp below because `NaN.clamp(..)`
         // propagates.
         if !grad.is_finite() || !lr.is_finite() {
-            if !self.nonfinite_grad_warned {
-                self.nonfinite_grad_warned = true;
-                tracing::warn!(
-                    log_prob_mean = log_prob_mean,
-                    target_entropy = target_entropy,
-                    grad = grad,
-                    lr = lr,
-                    log_alpha = self.log_alpha,
-                    "SAC alpha received a non-finite gradient or learning rate \
-                     (log_prob_mean {log_prob_mean}, target_entropy \
-                     {target_entropy}, so grad {grad}; lr {lr}) and the update \
-                     was SKIPPED. Adam's moment estimates \
-                     are exponential moving averages, so folding this in would \
-                     make every later alpha NaN permanently; skipping keeps the \
-                     temperature controller usable. For this step alpha is frozen \
-                     at its last good value, exp({}) — the entropy constraint is \
-                     simply not enforced until a finite gradient arrives. One \
-                     isolated occurrence is usually harmless. A persistent source \
-                     is almost always a diverging critic or a badly scaled reward \
-                     feeding NaN log-probs back through the reparameterised \
-                     actor: check critic loss and Q magnitudes, and lower the \
-                     critic learning rate or rescale rewards if they are growing \
-                     without bound.",
-                    self.log_alpha,
-                );
+            if let Some(skipped) = self.nonfinite_grad_skips.record() {
+                self.warn_nonfinite_grad(skipped, log_prob_mean, target_entropy, grad, lr);
             }
             return;
         }
@@ -290,28 +323,8 @@ impl LogAlpha {
         let m_next = BETA1 * self.m + (1.0 - BETA1) * grad;
         let v_next = BETA2 * self.v + (1.0 - BETA2) * grad * grad;
         if !m_next.is_finite() || !v_next.is_finite() {
-            if !self.moment_overflow_warned {
-                self.moment_overflow_warned = true;
-                tracing::warn!(
-                    grad = grad,
-                    m_next = m_next,
-                    v_next = v_next,
-                    log_alpha = self.log_alpha,
-                    "SAC alpha gradient was finite ({grad}) but ENORMOUS, and \
-                     squaring it overflowed f32 while updating Adam's second \
-                     moment (m {m_next}, v {v_next}); the update was SKIPPED. \
-                     Had it been committed, v would be +inf permanently — inf \
-                     is absorbing under the moving average — so every later \
-                     step size would be exactly 0 and the temperature would \
-                     freeze silently, with no NaN anywhere to reveal it. This \
-                     is NOT a NaN source: it points at a diverging actor mean. \
-                     The policy's log_std is clamped but its Gaussian mean is \
-                     an unclamped Linear output, so a mean that has run away \
-                     against a near-floor std makes ((a - mu)/sigma)^2 huge but \
-                     finite, and log_prob follows. Check the actor's mean \
-                     magnitudes and critic Q values, and lower the actor \
-                     learning rate or rescale rewards.",
-                );
+            if let Some(skipped) = self.moment_overflow_skips.record() {
+                self.warn_moment_overflow(skipped, grad, m_next, v_next);
             }
             return;
         }
@@ -320,105 +333,133 @@ impl LogAlpha {
         // `$\text{bc2} = 1 - \beta_2^t$` is only ~1e-3 at `t = 1`, so dividing by it inflates
         // `v_next` by ~`$1000\times$`: `v_hat` overflows to `+inf` for `grad` in roughly
         // `(1.8e19, 5.8e20)` — a band that clears both guards above, since `v_next` itself is still
-        // finite there.
-        //
-        // The consequence is milder than the case above but the same shape:
-        // `v_hat.sqrt() = inf` makes this step exactly `0`. It is bounded
-        // rather than permanent, because `bc2 → 1` as `t` grows and the
-        // committed `v` decays. Measured on this exact arithmetic, the freeze
-        // lasts from 0 steps at the bottom of the band to ~686 at the top.
-        //
-        // Roll the whole step back rather than committing the moments and skipping only the
-        // subtraction. That choice is empirical, not stylistic: the freeze is caused by the
-        // committed finite-but-huge `v`, NOT by the one skipped subtraction, so keeping the moment
-        // update reproduces the frozen-step counts above exactly (549 at `grad = 5e20` either way)
-        // and buys nothing. Discarding the poisoned gradient entirely drops it to 0, and it keeps
-        // all three guards consistent: a skipped step never leaves a trace in `t`, `m`, `v` or
+        // finite there. Roll the whole step back so no guard leaves a trace in `t`, `m`, `v` or
         // `$\log \alpha$`.
         let t_next = self.t.saturating_add(1);
         let bc1 = 1.0 - BETA1.powi(t_next as i32);
         let bc2 = 1.0 - BETA2.powi(t_next as i32);
+        debug_assert!(
+            bc1 > 0.0 && bc2 > 0.0,
+            "fixed BETA1=0.9 and BETA2=0.999 keep bias corrections strictly positive for t >= 1"
+        );
         let m_hat = m_next / bc1;
         let v_hat = v_next / bc2;
         if !m_hat.is_finite() || !v_hat.is_finite() {
-            if !self.bias_corrected_overflow_warned {
-                self.bias_corrected_overflow_warned = true;
-                tracing::warn!(
-                    grad = grad,
-                    m_hat = m_hat,
-                    v_hat = v_hat,
-                    t = t_next,
-                    log_alpha = self.log_alpha,
-                    "SAC alpha gradient was finite ({grad}) and so were Adam's \
-                     raw moments, but bias correction overflowed them (m_hat \
-                     {m_hat}, v_hat {v_hat} at t {t_next}); the update was \
-                     SKIPPED. Early in training the correction divisor 1 - \
-                     beta2^t is only about 1e-3, which inflates v by ~1000x. \
-                     This is the MILDEST of the three skip conditions and is \
-                     self-limiting: the divisor approaches 1 as t grows, so it \
-                     stops recurring on its own. Nothing is committed, so the \
-                     temperature controller is unaffected beyond losing this \
-                     one step. The cause is the same as an enormous-gradient \
-                     skip: a diverging actor mean, since log_std is clamped but \
-                     the Gaussian mean is an unclamped Linear output. Worth \
-                     checking actor mean magnitudes and reward scale, but a few \
-                     isolated occurrences early in a run are not alarming.",
-                );
+            if let Some(skipped) = self.bias_corrected_overflow_skips.record() {
+                self.warn_bias_corrected_overflow(skipped, grad, m_hat, v_hat, t_next);
             }
             return;
         }
 
+        // Apply the scalar step in `f64` so small `alpha_lr` schedules are not
+        // prematurely truncated to `0.0_f32` before scaling, then clamp to
+        // `[LOG_ALPHA_MIN, LOG_ALPHA_MAX]` so narrowing back to `f32` cannot
+        // overflow and `exp(log_alpha)` stays finite.
+        let step = lr * f64::from(m_hat) / (f64::from(v_hat.sqrt()) + f64::from(EPS));
+        let next_log_alpha = (f64::from(self.log_alpha) - step)
+            .clamp(f64::from(LOG_ALPHA_MIN), f64::from(LOG_ALPHA_MAX));
+        // `next_log_alpha` is clamped to `[-88.0, 88.0]` (or preserves `NaN` if
+        // seeded with `NaN`), well within `f32`'s finite range.
+        #[allow(clippy::cast_possible_truncation)]
+        let next_log_alpha = next_log_alpha as f32;
+
         self.t = t_next;
         self.m = m_next;
         self.v = v_next;
-        self.log_alpha -= lr * m_hat / (v_hat.sqrt() + EPS);
-
-        // Backstop, independent of the guard above: keep `$\exp(\log \alpha)$` finite.
-        self.log_alpha = self.log_alpha.clamp(LOG_ALPHA_MIN, LOG_ALPHA_MAX);
+        self.log_alpha = next_log_alpha;
+        self.alpha = self.log_alpha.exp();
     }
 
-    /// Whether the one-shot non-finite-gradient warning has already fired for
-    /// this instance.
-    ///
-    /// Exposed for tests: the once-only latch is asserted directly rather than
-    /// by scraping log output.
-    ///
-    /// Note that this is weaker than asserting the event itself — a refactor
-    /// that flips the latch but breaks or downgrades the `warn!` would still
-    /// pass. The PPO Gaussian head used to test the same way and no longer
-    /// does: `policies::gaussian`'s test module captures the events
-    /// through the crate's hand-rolled `tracing::Subscriber` and asserts on
-    /// them, which needs no capture dependency because `tracing` is already
-    /// a direct dependency. PPO switched
-    /// because a boolean latch cannot distinguish a warning that fired once
-    /// as intended from one that fired once and then wrongly stayed silent:
-    /// its latch spent itself on the first out-of-bounds action dimension
-    /// and produced no further `warn!` when a second, independent dimension
-    /// later crossed the opposite bound — a gap only a `Subscriber` counting
-    /// actual events could catch. `LogAlpha` has only one scalar
-    /// `$\log \alpha$`, so that particular multi-dimension gap does not
-    /// apply here, but the underlying weakness — asserting the latch
-    /// instead of the event — does. This latch would benefit from the same
-    /// `Subscriber`-based treatment; it has not been converted.
-    #[cfg(test)]
-    pub(crate) fn nonfinite_grad_warning_fired(&self) -> bool {
-        self.nonfinite_grad_warned
+    fn warn_nonfinite_grad(
+        &self,
+        skipped: u64,
+        log_prob_mean: f32,
+        target_entropy: f32,
+        grad: f32,
+        lr: f64,
+    ) {
+        tracing::warn!(
+            skipped = skipped,
+            log_prob_mean = log_prob_mean,
+            target_entropy = target_entropy,
+            grad = grad,
+            lr = lr,
+            log_alpha = self.log_alpha,
+            "SAC alpha received a non-finite gradient or learning rate \
+             (skipped {skipped} times so far; log_prob_mean {log_prob_mean}, \
+             target_entropy {target_entropy}, so grad {grad}; lr {lr}) and \
+             the update was SKIPPED. Adam's moment estimates \
+             are exponential moving averages, so folding this in would \
+             make every later alpha NaN permanently; skipping keeps the \
+             temperature controller usable. For this step alpha is frozen \
+             at its last good value, exp({}) — the entropy constraint is \
+             simply not enforced until a finite gradient arrives. One \
+             isolated occurrence is usually harmless. A persistent source \
+             is almost always a diverging critic or a badly scaled reward \
+             feeding NaN log-probs back through the reparameterised \
+             actor: check critic loss and Q magnitudes, and lower the \
+             critic learning rate or rescale rewards if they are growing \
+             without bound.",
+            self.log_alpha,
+        );
     }
 
-    /// Whether the one-shot moment-overflow warning has already fired for this
-    /// instance. Exposed for tests; see
-    /// [`nonfinite_grad_warning_fired`](Self::nonfinite_grad_warning_fired).
-    #[cfg(test)]
-    pub(crate) fn moment_overflow_warning_fired(&self) -> bool {
-        self.moment_overflow_warned
+    fn warn_moment_overflow(&self, skipped: u64, grad: f32, m_next: f32, v_next: f32) {
+        tracing::warn!(
+            skipped = skipped,
+            grad = grad,
+            m_next = m_next,
+            v_next = v_next,
+            log_alpha = self.log_alpha,
+            "SAC alpha gradient was finite ({grad}) but ENORMOUS \
+             (skipped {skipped} times so far), and \
+             squaring it overflowed f32 while updating Adam's second \
+             moment (m {m_next}, v {v_next}); the update was SKIPPED. \
+             Had it been committed, v would be +inf permanently — inf \
+             is absorbing under the moving average — so every later \
+             step size would be exactly 0 and the temperature would \
+             freeze silently, with no NaN anywhere to reveal it. This \
+             is NOT a NaN source: it points at a diverging actor mean. \
+             The policy's log_std is clamped but its Gaussian mean is \
+             an unclamped Linear output, so a mean that has run away \
+             against a near-floor std makes ((a - mu)/sigma)^2 huge but \
+             finite, and log_prob follows. Check the actor's mean \
+             magnitudes and critic Q values, and lower the actor \
+             learning rate or rescale rewards.",
+        );
     }
 
-    /// Whether the one-shot bias-corrected-overflow warning has already fired
-    /// for this instance. Exposed for tests; see
-    /// [`nonfinite_grad_warning_fired`](Self::nonfinite_grad_warning_fired).
-    #[cfg(test)]
-    pub(crate) fn bias_corrected_overflow_warning_fired(&self) -> bool {
-        self.bias_corrected_overflow_warned
+    fn warn_bias_corrected_overflow(
+        &self,
+        skipped: u64,
+        grad: f32,
+        m_hat: f32,
+        v_hat: f32,
+        t_next: u32,
+    ) {
+        tracing::warn!(
+            skipped = skipped,
+            grad = grad,
+            m_hat = m_hat,
+            v_hat = v_hat,
+            t = t_next,
+            log_alpha = self.log_alpha,
+            "SAC alpha gradient was finite ({grad}) and so were Adam's \
+             raw moments, but bias correction overflowed them \
+             (skipped {skipped} times so far; m_hat {m_hat}, v_hat \
+             {v_hat} at t {t_next}); the update was SKIPPED. Early in \
+             training the correction divisor 1 - beta2^t is only about \
+             1e-3, which inflates v by ~1000x. \
+             This is the MILDEST of the three skip conditions and is \
+             self-limiting: the divisor approaches 1 as t grows, so it \
+             stops recurring on its own. Nothing is committed, so the \
+             temperature controller is unaffected beyond losing this \
+             one step. The cause is the same as an enormous-gradient \
+             skip: a diverging actor mean, since log_std is clamped but \
+             the Gaussian mean is an unclamped Linear output. Worth \
+             checking actor mean magnitudes and reward scale, but a few \
+             isolated occurrences early in a run are not alarming.",
+        );
     }
 }
 
@@ -491,6 +532,12 @@ mod tests {
             got.log_alpha,
             expected.log_alpha
         );
+        assert!(
+            got.alpha.to_bits() == expected.alpha.to_bits(),
+            "{case}: cached alpha must not move (got {}, want {})",
+            got.alpha,
+            expected.alpha
+        );
     }
 
     /// A `NaN` `log_prob_mean` makes `grad` `NaN`; folding that into the EMAs
@@ -556,34 +603,55 @@ mod tests {
         );
     }
 
-    /// The warning is a one-shot latch, so a run that emits `NaN` on every
-    /// update logs once rather than flooding.
+    /// The non-finite-gradient guard counts every skip and emits `tracing::warn!`
+    /// on ADR 0072's decade schedule (`1, 10, 100, ...`; ADR 0118).
     #[test]
-    fn test_sac_nonfinite_grad_warning_latches_after_first_occurrence() {
+    fn test_sac_nonfinite_grad_warning_follows_decade_schedule() {
+        use crate::test_support::capture_events;
+
         let mut la = LogAlpha::new(0.0);
-        assert!(
-            !la.nonfinite_grad_warning_fired(),
-            "a fresh LogAlpha must not have warned"
+        assert_eq!(
+            la.nonfinite_grad_skips(),
+            0,
+            "a fresh LogAlpha must have zero skips"
         );
 
-        la.adam_step(3.0, -2.0, 1e-2);
-        assert!(
-            !la.nonfinite_grad_warning_fired(),
-            "a finite gradient must not arm the latch"
+        let healthy_warns = capture_events(
+            |e| (*e.metadata().level() == tracing::Level::WARN).then_some(()),
+            || la.adam_step(3.0, -2.0, 1e-2),
         );
-
-        la.adam_step(f32::NAN, -2.0, 1e-2);
-        assert!(
-            la.nonfinite_grad_warning_fired(),
-            "the first non-finite gradient must latch the warning"
+        assert_eq!(
+            healthy_warns.len(),
+            0,
+            "a finite gradient must not emit a warning"
         );
+        assert_eq!(la.nonfinite_grad_skips(), 0, "finite step must not count");
 
-        // Once latched it stays latched: nothing can un-set it, so `warn!` is
-        // unreachable for the rest of this instance's life.
-        for lp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0] {
-            la.adam_step(lp, -2.0, 1e-2);
-            assert!(la.nonfinite_grad_warning_fired());
+        let mut warn_at = Vec::new();
+        for i in 1..=100_u64 {
+            let warns = capture_events(
+                |e| (*e.metadata().level() == tracing::Level::WARN).then_some(()),
+                || la.adam_step(f32::NAN, -2.0, 1e-2),
+            );
+            if !warns.is_empty() {
+                warn_at.push(i);
+            }
         }
+        assert_eq!(
+            warn_at,
+            vec![1, 10, 100],
+            "warnings must fire on decade thresholds 1, 10, 100"
+        );
+        assert_eq!(
+            la.nonfinite_grad_skips(),
+            100,
+            "every non-finite step must be counted"
+        );
+        assert_eq!(
+            la.skipped_updates(),
+            100,
+            "aggregate skipped_updates must include all nonfinite_grad_skips"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -609,13 +677,15 @@ mod tests {
         la.adam_step(log_prob_mean, -2.0, 1e-2);
 
         assert_state_unchanged(&la, &before, "overflowing finite gradient");
-        assert!(
-            la.moment_overflow_warning_fired(),
-            "the overflow must be reported"
+        assert_eq!(
+            la.moment_overflow_skips(),
+            1,
+            "the overflow must be counted"
         );
-        assert!(
-            !la.nonfinite_grad_warning_fired(),
-            "this is not a non-finite-input failure and must not be reported as one"
+        assert_eq!(
+            la.nonfinite_grad_skips(),
+            0,
+            "this is not a non-finite-input failure and must not increment nonfinite_grad_skips"
         );
     }
 
@@ -646,29 +716,43 @@ mod tests {
         );
     }
 
-    /// The two failure modes have independent latches, so an earlier
-    /// non-finite-gradient warning cannot suppress the (silent, and therefore
-    /// more important) overflow warning.
+    /// The three failure modes maintain independent counters and decade
+    /// schedules, so an earlier non-finite-gradient warning cannot suppress
+    /// moment-overflow or bias-corrected-overflow warnings (ADR 0118).
     #[test]
-    fn test_sac_moment_overflow_warning_latches_independently_and_once() {
+    fn test_sac_moment_overflow_warning_counts_independently_on_decade_schedule() {
+        use crate::test_support::capture_events;
+
         let mut la = LogAlpha::new(0.0);
-        la.adam_step(f32::NAN, -2.0, 1e-2);
-        assert!(la.nonfinite_grad_warning_fired());
-        assert!(
-            !la.moment_overflow_warning_fired(),
-            "a NaN gradient must not arm the overflow latch"
+        let nan_warns = capture_events(
+            |e| (*e.metadata().level() == tracing::Level::WARN).then_some(()),
+            || la.adam_step(f32::NAN, -2.0, 1e-2),
+        );
+        assert_eq!(nan_warns.len(), 1, "first NaN step must warn");
+        assert_eq!(la.nonfinite_grad_skips(), 1);
+        assert_eq!(
+            la.moment_overflow_skips(),
+            0,
+            "a NaN gradient must not increment moment_overflow_skips"
         );
 
-        la.adam_step(1e22, -2.0, 1e-2);
-        assert!(
-            la.moment_overflow_warning_fired(),
-            "the overflow latch must arm despite the earlier NaN warning"
-        );
-
-        for _ in 0..16 {
-            la.adam_step(1e22, -2.0, 1e-2);
-            assert!(la.moment_overflow_warning_fired());
+        let mut overflow_warn_at = Vec::new();
+        for i in 1..=12_u64 {
+            let warns = capture_events(
+                |e| (*e.metadata().level() == tracing::Level::WARN).then_some(()),
+                || la.adam_step(1e22, -2.0, 1e-2),
+            );
+            if !warns.is_empty() {
+                overflow_warn_at.push(i);
+            }
         }
+        assert_eq!(
+            overflow_warn_at,
+            vec![1, 10],
+            "moment overflow must fire on its own decade schedule despite earlier NaN warning"
+        );
+        assert_eq!(la.moment_overflow_skips(), 12);
+        assert_eq!(la.skipped_updates(), 13, "aggregate must sum both causes");
     }
 
     // -----------------------------------------------------------------
@@ -708,16 +792,19 @@ mod tests {
             la.adam_step(grad_mag, -2.0, 1e-3);
 
             assert_state_unchanged(&la, &before, "bias-corrected overflow");
-            assert!(
-                la.bias_corrected_overflow_warning_fired(),
-                "grad={grad_mag} must report a bias-correction overflow"
+            assert_eq!(
+                la.bias_corrected_overflow_skips(),
+                1,
+                "grad={grad_mag} must increment bias_corrected_overflow_skips"
             );
-            assert!(
-                !la.moment_overflow_warning_fired(),
+            assert_eq!(
+                la.moment_overflow_skips(),
+                0,
                 "grad={grad_mag} must not be misreported as a raw-moment overflow"
             );
-            assert!(
-                !la.nonfinite_grad_warning_fired(),
+            assert_eq!(
+                la.nonfinite_grad_skips(),
+                0,
                 "grad={grad_mag} must not be misreported as a non-finite input"
             );
         }
@@ -761,10 +848,9 @@ mod tests {
 
         assert_eq!(la.t, 1, "a representable gradient must be applied");
         assert!(la.log_alpha() != before, "log_alpha must move");
-        assert!(
-            !la.bias_corrected_overflow_warning_fired()
-                && !la.moment_overflow_warning_fired()
-                && !la.nonfinite_grad_warning_fired(),
+        assert_eq!(
+            la.skipped_updates(),
+            0,
             "no guard may fire below the overflow band"
         );
     }
@@ -796,7 +882,7 @@ mod tests {
     /// instead.
     #[test]
     fn test_sac_non_finite_lr_is_rejected_rather_than_clamped() {
-        for lr in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        for lr in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             // grad != 0 (the case the clamp would have caught anyway) and
             // grad == 0 (the case it would not).
             for log_prob_mean in [3.0_f32, -2.0] {
@@ -870,5 +956,141 @@ mod tests {
             "alpha must remain finite, got {}",
             la.alpha()
         );
+    }
+
+    /// `LogAlpha::from_alpha` encapsulates the `max(f32::MIN_POSITIVE).ln()`
+    /// seeding rule and populates the cached `alpha()` field (#462, #464).
+    #[test]
+    fn test_sac_alpha_from_alpha_and_cache_stay_synced() {
+        for initial in [0.0_f32, -1.0, 1e-45, 0.2, 1.0, 5.0] {
+            let mut la = LogAlpha::from_alpha(initial);
+            let expected_log = initial.max(f32::MIN_POSITIVE).ln();
+            assert_eq!(
+                la.log_alpha().to_bits(),
+                expected_log.to_bits(),
+                "from_alpha({initial}) must seed log_alpha via max(MIN_POSITIVE).ln()"
+            );
+            let expected_alpha = expected_log.clamp(LOG_ALPHA_MIN, LOG_ALPHA_MAX).exp();
+            assert_eq!(
+                la.alpha().to_bits(),
+                expected_alpha.to_bits(),
+                "cached alpha() must match clamped exp(log_alpha) at construction"
+            );
+
+            la.adam_step(1.5, -2.0, 1e-2);
+            assert_eq!(
+                la.alpha().to_bits(),
+                la.log_alpha()
+                    .clamp(LOG_ALPHA_MIN, LOG_ALPHA_MAX)
+                    .exp()
+                    .to_bits(),
+                "cached alpha() must refresh after an applied adam_step"
+            );
+        }
+    }
+
+    /// `lr = 0.0` advances Adam's step counter and moment estimates without
+    /// moving `log_alpha` or `alpha`, and triggers no skip guards (#464).
+    #[test]
+    fn test_sac_alpha_zero_lr_advances_moments_without_moving_log_alpha() {
+        let mut la = LogAlpha::from_alpha(0.5);
+        let init_log = la.log_alpha();
+        let init_alpha = la.alpha();
+
+        la.adam_step(3.0, -2.0, 0.0);
+        assert_eq!(la.t, 1, "t must advance at lr = 0.0");
+        assert!(
+            la.m != 0.0 && la.v > 0.0,
+            "moments must accumulate at lr = 0.0"
+        );
+        assert_eq!(
+            la.log_alpha().to_bits(),
+            init_log.to_bits(),
+            "log_alpha must stay bit-identical at lr = 0.0"
+        );
+        assert_eq!(
+            la.alpha().to_bits(),
+            init_alpha.to_bits(),
+            "alpha must stay bit-identical at lr = 0.0"
+        );
+        assert_eq!(la.skipped_updates(), 0, "lr = 0.0 must not skip");
+    }
+
+    /// `adam_step` accepts `f64` learning rates directly without premature
+    /// `f32` truncation (#461).
+    #[test]
+    fn test_sac_alpha_f64_lr_preserves_precision_before_clamping() {
+        let mut la = LogAlpha::new(0.0);
+        // Below `f32::MIN_POSITIVE` (~1.17e-38) yet representable as an f32
+        // subnormal after stepping from 0.0; `f64` arithmetic keeps the sign
+        // and magnitude intact rather than collapsing on input.
+        la.adam_step(3.0, -2.0, 1e-40_f64);
+        assert_eq!(la.t, 1, "tiny positive f64 lr must apply cleanly");
+        assert!(
+            la.log_alpha() > 0.0,
+            "tiny positive f64 lr must still move log_alpha upward from 0.0, got {}",
+            la.log_alpha()
+        );
+        assert_eq!(la.skipped_updates(), 0, "finite tiny lr must not skip");
+    }
+
+    /// Randomized sweep over `(log_prob_mean, target_entropy)` verifying the
+    /// update sign matches `sign(log_prob_mean + target_entropy)` across the
+    /// space (#464).
+    #[test]
+    fn test_sac_alpha_sign_invariant_across_seeded_sweep() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(464);
+        for _ in 0..64 {
+            let log_prob_mean: f32 = rng.random_range(-20.0_f32..=20.0);
+            let target_entropy: f32 = rng.random_range(-10.0_f32..=2.0);
+            let sum = log_prob_mean + target_entropy;
+            if sum.abs() < 1e-3 {
+                continue;
+            }
+            let mut la = LogAlpha::new(0.0);
+            la.adam_step(log_prob_mean, target_entropy, 1e-2);
+            if sum > 0.0 {
+                assert!(
+                    la.log_alpha() > 0.0,
+                    "log_prob_mean={log_prob_mean}, target_entropy={target_entropy} (sum={sum} > 0) must increase log_alpha, got {}",
+                    la.log_alpha()
+                );
+            } else {
+                assert!(
+                    la.log_alpha() < 0.0,
+                    "log_prob_mean={log_prob_mean}, target_entropy={target_entropy} (sum={sum} < 0) must decrease log_alpha, got {}",
+                    la.log_alpha()
+                );
+            }
+        }
+    }
+
+    /// Bias-corrected overflow fires on its own decade schedule (`1, 10`) and
+    /// sums cleanly into `skipped_updates()` (ADR 0118).
+    #[test]
+    fn test_sac_bias_corrected_overflow_follows_decade_schedule() {
+        use crate::test_support::capture_events;
+
+        let mut la = LogAlpha::new(0.0);
+        let mut warn_at = Vec::new();
+        for i in 1..=12_u64 {
+            let warns = capture_events(
+                |e| (*e.metadata().level() == tracing::Level::WARN).then_some(()),
+                || la.adam_step(1e20, -2.0, 1e-3),
+            );
+            if !warns.is_empty() {
+                warn_at.push(i);
+            }
+        }
+        assert_eq!(
+            warn_at,
+            vec![1, 10],
+            "bias-corrected overflow must warn at 1 and 10"
+        );
+        assert_eq!(la.bias_corrected_overflow_skips(), 12);
+        assert_eq!(la.skipped_updates(), 12);
     }
 }

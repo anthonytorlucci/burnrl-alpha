@@ -3,6 +3,7 @@
 //! Measures actor-sampling latency and full `learn_step` wall-clock (twin critic update + actor +
 //! `$\alpha$` step + Polyak) on a primed replay buffer. Mirrors `td3_bench`'s pattern so the two
 //! algorithms can be compared side-by-side.
+//! //! (`cargo bench -p rlevo-reinforcement-learning --bench sac_bench`).
 
 use burn::tensor::Device;
 
