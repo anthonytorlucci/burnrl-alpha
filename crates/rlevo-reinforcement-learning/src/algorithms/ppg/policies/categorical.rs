@@ -16,6 +16,7 @@ use burn::tensor::activation::{log_softmax, tanh};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use rand::{Rng, RngExt};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::ppg::ppg_policy::PpgAuxValueHead;
 use crate::algorithms::ppo::ppo_policy::{LogProbEntropy, PolicyOutput, PpoPolicy};
@@ -25,7 +26,7 @@ use crate::algorithms::ppo::ppo_policy::{LogProbEntropy, PolicyOutput, PpoPolicy
 /// Specifies the observation dimensionality, hidden layer width, and action
 /// count. All three values are needed before the Burn module can be
 /// initialised because Burn's linear layers require static shapes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PpgCategoricalPolicyHeadConfig {
     /// Observation feature count (flattened).
     pub obs_dim: usize,

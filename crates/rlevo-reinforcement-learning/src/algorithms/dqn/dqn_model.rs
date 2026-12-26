@@ -11,6 +11,7 @@ use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::relu;
 use burn::tensor::{Device, Tensor};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, run_hidden};
 
@@ -42,17 +43,41 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// `[batch_size, features]`; `BOR = 4` for image observations of shape
 /// `[batch_size, channels, height, width]`).
 ///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_reinforcement_learning::algorithms::dqn::dqn_model::{
+///     DqnModel, MlpQNetworkConfig,
+/// };
+///
+/// fn score_batch<M: DqnModel<2>>(model: &M, obs: Tensor<2>) -> Tensor<2> {
+///     model.forward(obs)
+/// }
+///
+/// let device = Device::flex();
+/// let net = MlpQNetworkConfig {
+///     obs_dim: 4,
+///     hidden: vec![8],
+///     num_actions: 2,
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let q = score_batch(&net, Tensor::zeros([3, 4], &device));
+/// assert_eq!(q.dims(), [3, 2]);
+/// ```
+///
 /// [`DqnAgent`]: crate::algorithms::dqn::dqn_agent::DqnAgent
 /// [`C51Agent`]: crate::algorithms::c51::c51_agent::C51Agent
 /// [`QrDqnAgent`]: crate::algorithms::qrdqn::qrdqn_agent::QrDqnAgent
-pub trait DqnModel<const BOR: usize, const OUT: usize = 2>: Module {
+pub trait DqnModel<const BOR: usize, const OUT: usize = 2>: Module + Send + Sync {
     /// A value per action for a batch of observations: Q-values when
     /// `OUT = 2`, a distribution per action when `OUT = 3`.
     fn forward(&self, observations: Tensor<BOR>) -> Tensor<OUT>;
 }
 
 /// Construction-time knobs for [`MlpQNetwork`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpQNetworkConfig {
     /// Observation feature count, flattened: `h * w * c` for observations
     /// batched as `[batch, h, w, c]`.
@@ -116,7 +141,7 @@ impl<const BOR: usize> DqnModel<BOR> for MlpQNetwork {
 }
 
 /// Construction-time knobs for [`MlpDistributionalQ`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpDistributionalQConfig {
     /// Observation feature count, flattened.
     pub obs_dim: usize,
@@ -275,5 +300,12 @@ mod tests {
         .try_init(&device)
         .unwrap_err();
         assert_eq!(err.field, "num_atoms");
+    }
+
+    #[test]
+    fn default_dqn_models_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MlpQNetwork>();
+        assert_send_sync::<MlpDistributionalQ>();
     }
 }

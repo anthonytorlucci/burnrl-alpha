@@ -125,12 +125,13 @@ use rand::Rng;
 use rand_distr::{Distribution as RandDistribution, StandardNormal};
 use rlevo_core::bounds::Bounds;
 use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::ppo::ppo_policy::{LogProbEntropy, PolicyOutput, PpoPolicy};
 use crate::algorithms::shared::clamp_preserving_nan;
 
 /// Construction-time knobs for [`TanhGaussianPolicyHead`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TanhGaussianPolicyHeadConfig {
     /// Observation feature count.
     pub obs_dim: usize,

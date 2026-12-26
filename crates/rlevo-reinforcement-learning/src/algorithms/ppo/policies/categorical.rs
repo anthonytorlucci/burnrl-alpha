@@ -11,11 +11,12 @@ use burn::tensor::activation::{log_softmax, tanh};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use rand::{Rng, RngExt};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::ppo::ppo_policy::{LogProbEntropy, PolicyOutput, PpoPolicy};
 
 /// Construction-time knobs for [`CategoricalPolicyHead`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CategoricalPolicyHeadConfig {
     /// Observation feature count (flattened).
     pub obs_dim: usize,

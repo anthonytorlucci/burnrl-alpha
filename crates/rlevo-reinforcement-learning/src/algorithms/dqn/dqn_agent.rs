@@ -50,11 +50,21 @@ pub struct LearnOutcome {
 ///
 /// # Const generics
 ///
-/// - `R` — rank of a *single* observation tensor (e.g. `1` for a flat vector
-///   of shape `[features]`, `3` for an image of shape `[channels, H, W]`).
-/// - `BR` — rank of a *batched* observation tensor (`= R + 1`; e.g. `2` for
-///   `[batch, features]`). Rust's const-generic system cannot express `R + 1`
-///   in generic position on stable, so the caller supplies both.
+/// - `BOR` — the rank of the batch of observations the model takes: the
+///   observation's rank, `O::SHAPE.len()`, plus the batch axis. The
+///   constructor asserts the relation when the crate is built (ADR 0101), so a
+///   mismatch fails `cargo build` and `cargo test`; `cargo check` does not
+///   report it.
+///
+/// # Panics
+///
+/// Methods that read the policy network or check its output width —
+/// [`learn_step`](Self::learn_step), [`act_greedy_with`](Self::act_greedy_with),
+/// [`inference_net`](Self::inference_net), and the greedy branch of
+/// [`Agent::act`] — panic if the policy `Slot` was poisoned by a panic inside
+/// an earlier optimizer step, or if the model's action axis disagrees with
+/// `A::ACTION_COUNT`. See [`learn_step`](Self::learn_step) and
+/// [`act_greedy_with`](Self::act_greedy_with) for details.
 ///
 /// # Field notes
 ///
@@ -353,6 +363,26 @@ where
         self.policy_net.get()
     }
 
+    /// Checks a network output's action axis against `A::ACTION_COUNT`.
+    ///
+    /// Neither [`DqnModel`] nor [`DqnTrainingConfig`] binds the network's
+    /// output width to `A::ACTION_COUNT`, so a mismatch would otherwise either
+    /// panic inside [`DiscreteAction::from_index`] / Burn's `gather` or
+    /// silently leave higher-index actions unreachable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `q_values` does not have `A::ACTION_COUNT` columns.
+    fn assert_action_count(q_values: &Tensor<2>) {
+        let [_, model_actions] = q_values.dims();
+        assert!(
+            model_actions == A::ACTION_COUNT,
+            "DqnAgent: the model outputs {model_actions} actions, but \
+             A::ACTION_COUNT is {}; build the model with the action type's count",
+            A::ACTION_COUNT,
+        );
+    }
+
     /// `$\epsilon$`-greedy action selection.
     ///
     /// With probability `$\epsilon$` returns a uniformly random discrete action;
@@ -421,8 +451,9 @@ where
     /// # Panics
     ///
     /// Panics if the policy network was lost to a panic inside an earlier
-    /// optimizer step. Such an agent is poisoned and must be rebuilt — see
-    /// [`Slot`].
+    /// optimizer step (such an agent is poisoned and must be rebuilt — see
+    /// [`Slot`]), or if the model's output width disagrees with
+    /// `A::ACTION_COUNT`.
     fn act_greedy(&self, obs: &O) -> A {
         let _ = self.policy();
         self.act_greedy_with(&self.policy_snapshot, obs)
@@ -456,10 +487,15 @@ where
     ///
     /// Counted and warned about, never substituted — see
     /// `act_greedy`.
-    // Action indices only. `argmax` yields a non-negative index below
-    // `A::ACTION_COUNT`, so the i64 -> usize narrowing can neither wrap nor lose a
-    // sign; where an index round-trips through f32 it stays far below the 2^24
-    // exact-integer limit. `from_index` bounds-checks on the way back.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `net`'s output is not `(1, A::ACTION_COUNT)`. The message
+    /// names both counts.
+    // Action indices only. `assert_action_count` guarantees `q_values` has
+    // `A::ACTION_COUNT` columns, so `argmax` yields a non-negative index below
+    // `A::ACTION_COUNT` and the i64 -> usize narrowing can neither wrap nor
+    // lose a sign. `from_index` bounds-checks on the way back.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn act_greedy_with(&self, net: &M, obs: &O) -> A {
         // Function-local scratch for the same `&self` / `Sync` reason as
@@ -469,6 +505,7 @@ where
         self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
         let batched: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
         let q_values: Tensor<2> = net.forward(batched);
+        Self::assert_action_count(&q_values);
         let idx = q_values.argmax(1).into_scalar::<i64>();
         A::from_index(idx as usize)
     }
@@ -704,10 +741,12 @@ where
     /// against a borrow of the network, so a panic in any of them leaves the
     /// agent fully usable.
     ///
-    /// Also panics if the replay buffer hands back an id that is no longer
-    /// live. Sampling and lookup run under the same `&mut self`, so this can
-    /// only fire if a `ReplayStrategy` implementation violates the contract
-    /// that a freshly sampled id resolves.
+    /// Also panics if the model's output width disagrees with
+    /// `A::ACTION_COUNT` (the message names both counts), or if the replay
+    /// buffer hands back an id that is no longer live. Sampling and lookup run
+    /// under the same `&mut self`, so the latter can only fire if a
+    /// `ReplayStrategy` implementation violates the contract that a freshly
+    /// sampled id resolves.
     ///
     /// # Errors
     ///
@@ -785,19 +824,24 @@ where
         // network, so a panic in the forward pass, the target computation, the
         // loss, or `backward` leaves `policy_net` populated and the agent usable.
         let q_all: Tensor<2> = self.policy().forward(obs_tensor);
-        let q_mean = q_all.clone().mean().into_scalar::<f32>();
+        Self::assert_action_count(&q_all);
+        let q_mean = q_all.clone().inner().mean().into_scalar::<f32>();
         let q_pred: Tensor<2> = q_all.gather(1, action_tensor);
         let q_pred_flat: Tensor<1> = q_pred.squeeze_dim::<1>(1);
 
         // --- Target ---
-        let next_q_target_inner: Tensor<2> = self.target_net.forward(next_tensor_inner.clone());
         let next_q_max_inner: Tensor<1> = if self.config.double_q {
+            let next_q_target_inner: Tensor<2> = self.target_net.forward(next_tensor_inner.clone());
+            Self::assert_action_count(&next_q_target_inner);
             let next_q_policy_inner: Tensor<2> = self.policy_snapshot.forward(next_tensor_inner);
+            Self::assert_action_count(&next_q_policy_inner);
             let next_actions: Tensor<2, Int> = next_q_policy_inner.argmax(1);
             next_q_target_inner
                 .gather(1, next_actions)
                 .squeeze_dim::<1>(1)
         } else {
+            let next_q_target_inner: Tensor<2> = self.target_net.forward(next_tensor_inner);
+            Self::assert_action_count(&next_q_target_inner);
             next_q_target_inner.max_dim(1).squeeze_dim::<1>(1)
         };
 
@@ -807,6 +851,13 @@ where
             terminated_inner,
             self.config.gamma as f32,
         );
+        // Keep plain-device handles for PER priority writeback only when PER is
+        // enabled, so uniform replay pays zero extra clones and PER TD errors
+        // never build an autodiff graph.
+        let per_inputs = self
+            .buffer
+            .is_prioritized()
+            .then(|| (q_pred_flat.clone().inner(), target_inner.clone()));
         let target: Tensor<1> = target_inner.to_device(&device);
 
         // Per-sample `[batch]` Huber residual, reduced here rather than inside `forward`, so an
@@ -816,9 +867,9 @@ where
         // (`loss/huber.rs:92-94`).
         let per_sample_loss = HuberLossConfig::new(1.0)
             .init()
-            .forward_no_reduction(q_pred_flat.clone(), target.clone());
+            .forward_no_reduction(q_pred_flat, target);
         let loss_tensor = reduce_weighted_loss(per_sample_loss, &batch, &device);
-        let loss_value = loss_tensor.clone().into_scalar::<f32>();
+        let loss_value = loss_tensor.clone().inner().into_scalar::<f32>();
 
         // An optimizer step is now attempted, so the cadence counter advances —
         // unconditionally, BEFORE the non-finite-loss guard below (ADR 0059 §4,
@@ -861,11 +912,11 @@ where
 
         // PER priority writeback (Schaul Alg. 1 lines 11-12): the DQN priority signal is the
         // per-sample TD error `$\delta = q_{pred} - \text{target}$`; the buffer applies
-        // `$p = \lvert\delta\rvert + \epsilon$`. A no-op for uniform replay, so gate on the
-        // strategy to avoid an unnecessary host read. The writeback never enters the target
-        // computation — `$\delta$` is read here only after the gradient step.
-        if self.buffer.is_prioritized() {
-            let td = q_pred_flat - target;
+        // `$p = \lvert\delta\rvert + \epsilon$`. Runs on the plain device and is skipped completely
+        // for uniform replay. The writeback never enters the target computation — `$\delta$` is
+        // read here only after the gradient step.
+        if let Some((q_pred_per, target_per)) = per_inputs {
+            let td = q_pred_per - target_per;
             let td_host: Vec<f32> = td
                 .into_data()
                 .convert::<f32>()
@@ -1915,6 +1966,109 @@ mod tests {
             2,
             "both act and act_greedy_with must run one forward pass"
         );
+    }
+
+    #[derive(Module, Debug)]
+    struct WideNet {
+        linear: Linear,
+    }
+
+    impl DqnModel<2> for WideNet {
+        fn forward(&self, observations: Tensor<2>) -> Tensor<2> {
+            self.linear.forward(observations)
+        }
+    }
+
+    fn agent_with_mismatched_action_count(
+        out_actions: usize,
+    ) -> DqnAgent<WideNet, TestObs, TestAction, 2> {
+        let device = Device::flex();
+        let net = WideNet {
+            linear: LinearConfig::new(2, out_actions).init(&device),
+        };
+        let config = DqnTrainingConfig {
+            batch_size: 2,
+            learning_starts: 0,
+            ..Default::default()
+        };
+        let mut agent = DqnAgent::new(net, config, device).expect("valid config");
+        for i in 0..4 {
+            // Small loop bound, exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let x = i as f32;
+            agent.remember(
+                TestObs([x, -x]),
+                &TestAction(i % TestAction::ACTION_COUNT),
+                1.0,
+                TestObs([x + 1.0, -x]),
+                EpisodeStatus::Running,
+            );
+        }
+        agent
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 3 actions, but A::ACTION_COUNT is 2")]
+    fn test_dqn_act_greedy_names_a_model_and_action_mismatch() {
+        let agent = agent_with_mismatched_action_count(3);
+        let _ = agent.act_greedy(&TestObs([0.0, 0.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 1 actions, but A::ACTION_COUNT is 2")]
+    fn test_dqn_act_greedy_with_names_a_narrow_model_and_action_mismatch() {
+        let agent = agent_with_mismatched_action_count(1);
+        let snap = agent.inference_net();
+        let _ = agent.act_greedy_with(&snap, &TestObs([0.0, 0.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "the model outputs 3 actions, but A::ACTION_COUNT is 2")]
+    fn test_dqn_learn_step_names_a_model_and_action_mismatch() {
+        let mut agent = agent_with_mismatched_action_count(3);
+        let _ = agent.learn_step(&mut StdRng::seed_from_u64(0));
+    }
+
+    #[test]
+    fn test_dqn_learn_step_returns_finite_outcome_for_vanilla_and_double_q() {
+        for double_q in [false, true] {
+            let device = Device::flex();
+            let config = DqnTrainingConfig {
+                batch_size: 2,
+                learning_starts: 0,
+                double_q,
+                ..Default::default()
+            };
+            let mut agent: TestAgent =
+                DqnAgent::new(TestNet::constant(&device, 0.5), config, device)
+                    .expect("valid config");
+            for i in 0..4 {
+                // Small loop bound, exact in f32.
+                #[allow(clippy::cast_precision_loss)]
+                let x = i as f32;
+                agent.remember(
+                    TestObs([x, 1.0]),
+                    &TestAction(i % 2),
+                    1.0,
+                    TestObs([x + 1.0, 1.0]),
+                    EpisodeStatus::Running,
+                );
+            }
+            let outcome = agent
+                .learn_step(&mut StdRng::seed_from_u64(0))
+                .expect("polyak ok")
+                .expect("step ran");
+            assert!(
+                outcome.loss.is_finite() && outcome.loss >= 0.0,
+                "double_q={double_q}: loss must be finite and non-negative, got {}",
+                outcome.loss
+            );
+            assert!(
+                outcome.q_mean.is_finite(),
+                "double_q={double_q}: q_mean must be finite, got {}",
+                outcome.q_mean
+            );
+        }
     }
 }
 

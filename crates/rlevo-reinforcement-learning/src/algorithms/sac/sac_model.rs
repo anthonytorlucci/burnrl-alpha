@@ -43,7 +43,34 @@ pub struct SampleOutput {
 /// be applied by the implementor so the returned `action` is already in the
 /// env-visible range and the returned `log_prob` is the true log-density of
 /// that squashed sample.
-pub trait SquashedGaussianPolicy<const BOR: usize>: Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_core::bounds::Bounds;
+/// use rlevo_reinforcement_learning::algorithms::sac::sac_model::SquashedGaussianPolicy;
+/// use rlevo_reinforcement_learning::algorithms::sac::sac_policy::SquashedGaussianPolicyHeadConfig;
+///
+/// fn eval_mean<P: SquashedGaussianPolicy<2>>(policy: &P, obs: Tensor<2>) -> Tensor<2> {
+///     policy.deterministic_action(obs)
+/// }
+///
+/// let device = Device::flex();
+/// let head = SquashedGaussianPolicyHeadConfig {
+///     obs_dim: 3,
+///     hidden: 8,
+///     action_dim: 1,
+///     log_std: Bounds::new(-5.0, 2.0),
+///     action_scale: 2.0,
+///     action_bias: 0.0,
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let act = eval_mean(&head, Tensor::zeros([2, 3], &device));
+/// assert_eq!(act.dims(), [2, 1]);
+/// ```
+pub trait SquashedGaussianPolicy<const BOR: usize>: Module + Send + Sync {
     /// Number of continuous action dimensions emitted per row. Needed by the
     /// agent to size the `$\epsilon$` noise tensor without another trait bound.
     ///

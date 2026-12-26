@@ -12,6 +12,7 @@ use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::tanh;
 use burn::tensor::{Device, Tensor};
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, run_hidden};
 
@@ -20,13 +21,34 @@ use crate::algorithms::shared::{flatten_batch, hidden_layers, nonzero_widths, ru
 /// The `BOR` const generic is the batched observation tensor rank (usually
 /// `2` for vector observations of shape `[batch, features]`). The output is
 /// shape `(batch_size,)`.
-pub trait PpoValue<const BOR: usize>: Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rlevo_reinforcement_learning::algorithms::ppo::ppo_value::{MlpValueConfig, PpoValue};
+///
+/// fn value_batch<V: PpoValue<2>>(value: &V, obs: Tensor<2>) -> Tensor<1> {
+///     value.forward(obs)
+/// }
+///
+/// let device = Device::flex();
+/// let net = MlpValueConfig {
+///     obs_dim: 4,
+///     hidden: vec![8],
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let v = value_batch(&net, Tensor::zeros([3, 4], &device));
+/// assert_eq!(v.dims(), [3]);
+/// ```
+pub trait PpoValue<const BOR: usize>: Module + Send + Sync {
     /// Forward pass: predicts `V(s)` per batch row. Return shape: `(batch_size,)`.
     fn forward(&self, obs: Tensor<BOR>) -> Tensor<1>;
 }
 
 /// Construction-time knobs for [`MlpValue`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlpValueConfig {
     /// Observation feature count, flattened.
     pub obs_dim: usize,

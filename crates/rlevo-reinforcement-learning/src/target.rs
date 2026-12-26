@@ -73,14 +73,16 @@
 //!
 //! Scale that `10_000` to your run before copying it: it is the Atari-derived
 //! figure, and in gradient updates it is about 40 000 environment steps at
-//! DQN's default `train_frequency: 4`. A classic-control run of a few tens of
-//! thousands of env steps wants a much smaller cadence; what cadence to
-//! recommend at that scale — documented guidance, or a per-scale preset —
-//! is still an open question.
+//! DQN's default `train_frequency: 4`. For classic-control runs of 20 000–
+//! 100 000 env steps (`CartPole`, `Acrobot`), prefer either the scale-invariant
+//! default `TargetUpdate::polyak(0.005, 1)` or `TargetUpdate::hard(125)` to
+//! `TargetUpdate::hard(250)` (500–1 000 env steps at `train_frequency = 4`,
+//! matching `CleanRL`'s `dqn.py`).
 //!
 //! [`Probability`]: rlevo_core::probability::Probability
 
 pub use crate::utils::PolyakError;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
 /// A Polyak (soft-update) coefficient `$\tau$` in the half-open interval `$(0, 1]$`, valid by
@@ -185,15 +187,54 @@ impl PolyakTau {
 /// ```
 ///
 /// The `10_000` there is the Atari-derived figure — about 40 000 environment
-/// steps at DQN's default `train_frequency: 4` — so classic-control-scale runs
-/// want a much smaller cadence, though the right value for that scale has not
-/// been settled on yet.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// steps at DQN's default `train_frequency: 4`. For classic-control runs
+/// (`CartPole`, `Acrobot`, 20 000–100 000 env steps), use
+/// `TargetUpdate::hard(125)`–`TargetUpdate::hard(250)` (500–1 000 env steps at
+/// `train_frequency = 4`, matching `CleanRL`'s `dqn.py`), or keep the
+/// scale-invariant `TargetUpdate::polyak(0.005, 1)` default.
+///
+/// `Deserialize` routes through [`try_polyak`](Self::try_polyak) via
+/// [`TryFrom`], so an invalid `tau` or `every == 0` cannot be deserialized.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "serde_repr::TargetUpdate",
+    into = "serde_repr::TargetUpdate"
+)]
 pub struct TargetUpdate {
     /// How far the target moves when an update fires.
     tau: PolyakTau,
     /// How many gradient updates elapse between fires; never zero.
     every: NonZeroUsize,
+}
+
+/// Wire representation for [`TargetUpdate`] serialization and validated
+/// deserialization, kept in a private submodule so the Rust identifier stays
+/// `TargetUpdate` in Serde error messages and struct-name-aware formats.
+mod serde_repr {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    pub(super) struct TargetUpdate {
+        pub(super) tau: f32,
+        pub(super) every: usize,
+    }
+}
+
+impl From<TargetUpdate> for serde_repr::TargetUpdate {
+    fn from(rule: TargetUpdate) -> Self {
+        Self {
+            tau: rule.tau(),
+            every: rule.every(),
+        }
+    }
+}
+
+impl TryFrom<serde_repr::TargetUpdate> for TargetUpdate {
+    type Error = TargetUpdateError;
+
+    fn try_from(repr: serde_repr::TargetUpdate) -> Result<Self, Self::Error> {
+        Self::try_polyak(repr.tau, repr.every)
+    }
 }
 
 impl TargetUpdate {
@@ -208,9 +249,10 @@ impl TargetUpdate {
     /// updates**: the familiar `10_000` is Atari-derived and lands near 40 000
     /// environment steps under DQN's default `train_frequency: 4`, so a
     /// classic-control run of a few tens of thousands of env steps would fire
-    /// it only once or twice. No classic-control-scale cadence has been
-    /// settled on yet; treat `10_000` as an Atari-only starting point rather
-    /// than a scale-appropriate default.
+    /// it only once or twice. For classic control (`CartPole`, `Acrobot`),
+    /// start around `TargetUpdate::hard(125)`–`TargetUpdate::hard(250)`
+    /// (500–1 000 env steps at `train_frequency = 4`, matching `CleanRL`'s
+    /// `dqn.py`); treat `10_000` as Atari-scale only.
     ///
     /// # Panics
     ///
@@ -580,5 +622,48 @@ mod tests {
 
         let cadence = TargetUpdateError::ZeroEvery.to_string();
         assert!(cadence.contains("`every`"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Serde validated wire representation
+    // -----------------------------------------------------------------------
+
+    /// `Deserialize` routes through `TargetUpdate::try_from(serde_repr::TargetUpdate)`
+    /// -> `TargetUpdate::try_polyak`, so an invalid `tau` or `every == 0`
+    /// fails deserialization rather than constructing a frozen or diverging
+    /// target rule.
+    #[test]
+    fn try_from_repr_round_trips_valid_and_rejects_invalid() {
+        use super::serde_repr::TargetUpdate as TargetUpdateRepr;
+
+        for rule in [
+            TargetUpdate::polyak(0.005, 1),
+            TargetUpdate::polyak(0.25, 4),
+            TargetUpdate::hard(125),
+            TargetUpdate::hard(10_000),
+        ] {
+            let repr = TargetUpdateRepr::from(rule);
+            let rebuilt = TargetUpdate::try_from(repr).expect("valid repr must rebuild");
+            assert_eq!(
+                rebuilt, rule,
+                "TargetUpdate -> repr -> TargetUpdate must round-trip"
+            );
+        }
+
+        for (tau, every) in [
+            (0.0, 1),
+            (-0.1, 1),
+            (1.5, 1),
+            (f32::NAN, 1),
+            (f32::INFINITY, 1),
+            (f32::NEG_INFINITY, 1),
+            (0.005, 0),
+            (1.0, 0),
+        ] {
+            assert!(
+                TargetUpdate::try_from(TargetUpdateRepr { tau, every }).is_err(),
+                "invalid repr (tau={tau}, every={every}) must be rejected"
+            );
+        }
     }
 }

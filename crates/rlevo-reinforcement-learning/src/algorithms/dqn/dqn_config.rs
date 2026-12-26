@@ -1,8 +1,19 @@
 //! Hyperparameter configuration for the DQN algorithm.
+//!
+//! [`DqnTrainingConfig`] defines the shared off-policy value-based training
+//! hyperparameters mirrored by
+//! [`C51TrainingConfig`](crate::algorithms::c51::c51_config::C51TrainingConfig)
+//! and
+//! [`QrDqnTrainingConfig`](crate::algorithms::qrdqn::qrdqn_config::QrDqnTrainingConfig).
+//! Its `$\epsilon$`-greedy schedule fields (`epsilon_start`, `epsilon_end`,
+//! `epsilon_decay`) drive the crate-internal `EpsilonGreedy` schedule in
+//! `exploration`, and every hyperparameter range is enforced by
+//! [`Validate`] when constructing [`DqnAgent`](crate::algorithms::dqn::dqn_agent::DqnAgent).
 
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::replay::{PrioritizedReplaySettings, UniformReplayConfig};
 use crate::target::TargetUpdate;
@@ -11,7 +22,25 @@ use crate::target::TargetUpdate;
 ///
 /// This struct holds all hyperparameters and configuration settings required
 /// to initialize and train a DQN agent, including learning rates,
-/// epsilon-greedy parameters, and optimization settings.
+/// epsilon-greedy parameters, target-network cadence, and optimization
+/// settings.
+///
+/// # Validation
+///
+/// [`DqnAgent::new`](crate::algorithms::dqn::dqn_agent::DqnAgent::new) calls
+/// [`Validate::validate`] before constructing the agent and rejects:
+///
+/// - `batch_size == 0` or `batch_size > replay_buffer_capacity`
+/// - `gamma`, `epsilon_start`, `epsilon_decay` outside `[0.0, 1.0]` or non-finite
+/// - `epsilon_end` outside `[0.0, epsilon_start]` or non-finite
+/// - `learning_rate <= 0.0` or non-finite
+/// - `replay_buffer_capacity == 0` or `> MAX_BUFFER_CAPACITY`
+/// - `train_frequency == 0`
+/// - invalid [`PrioritizedReplaySettings`] when `prioritized_replay` is `Some`
+///
+/// [`target_update`](Self::target_update) is validated by construction via
+/// [`TargetUpdate`] (ADR 0058), so a frozen target (`$\tau = 0$` or
+/// `every == 0`) is unrepresentable — including across `Deserialize`.
 ///
 /// # Examples
 ///
@@ -28,12 +57,12 @@ use crate::target::TargetUpdate;
 /// };
 /// assert!(cfg.validate().is_ok());
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DqnTrainingConfig {
     /// The number of samples processed before the model is updated.
     pub batch_size: usize,
 
-    /// The discount factor ($\gamma$).
+    /// The discount factor (`$\gamma$`).
     ///
     /// A value between 0 and 1 that balances the importance of immediate rewards
     /// versus future rewards. A value close to 0 makes the agent short-sighted,
@@ -80,7 +109,11 @@ pub struct DqnTrainingConfig {
     /// steps**, because they gate whether a gradient step is taken at all.
     /// This config therefore carries two units deliberately, and only this note
     /// distinguishes them: at the default `train_frequency = 4`, a cadence of
-    /// `10_000` gradient updates is 40 000 environment steps.
+    /// `10_000` gradient updates is 40 000 environment steps (Atari scale). For
+    /// classic-control runs (`CartPole`, `Acrobot`) using hard syncs, start
+    /// around `TargetUpdate::hard(125)`–`TargetUpdate::hard(250)` (500–1 000
+    /// env steps at `train_frequency = 4`), or keep the scale-invariant
+    /// `TargetUpdate::polyak(0.005, 1)` default.
     ///
     /// The counter fed to the cadence advances once per attempted optimizer
     /// step — including one skipped by the non-finite-loss guard (ADR 0056), so
@@ -125,8 +158,11 @@ pub struct DqnTrainingConfig {
 
     /// Configuration for gradient clipping.
     ///
-    /// Prevents exploding gradients by scaling the gradient vector if its norm exceeds a threshold.
-    /// Set to `None` to disable clipping.
+    /// [`GradientClippingConfig::Value(v)`](GradientClippingConfig::Value)
+    /// clamps each gradient element independently to `[-v, v]` (the default is
+    /// `Value(100.0)`). [`GradientClippingConfig::Norm(n)`](GradientClippingConfig::Norm)
+    /// rescales each parameter tensor independently when its L2 norm exceeds
+    /// `n` (per-tensor, not global norm). Set to `None` to disable clipping.
     pub clip_grad: Option<GradientClippingConfig>,
 
     /// Configuration for the optimizer (e.g., Adam).
@@ -157,8 +193,8 @@ impl Default for DqnTrainingConfig {
     /// `target_update = polyak(0.005, 1)`, `learning_rate = 1e-3`,
     /// `epsilon_start = 1.0` decaying to `0.01` at rate `0.995`,
     /// `replay_buffer_capacity = 10_000`, `learning_starts = 1_000`,
-    /// `train_frequency = 4`, `double_q = false`, gradient clipping at norm
-    /// 100.
+    /// `train_frequency = 4`, `double_q = false`, element-wise gradient value
+    /// clipping at `$\pm 100$` (`GradientClippingConfig::Value(100.0)`).
     ///
     /// The target rule is a `$\tau$` = 0.005 Polyak step on **every** gradient update. That is
     /// bit-for-bit the pre-[`TargetUpdate`] behaviour: the old `tau = 0.005` soft update ran

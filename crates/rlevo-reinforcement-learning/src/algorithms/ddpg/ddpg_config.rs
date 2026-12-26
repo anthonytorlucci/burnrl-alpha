@@ -7,6 +7,7 @@
 use burn::grad_clipping::GradientClippingConfig;
 use burn::optim::AdamConfig;
 use rlevo_core::config::{self, ConfigError, Validate};
+use serde::{Deserialize, Serialize};
 
 use crate::replay::UniformReplayConfig;
 use crate::target::TargetUpdate;
@@ -29,7 +30,7 @@ use crate::target::TargetUpdate;
 /// };
 /// assert!(cfg.validate().is_ok());
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DdpgTrainingConfig {
     /// Maximum number of transitions stored in the replay buffer.
     ///

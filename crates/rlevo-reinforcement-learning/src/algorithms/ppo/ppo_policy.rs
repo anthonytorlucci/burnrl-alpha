@@ -56,7 +56,37 @@ pub struct LogProbEntropy {
 ///
 /// The `BOR` const generic is the batched observation tensor rank (usually
 /// `2` for vector observations of shape `[batch, features]`).
-pub trait PpoPolicy<const BOR: usize>: Module {
+///
+/// # Examples
+///
+/// ```rust
+/// use burn::tensor::{Device, Tensor};
+/// use rand::{Rng, SeedableRng};
+/// use rand::rngs::StdRng;
+/// use rlevo_reinforcement_learning::algorithms::ppo::policies::CategoricalPolicyHeadConfig;
+/// use rlevo_reinforcement_learning::algorithms::ppo::ppo_policy::PpoPolicy;
+///
+/// fn sample_once<P: PpoPolicy<2>, R: Rng + ?Sized>(
+///     policy: &P,
+///     obs: Tensor<2>,
+///     rng: &mut R,
+/// ) -> usize {
+///     let out = policy.sample_with_logprob(obs, rng);
+///     out.log_prob.dims()[0]
+/// }
+///
+/// let device = Device::flex();
+/// let head = CategoricalPolicyHeadConfig {
+///     obs_dim: 4,
+///     hidden: 8,
+///     num_actions: 2,
+/// }
+/// .try_init(&device)
+/// .unwrap();
+/// let mut rng = StdRng::seed_from_u64(0);
+/// assert_eq!(sample_once(&head, Tensor::zeros([3, 4], &device), &mut rng), 3);
+/// ```
+pub trait PpoPolicy<const BOR: usize>: Module + Send + Sync {
     /// The tensor type produced by [`sample_with_logprob`](Self::sample_with_logprob)
     /// and consumed by [`evaluate`](Self::evaluate).
     type ActionTensor: Clone;

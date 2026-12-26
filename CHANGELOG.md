@@ -11,6 +11,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`Serialize` and `Deserialize` across all `rlevo-reinforcement-learning`
+  configs and `TargetUpdate`**: `TargetUpdate` serializes as a flat
+  `{ tau, every }` wire representation and routes `Deserialize` through
+  `TargetUpdate::try_polyak` via `TryFrom` (rejecting invalid `tau` or
+  `every == 0` at deserialization time). All eight RL training configs
+  (`DqnTrainingConfig`, `C51TrainingConfig`, `QrDqnTrainingConfig`,
+  `DdpgTrainingConfig`, `Td3TrainingConfig`, `SacTrainingConfig`,
+  `PpoTrainingConfig`, `PpgConfig`) and all nine network/head `*Config`
+  structs now derive `Serialize, Deserialize`.
 - **`SacAgent::skipped_alpha_updates` and `rl/skipped_alpha_updates`**
   (`rlevo_reinforcement_learning::algorithms::sac`): replaces `LogAlpha`'s
   three one-shot `bool` latches with ADR 0072 decade-scheduled skip counters
@@ -245,6 +254,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **All seven RL model traits now require `Send + Sync`**
+  (`rlevo-reinforcement-learning`): `DqnModel`, `DeterministicPolicy`,
+  `ContinuousQ`, `SquashedGaussianPolicy`, `PpoPolicy`, `PpoValue`, and
+  `PpgAuxValueHead` now bound on `Module + Send + Sync` (`Send` was
+  already implied by `burn::module::Module`, and Burn 0.22's `Param<T>`
+  uses `SyncOnceCell`, so every standard Burn module already satisfies
+  `Sync`). Runnable generic caller doc-tests were added to each trait.
 - **`C51TrainingConfig::{v_min, v_max}` replaced by `support: Bounds`**
   (`rlevo_reinforcement_learning::algorithms::c51`): inverted and `NaN`
   supports are now unrepresentable by construction (ADR 0027), and
@@ -691,6 +707,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **DQN-family action-width guards, QR-DQN `quantile_taus` caching,
+  `learn_step` clone/autodiff cleanup, and docs**
+  (`rlevo_reinforcement_learning`):
+  - `DqnAgent`, `C51Agent`, and `QrDqnAgent` now assert
+    `model_actions == A::ACTION_COUNT` (naming both counts) in
+    `act_greedy_with` and `learn_step` with `# Panics` documentation.
+  - `QrDqnAgent` caches `quantile_taus` once at construction instead of
+    rebuilding and re-uploading the tensor every `learn_step`, and runs
+    its `q_mean` / `quantile_spread` diagnostics on `plain_device`.
+  - `DqnAgent::learn_step` computes `q_mean` and PER TD errors on
+    `plain_device` via `.inner()`, moves `next_tensor_inner.clone()`
+    inside the `double_q` branch, avoids PER clones on uniform replay,
+    and fixes its stale `# Const generics` doc.
+  - Corrected `DqnTrainingConfig::clip_grad` docs (default is
+    element-wise `Value(100.0)`, not norm clipping), added the validation
+    contract to `dqn_config.rs` module/struct docs, and added concrete
+    classic-control `TargetUpdate::hard(125)`–`hard(250)` guidance in
+    `target.rs` and the value-based configs.
 - **C51 projection, loss, diagnostics, and doc cleanup**
   (`rlevo_reinforcement_learning::algorithms::c51`): bundled the atom
   support tensor and its metadata into `C51Support` (reducing
